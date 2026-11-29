@@ -290,7 +290,8 @@ fn try_relay_with(
                     hand_back_to_fail_open(cause, stderr);
                     return Ok(None);
                 }
-                return Ok(Some(pumped.code()));
+                // The console is restored, so the line of a connection that ended is safe here too.
+                return Ok(Some(pumped.finish(stderr)));
             }
             Interactive::NoConsole => return Ok(None),
         }
@@ -385,7 +386,7 @@ pub(crate) fn relay_exec(
         let _ = writeln!(stderr, "{}", text::agent_ended_unanswered());
         return Ok(Some(255));
     }
-    Ok(Some(pumped.code()))
+    Ok(Some(pumped.finish(stderr)))
 }
 
 /// Say, before the shim runs a session itself, that the agent handed it back and why. Both modes: the console

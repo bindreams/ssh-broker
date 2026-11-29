@@ -79,14 +79,15 @@ where
         Started::Ready(keep) => keep,
         Started::Closed(e) => return Err(e),
     };
-    let pumped = pump_exec(rx, out, err, keep_open.forwarding(stdin));
+    let mut err = err;
+    let pumped = pump_exec(rx, out, &mut err, keep_open.forwarding(stdin));
     if let Some(cause) = pumped.handed_back() {
         anyhow::bail!("the agent handed the session back instead of running it: {cause}");
     }
     // Route the outcome through the shared exit-code policy so a dead agent (PeerClosed) is
     // 255 and a protocol error is 254 — never the in-band exit 1 that would be
     // indistinguishable from a real command's failure (e.g. `findstr`/`grep` no-match).
-    Ok(pumped.code())
+    Ok(pumped.finish(&mut err))
 }
 
 /// Read the agent's side of an EXEC session until its `EXIT` frame or the end of the connection. `forward` is
@@ -160,8 +161,22 @@ impl Pumped {
         }
     }
 
-    /// The shim's exit code (see [`map_outcome`]).
-    pub fn code(self) -> i32 {
+    /// The client's exit code (see [`map_outcome`]), after a line on `stderr` when the connection ended without the
+    /// command's exit status: the agent closed it ([`text::agent_closed_without_exit_status`]), or it broke or was
+    /// cut mid-frame ([`text::agent_connection_broke`]). A failure of the client's own output and a hand-back get
+    /// no line. A line that cannot be written leaves the code as it is.
+    ///
+    /// For a connection that ended without a byte from the agent, the caller says [`text::agent_ended_unanswered`]
+    /// instead ([`Pumped::no_answer`]).
+    pub fn finish(self, stderr: &mut dyn Write) -> i32 {
+        let line = match &self.outcome {
+            Ok(Outcome::PeerClosed) => Some(text::agent_closed_without_exit_status().to_owned()),
+            Err(e) if e.peer_gone() => Some(text::agent_connection_broke(&e.to_string())),
+            _ => None,
+        };
+        if let Some(line) = line {
+            let _ = writeln!(stderr, "{line}");
+        }
         map_outcome(self.outcome)
     }
 }

@@ -1360,6 +1360,144 @@ fn a_close_without_a_byte_is_not_a_hand_back() {
     assert!(!text.contains("falling back"), "{text}");
 }
 
+// A connection that ends after the agent answered -----
+
+const CLOSED_WITHOUT_EXIT: &str = "ssh-broker: the agent closed the connection without sending the command's exit \
+                                   status; the command may or may not have finished\n";
+
+/// The line of a connection to the agent that broke with `cause`.
+fn broke_line(cause: &str) -> String {
+    format!("ssh-broker: the connection to the agent broke ({cause}); the command may or may not have finished\n")
+}
+
+/// A command whose agent answers `Serving` and closes without the exit status exits 255 and says so: the command
+/// may have finished or not. (`exec_shim_dead_agent_is_255_not_command_failure` has output before the close; this
+/// relay writes output to the process's own stdout.)
+#[test]
+fn a_command_whose_agent_closes_after_serving_without_an_exit_status_exits_255_and_says_so() {
+    use crate::protocol::{FrameKind, FrameReader, read_one_frame};
+    let (_profile, location, listener) = location_with_listener("closed-served");
+    let agent = CountingAgent::start(listener, location.path(), |_, mut rx, mut tx| {
+        let mut frames = FrameReader::new();
+        assert_eq!(read_one_frame(&mut rx, &mut frames).unwrap().kind, FrameKind::Handshake);
+        crate::relay::write_serving(&mut tx).unwrap();
+        // The stdin-EOF marker is read, so nothing is unread at the close: an orderly close, not a reset.
+        read_one_frame(&mut rx, &mut frames).unwrap();
+        After::Keep
+    });
+    let mut stderr = Vec::new();
+
+    let relayed = super::try_relay_with(
+        &folder_of(Ok(location)),
+        &Login {
+            exec: Some(exec("shutdown /r /f /t 0")),
+            elevation: None,
+        },
+        &mut stderr,
+        None,
+        std::io::empty(),
+        &mut Never,
+        &mut |_conn, _modes, _login| panic!("a command without a terminal used the console relay"),
+    )
+    .unwrap();
+    assert_eq!(agent.finish(), 1);
+
+    assert_eq!(relayed, Some(255));
+    assert_eq!(String::from_utf8(stderr).unwrap(), CLOSED_WITHOUT_EXIT);
+}
+
+/// A command whose connection the agent resets after `Serving` exits 254 and says the connection broke, with the
+/// error. The agent closes with the shim's input unread, which resets the connection (`afunix::ConnTx::shutdown_both`).
+#[test]
+fn a_command_whose_connection_breaks_after_serving_exits_254_and_says_so() {
+    use crate::protocol::{FrameKind, FrameReader, read_one_frame};
+    use std::io::Read as _;
+    let (_profile, location, listener) = location_with_listener("broke-served");
+    let agent = CountingAgent::start(listener, location.path(), |_, mut rx, mut tx| {
+        assert_eq!(
+            read_one_frame(&mut rx, &mut FrameReader::new()).unwrap().kind,
+            FrameKind::Handshake
+        );
+        crate::relay::write_serving(&mut tx).unwrap();
+        // The shim sends its input only once it has read `Serving`; one byte of it has come, the rest is unread.
+        rx.read_exact(&mut [0u8; 1]).unwrap();
+        After::Keep
+    });
+    let mut stderr = Vec::new();
+
+    let relayed = super::try_relay_with(
+        &folder_of(Ok(location)),
+        &Login {
+            exec: Some(exec("shutdown /r /f /t 0")),
+            elevation: None,
+        },
+        &mut stderr,
+        None,
+        std::io::Cursor::new(vec![b'x'; 256 * 1024]),
+        &mut Never,
+        &mut |_conn, _modes, _login| panic!("a command without a terminal used the console relay"),
+    )
+    .unwrap();
+    assert_eq!(agent.finish(), 1);
+
+    assert_eq!(relayed, Some(254));
+    let reset = std::io::Error::from_raw_os_error(10054); // WSAECONNRESET
+    assert_eq!(
+        String::from_utf8(stderr).unwrap(),
+        broke_line(&format!("transport read failed: {reset}"))
+    );
+}
+
+/// A session with a terminal, with and without a command, whose connection ends after the agent answered says why
+/// once the console relay has returned (it restores the console first), with the code it had.
+#[test]
+fn a_session_with_a_terminal_whose_connection_ends_after_the_answer_says_why_after_the_relay() {
+    use super::Interactive;
+    use crate::relay::{Outcome, PumpError};
+    use crate::shim::Pumped;
+    let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset).to_string();
+    for (n, exec) in [(0, None), (1, Some(exec_with_terminal("shutdown /r /f /t 0")))] {
+        type End = fn() -> Result<Outcome, PumpError>;
+        let ends: [(End, i32, String); 2] = [
+            (|| Ok(Outcome::PeerClosed), 255, CLOSED_WITHOUT_EXIT.to_owned()),
+            (
+                || Err(PumpError::Transport(std::io::ErrorKind::ConnectionReset.into())),
+                254,
+                broke_line(&format!("transport read failed: {reset}")),
+            ),
+        ];
+        for (m, (outcome, code, line)) in ends.into_iter().enumerate() {
+            let (_profile, location, _listener) = location_with_listener(&format!("pty-ends-{n}-{m}"));
+            let mut stderr = Vec::new();
+            let mut attempts = 0;
+
+            let relayed = super::try_relay_with(
+                &folder_of(Ok(location)),
+                &Login {
+                    exec: exec.clone(),
+                    elevation: None,
+                },
+                &mut stderr,
+                None,
+                std::io::empty(),
+                &mut Never,
+                &mut |_conn, _modes, _login| {
+                    attempts += 1;
+                    Ok(Interactive::Pumped(Pumped {
+                        outcome: outcome(),
+                        heard: true,
+                    }))
+                },
+            )
+            .unwrap();
+
+            assert_eq!(attempts, 1, "{n}-{m}: nothing connects again");
+            assert_eq!(relayed, Some(code), "{n}-{m}");
+            assert_eq!(String::from_utf8(stderr).unwrap(), line, "{n}-{m}");
+        }
+    }
+}
+
 // The input worker of a terminal session -----
 
 use super::Input;

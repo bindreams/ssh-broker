@@ -80,7 +80,7 @@ pub fn ask_with<R: Read, W: Write>(
     if pumped.no_answer() {
         Asked::Unanswered
     } else {
-        Asked::Code(pumped.code())
+        Asked::Code(pumped.finish(err))
     }
 }
 

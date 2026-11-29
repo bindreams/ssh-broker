@@ -90,7 +90,35 @@ fn a_crash_after_a_frame_is_not_unanswered() {
         code, 255,
         "the exec relay's code for a peer that closed without an exit"
     );
-    assert_eq!(err, "partial\r\n");
+    assert_eq!(
+        err,
+        "partial\r\nssh-broker: the agent closed the connection without sending the command's exit status; the \
+         command may or may not have finished\n"
+    );
+}
+
+#[test]
+fn a_connection_that_breaks_after_a_frame_exits_254_and_says_so() {
+    use std::io::Read as _;
+    let mut half = Vec::new();
+    write_data(&mut half, Stream::Stderr, b"partial\r\n").unwrap();
+    let mut err = Vec::new();
+    let Asked::Code(code) = logout_on(
+        &mut half.as_slice().chain(Failing(std::io::ErrorKind::ConnectionReset)),
+        &mut Vec::new(),
+        &mut err,
+    ) else {
+        panic!("the agent sent a frame, so it was not unanswered");
+    };
+    assert_eq!(code, 254);
+    let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        format!(
+            "partial\r\nssh-broker: the connection to the agent broke (transport read failed: {reset}); the command \
+             may or may not have finished\n"
+        )
+    );
 }
 
 // Which socket -----

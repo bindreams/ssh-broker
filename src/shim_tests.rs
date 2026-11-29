@@ -181,6 +181,12 @@ fn exec_shim_dead_agent_is_255_not_command_failure() {
     let code = super::run_exec_on(crx, ctx, &hs, &mut out, &mut err, std::io::empty()).unwrap();
     agent.join().unwrap();
     assert_eq!(code, 255, "a dead agent (no EXIT frame) must map to 255");
+    assert_eq!(out, b"partial output");
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "ssh-broker: the agent closed the connection without sending the command's exit status; the command may or \
+         may not have finished\n"
+    );
 }
 
 #[test]
@@ -885,7 +891,7 @@ fn a_refusal_in_place_of_the_answer_does_not_start_the_input_either() {
     let mut err = Vec::new();
     let pumped = pump_exec(refusal.as_slice(), Vec::new(), &mut err, keep.forwarding(stdin));
 
-    assert_eq!(pumped.code(), 255);
+    assert_eq!(pumped.finish(&mut Vec::new()), 255);
     assert_eq!(err, b"no");
     was_dropped.recv().expect("the input is dropped with the pump");
     assert_eq!(reads.load(Ordering::SeqCst), 0);
@@ -982,6 +988,78 @@ fn only_a_connection_that_ended_without_a_byte_from_the_agent_is_unanswered() {
     }
 }
 
+/// A client whose connection ended after the agent had said something says why before it exits, and the code is
+/// the one it was: the connection that broke or closed without the command's exit status gets a line, the rest
+/// none.
+#[test]
+fn a_connection_that_ends_without_the_exit_status_after_the_agent_spoke_is_said_on_stderr() {
+    use std::io::ErrorKind::{ConnectionReset, PermissionDenied};
+    let transport = |kind| Err(PumpError::Transport(std::io::Error::from(kind)));
+    let closed = "ssh-broker: the agent closed the connection without sending the command's exit status; the command \
+                  may or may not have finished\n";
+    let broke = |cause: &str| {
+        format!("ssh-broker: the connection to the agent broke ({cause}); the command may or may not have finished\n")
+    };
+    let reset = std::io::Error::from(ConnectionReset).to_string();
+    let denied = std::io::Error::from(PermissionDenied).to_string();
+    type End = Result<Outcome, PumpError>;
+    let cases: [(&str, End, bool, i32, String); 7] = [
+        ("exited", Ok(Outcome::Exited(3)), true, 3, String::new()),
+        ("closed", Ok(Outcome::PeerClosed), true, 255, closed.to_owned()),
+        (
+            "reset",
+            transport(ConnectionReset),
+            true,
+            254,
+            broke(&format!("transport read failed: {reset}")),
+        ),
+        (
+            "a transport failure before a byte",
+            transport(PermissionDenied),
+            false,
+            254,
+            broke(&format!("transport read failed: {denied}")),
+        ),
+        (
+            "cut mid-frame",
+            Err(PumpError::Protocol(anyhow::anyhow!("stream truncated"))),
+            true,
+            254,
+            broke("protocol error: stream truncated"),
+        ),
+        (
+            "the shim's own output broke",
+            Err(PumpError::Sink(anyhow::anyhow!("stdout is closed"))),
+            true,
+            254,
+            String::new(),
+        ),
+        (
+            "handed back",
+            Ok(Outcome::HandedBack("why".into())),
+            true,
+            254,
+            String::new(),
+        ),
+    ];
+    for (name, outcome, heard, code, line) in cases {
+        let mut err = Vec::new();
+        assert_eq!(Pumped { outcome, heard }.finish(&mut err), code, "{name}");
+        assert_eq!(String::from_utf8(err).unwrap(), line, "{name}");
+    }
+}
+
+/// A line that cannot be written does not change the exit code.
+#[test]
+fn a_broken_stderr_does_not_change_the_code_of_a_connection_that_ended() {
+    use crate::test_support::ClosedStream;
+    let reset = || Err(PumpError::Transport(std::io::ErrorKind::ConnectionReset.into()));
+    for (outcome, code) in [(Ok(Outcome::PeerClosed), 255), (reset(), 254)] {
+        let pumped = Pumped { outcome, heard: true };
+        assert_eq!(pumped.finish(&mut ClosedStream), code);
+    }
+}
+
 #[test]
 fn the_pump_notes_whether_the_agent_sent_a_byte() {
     let mut silent: &[u8] = b"";
@@ -992,7 +1070,7 @@ fn the_pump_notes_whether_the_agent_sent_a_byte() {
     write_frame(&mut exit, FrameKind::Exit, &ExitCode(3).encode()).unwrap();
     let pumped = super::pump_heard(&mut exit.as_slice(), &mut FrameReader::new(), &mut TestSink::default());
     assert!(pumped.heard && !pumped.no_answer());
-    assert_eq!(pumped.code(), 3);
+    assert_eq!(pumped.finish(&mut Vec::new()), 3);
 }
 
 #[test]

@@ -278,6 +278,20 @@ pub fn agent_ended_unanswered() -> &'static str {
     "ssh-broker: the agent ended before it answered; the command may or may not have run"
 }
 
+/// What a client of the agent (the shim, `logout`) says when the agent closed the connection without the command's
+/// exit status, after it had sent something: the client cannot know whether the command finished. No line
+/// terminator.
+pub fn agent_closed_without_exit_status() -> &'static str {
+    "ssh-broker: the agent closed the connection without sending the command's exit status; the command may or may \
+     not have finished"
+}
+
+/// What a client of the agent (the shim, `logout`) says when the connection to the agent broke before the command's
+/// exit status came; `cause` is the error. No line terminator.
+pub fn agent_connection_broke(cause: &str) -> String {
+    format!("ssh-broker: the connection to the agent broke ({cause}); the command may or may not have finished")
+}
+
 /// `elevate` in a session of an account whose agent runs below High, which has no request socket.
 pub fn elevation_needs_high_agent() -> String {
     "ssh-broker: elevate needs an account whose agent runs at High, and this account's agent does not.\r\n".to_owned()
