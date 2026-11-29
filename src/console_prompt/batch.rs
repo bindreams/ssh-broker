@@ -27,7 +27,7 @@ pub(super) const BATCH: usize = 32;
 const EVT_KEY: u16 = 0x0001;
 
 /// The console's input queue.
-pub(super) trait InputQueue {
+pub(crate) trait InputQueue {
     /// How many records are in the queue now.
     fn queued(&mut self) -> windows::core::Result<u32>;
 

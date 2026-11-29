@@ -10,7 +10,7 @@ use crate::protocol::{
     write_frame,
 };
 use crate::relay::{FrameSink, Outcome, TestSink, duplex, write_data, write_hand_back, write_serving};
-use crate::test_support::asked_policies;
+use crate::test_support::{asked_policies, said};
 use std::io::Write;
 
 #[test]
@@ -181,6 +181,12 @@ fn exec_shim_dead_agent_is_255_not_command_failure() {
     let code = super::run_exec_on(crx, ctx, &hs, &mut out, &mut err, std::io::empty()).unwrap();
     agent.join().unwrap();
     assert_eq!(code, 255, "a dead agent (no EXIT frame) must map to 255");
+    assert_eq!(out, b"partial output");
+    assert_eq!(
+        said(err),
+        "ssh-broker: the agent closed the connection without sending an exit status; whether what it was running \
+         finished is not known\n"
+    );
 }
 
 #[test]
@@ -209,6 +215,69 @@ fn exec_shim_truncated_stream_is_254() {
     let code = super::run_exec_on(crx, ctx, &hs, &mut out, &mut err, std::io::empty()).unwrap();
     agent.join().unwrap();
     assert_eq!(code, 254, "a truncated frame must map to 254");
+    assert_eq!(
+        said(err),
+        "ssh-broker: the connection to the agent failed (protocol error: stream truncated: 3 buffered byte(s) \
+         without a complete frame); whether what it was running finished is not known\n"
+    );
+}
+
+/// An agent that reads the handshake and closes without a byte may have started the command: 255, and the line
+/// says so, not that the agent closed without an exit status.
+#[test]
+fn exec_shim_whose_agent_closes_without_a_byte_says_it_ended_unanswered() {
+    let (server, client) = duplex();
+    let (mut srx, stx) = server.split();
+    let (crx, ctx) = client.split();
+
+    let agent = std::thread::spawn(move || {
+        let _ = read_one_frame(&mut srx, &mut FrameReader::new()).unwrap();
+        drop(stx);
+    });
+
+    let hs = Handshake {
+        mode: Mode::Exec,
+        command: Some("x".into()),
+        ..Handshake::pty_default()
+    };
+    let mut err = Vec::new();
+    let code = super::run_exec_on(crx, ctx, &hs, &mut Vec::new(), &mut err, std::io::empty()).unwrap();
+    agent.join().unwrap();
+    assert_eq!(code, 255);
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "ssh-broker: the agent ended before it answered; the command may or may not have run\n"
+    );
+}
+
+/// The command's stderr stopped in the middle of a line when the agent closed: the shim's line starts on a line of
+/// its own.
+#[test]
+fn exec_shim_line_after_a_partial_stderr_line_starts_on_its_own_line() {
+    let (server, client) = duplex();
+    let (mut srx, mut stx) = server.split();
+    let (crx, ctx) = client.split();
+
+    let agent = std::thread::spawn(move || {
+        let _ = read_one_frame(&mut srx, &mut FrameReader::new()).unwrap();
+        write_serving(&mut stx).unwrap();
+        write_data(&mut stx, Stream::Stderr, b"50%").unwrap();
+    });
+
+    let hs = Handshake {
+        mode: Mode::Exec,
+        command: Some("x".into()),
+        ..Handshake::pty_default()
+    };
+    let mut err = Vec::new();
+    let code = super::run_exec_on(crx, ctx, &hs, &mut Vec::new(), &mut err, std::io::empty()).unwrap();
+    agent.join().unwrap();
+    assert_eq!(code, 255);
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "50%\nssh-broker: the agent closed the connection without sending an exit status; whether what it was \
+         running finished is not known\n"
+    );
 }
 
 #[test]
@@ -885,7 +954,7 @@ fn a_refusal_in_place_of_the_answer_does_not_start_the_input_either() {
     let mut err = Vec::new();
     let pumped = pump_exec(refusal.as_slice(), Vec::new(), &mut err, keep.forwarding(stdin));
 
-    assert_eq!(pumped.code(), 255);
+    assert_eq!(pumped.finish(&mut Vec::new(), None), 255);
     assert_eq!(err, b"no");
     was_dropped.recv().expect("the input is dropped with the pump");
     assert_eq!(reads.load(Ordering::SeqCst), 0);
@@ -982,6 +1051,119 @@ fn only_a_connection_that_ended_without_a_byte_from_the_agent_is_unanswered() {
     }
 }
 
+/// A client whose connection ended after the agent had said something says why before it exits, and the code is
+/// the one it was: a connection that failed or was closed without an exit status gets a line, with the whole chain
+/// of the error, the rest none.
+#[test]
+fn a_connection_that_ends_without_the_exit_status_after_the_agent_spoke_is_said_on_stderr() {
+    use std::io::ErrorKind::{ConnectionReset, PermissionDenied};
+    let transport = |kind| Err(PumpError::Transport(std::io::Error::from(kind)));
+    let closed = "ssh-broker: the agent closed the connection without sending an exit status; whether what it was \
+                  running finished is not known\n";
+    let failed = |cause: &str| {
+        format!(
+            "ssh-broker: the connection to the agent failed ({cause}); whether what it was running finished is not \
+             known\n"
+        )
+    };
+    let reset = std::io::Error::from(ConnectionReset).to_string();
+    let denied = std::io::Error::from(PermissionDenied).to_string();
+    type End = Result<Outcome, PumpError>;
+    let cases: [(&str, End, bool, i32, String); 9] = [
+        ("exited", Ok(Outcome::Exited(3)), true, 3, String::new()),
+        ("closed", Ok(Outcome::PeerClosed), true, 255, closed.to_owned()),
+        (
+            "reset",
+            transport(ConnectionReset),
+            true,
+            254,
+            failed(&format!("transport read failed: {reset}")),
+        ),
+        (
+            "a transport failure before a byte",
+            transport(PermissionDenied),
+            false,
+            254,
+            failed(&format!("transport read failed: {denied}")),
+        ),
+        (
+            "a transport failure with causes",
+            Err(PumpError::Transport(std::io::Error::new(
+                PermissionDenied,
+                anyhow::anyhow!("the cause").context("the context"),
+            ))),
+            true,
+            254,
+            failed("transport read failed: the context: the cause"),
+        ),
+        (
+            "cut mid-frame",
+            Err(PumpError::Truncated { buffered: 3 }),
+            true,
+            254,
+            failed("protocol error: stream truncated: 3 buffered byte(s) without a complete frame"),
+        ),
+        (
+            "a protocol error with causes",
+            Err(PumpError::Protocol(
+                anyhow::anyhow!("unknown stream tag 9").context("an undecodable DATA frame"),
+            )),
+            true,
+            254,
+            failed("protocol error: an undecodable DATA frame: unknown stream tag 9"),
+        ),
+        (
+            "the shim's own output broke, or it refused the agent's frame",
+            Err(PumpError::Sink(anyhow::anyhow!("stdout is closed"))),
+            true,
+            254,
+            "ssh-broker: the agent's answer could not be relayed (sink failed: stdout is closed); whether what it \
+             was running finished is not known\n"
+                .to_owned(),
+        ),
+        (
+            "handed back",
+            Ok(Outcome::HandedBack("why".into())),
+            true,
+            254,
+            "ssh-broker: the agent handed the request back, which it never does: why\n".to_owned(),
+        ),
+    ];
+    for (name, outcome, heard, code, line) in cases {
+        let mut err = Vec::new();
+        assert_eq!(Pumped { outcome, heard }.finish(&mut err, None), code, "{name}");
+        assert_eq!(said(err), line, "{name}");
+    }
+}
+
+/// The line starts with a line break only after the agent has sent something, which may have left the terminal
+/// mid-line: before a byte it is the first thing on stderr.
+#[test]
+fn the_line_follows_a_line_break_only_after_the_agent_sent_something() {
+    let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    let line = format!(
+        "ssh-broker: the connection to the agent failed (transport read failed: {denied}); whether what it was \
+         running finished is not known\n"
+    );
+    for (heard, said) in [(false, line.clone()), (true, format!("\n{line}"))] {
+        let outcome = Err(PumpError::Transport(std::io::ErrorKind::PermissionDenied.into()));
+        let mut err = Vec::new();
+        assert_eq!(Pumped { outcome, heard }.finish(&mut err, None), 254, "heard: {heard}");
+        assert_eq!(String::from_utf8(err).unwrap(), said, "heard: {heard}");
+    }
+}
+
+/// A line that cannot be written does not change the exit code.
+#[test]
+fn a_broken_stderr_does_not_change_the_code_of_a_connection_that_ended() {
+    use crate::test_support::ClosedStream;
+    let reset = || Err(PumpError::Transport(std::io::ErrorKind::ConnectionReset.into()));
+    for (outcome, code) in [(Ok(Outcome::PeerClosed), 255), (reset(), 254)] {
+        let pumped = Pumped { outcome, heard: true };
+        assert_eq!(pumped.finish(&mut ClosedStream, None), code);
+    }
+}
+
 #[test]
 fn the_pump_notes_whether_the_agent_sent_a_byte() {
     let mut silent: &[u8] = b"";
@@ -992,7 +1174,7 @@ fn the_pump_notes_whether_the_agent_sent_a_byte() {
     write_frame(&mut exit, FrameKind::Exit, &ExitCode(3).encode()).unwrap();
     let pumped = super::pump_heard(&mut exit.as_slice(), &mut FrameReader::new(), &mut TestSink::default());
     assert!(pumped.heard && !pumped.no_answer());
-    assert_eq!(pumped.code(), 3);
+    assert_eq!(pumped.finish(&mut Vec::new(), None), 3);
 }
 
 #[test]

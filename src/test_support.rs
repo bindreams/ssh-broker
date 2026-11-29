@@ -1,5 +1,5 @@
 //! Helpers shared by the unit tests on every host: the elevation policies a login can ask for, a closed standard
-//! stream, and the stand-in for the sshd step's task. The Windows-only helpers are in the `windows` submodule, re-exported here.
+//! stream, a client's stderr without its line break, and the stand-in for the sshd step's task. The Windows-only helpers are in the `windows` submodule, re-exported here.
 
 use crate::protocol::ElevationPolicy;
 
@@ -31,6 +31,16 @@ impl std::io::Write for ClosedStream {
     fn flush(&mut self) -> std::io::Result<()> {
         Err(std::io::ErrorKind::BrokenPipe.into())
     }
+}
+
+/// What a client of the agent wrote on `stderr`, without the line break before its own line (the last), which tests
+/// that are not about that break leave alone.
+pub fn said(stderr: impl Into<Vec<u8>>) -> String {
+    let mut text = String::from_utf8(stderr.into()).unwrap();
+    if let Some(at) = text.trim_end_matches('\n').rfind('\n') {
+        text.remove(at);
+    }
+    text
 }
 
 /// What the stand-in task and the tests around it record, in order.

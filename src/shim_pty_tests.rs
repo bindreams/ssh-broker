@@ -1360,6 +1360,237 @@ fn a_close_without_a_byte_is_not_a_hand_back() {
     assert!(!text.contains("falling back"), "{text}");
 }
 
+// A connection that ends after the agent answered -----
+
+use crate::test_support::said;
+
+const CLOSED_WITHOUT_EXIT: &str = "ssh-broker: the agent closed the connection without sending an exit status; \
+                                   whether what it was running finished is not known\n";
+
+/// The line of a connection to the agent that failed with `cause`.
+fn failed_line(cause: &str) -> String {
+    format!(
+        "ssh-broker: the connection to the agent failed ({cause}); whether what it was running finished is not known\n"
+    )
+}
+
+/// A command whose agent answers `Serving` and closes without the exit status exits 255 and says so: the command
+/// may have finished or not.
+#[test]
+fn a_command_whose_agent_closes_after_serving_without_an_exit_status_exits_255_and_says_so() {
+    use crate::protocol::{FrameKind, FrameReader, read_one_frame};
+    let (_profile, location, listener) = location_with_listener("closed-served");
+    let agent = CountingAgent::start(listener, location.path(), |_, mut rx, mut tx| {
+        let mut frames = FrameReader::new();
+        assert_eq!(read_one_frame(&mut rx, &mut frames).unwrap().kind, FrameKind::Handshake);
+        crate::relay::write_serving(&mut tx).unwrap();
+        // The stdin-EOF marker is read, so nothing is unread at the close: an orderly close, not a reset.
+        read_one_frame(&mut rx, &mut frames).unwrap();
+        After::Keep
+    });
+    let mut stderr = Vec::new();
+
+    let relayed = super::try_relay_with(
+        &folder_of(Ok(location)),
+        &Login {
+            exec: Some(exec("shutdown /r /f /t 0")),
+            elevation: None,
+        },
+        &mut stderr,
+        None,
+        std::io::empty(),
+        &mut Never,
+        &mut |_conn, _modes, _login| panic!("a command without a terminal used the console relay"),
+    )
+    .unwrap();
+    assert_eq!(agent.finish(), 1);
+
+    assert_eq!(relayed, Some(255));
+    assert_eq!(said(stderr), CLOSED_WITHOUT_EXIT);
+}
+
+/// A command whose connection the agent resets after `Serving` exits 254 and says the connection failed, with the
+/// error. The agent closes with the shim's input unread, which resets the connection (`afunix::ConnTx::shutdown_both`).
+///
+/// The input is one frame and then a read that waits on the test, so no write of the shim's is under way at the
+/// reset: with one, the read can fail with `WSAECONNABORTED` instead of `WSAECONNRESET`.
+/// The agent has read into the frame's payload, so the frame's last write has landed.
+#[test]
+fn a_command_whose_connection_breaks_after_serving_exits_254_and_says_so() {
+    use crate::protocol::{FrameKind, FrameReader, HEADER_LEN, read_one_frame};
+    use std::io::{Read as _, Write as _};
+    let (_profile, location, listener) = location_with_listener("broke-served");
+    let agent = CountingAgent::start(listener, location.path(), |_, mut rx, mut tx| {
+        assert_eq!(
+            read_one_frame(&mut rx, &mut FrameReader::new()).unwrap().kind,
+            FrameKind::Handshake
+        );
+        crate::relay::write_serving(&mut tx).unwrap();
+        // The header, the stream's tag and `x`; `y` is left unread.
+        rx.read_exact(&mut [0u8; HEADER_LEN + 2]).unwrap();
+        After::Keep
+    });
+    let (stdin, mut typed) = std::io::pipe().unwrap();
+    typed.write_all(b"xy").unwrap();
+    let mut stderr = Vec::new();
+
+    let relayed = super::try_relay_with(
+        &folder_of(Ok(location)),
+        &Login {
+            exec: Some(exec("shutdown /r /f /t 0")),
+            elevation: None,
+        },
+        &mut stderr,
+        None,
+        stdin,
+        &mut Never,
+        &mut |_conn, _modes, _login| panic!("a command without a terminal used the console relay"),
+    )
+    .unwrap();
+    assert_eq!(agent.finish(), 1);
+    drop(typed);
+
+    assert_eq!(relayed, Some(254));
+    let reset = std::io::Error::from_raw_os_error(10054); // WSAECONNRESET
+    assert_eq!(said(stderr), failed_line(&format!("transport read failed: {reset}")));
+}
+
+/// A session with a terminal, with and without a command, whose connection ends after the agent answered says why
+/// once the console relay has returned (it restores the console first).
+#[test]
+fn a_session_with_a_terminal_whose_connection_ends_after_the_answer_says_why_after_the_relay() {
+    use super::Interactive;
+    use crate::relay::{Outcome, PumpError};
+    use crate::shim::Pumped;
+    let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset).to_string();
+    for (n, exec) in [(0, None), (1, Some(exec_with_terminal("shutdown /r /f /t 0")))] {
+        type End = fn() -> Result<Outcome, PumpError>;
+        let ends: [(End, i32, String); 2] = [
+            (|| Ok(Outcome::PeerClosed), 255, CLOSED_WITHOUT_EXIT.to_owned()),
+            (
+                || Err(PumpError::Transport(std::io::ErrorKind::ConnectionReset.into())),
+                254,
+                failed_line(&format!("transport read failed: {reset}")),
+            ),
+        ];
+        for (m, (outcome, code, line)) in ends.into_iter().enumerate() {
+            let (_profile, location, _listener) = location_with_listener(&format!("pty-ends-{n}-{m}"));
+            let mut stderr = Vec::new();
+            let mut attempts = 0;
+
+            let relayed = super::try_relay_with(
+                &folder_of(Ok(location)),
+                &Login {
+                    exec: exec.clone(),
+                    elevation: None,
+                },
+                &mut stderr,
+                None,
+                std::io::empty(),
+                &mut Never,
+                &mut |_conn, _modes, _login| {
+                    attempts += 1;
+                    Ok(Interactive::Pumped(Pumped {
+                        outcome: outcome(),
+                        heard: true,
+                    }))
+                },
+            )
+            .unwrap();
+
+            assert_eq!(attempts, 1, "{n}-{m}: nothing connects again");
+            assert_eq!(relayed, Some(code), "{n}-{m}");
+            assert_eq!(said(stderr), line, "{n}-{m}");
+        }
+    }
+}
+
+/// A session with a terminal whose input worker failed on its own shut the connection down itself, so an end of the
+/// pump that the shutdown gives (a close, a failed read, or a frame it cut) says nothing of the agent: the line names
+/// the input's failure, and the code is the pump's. An end the shutdown cannot give (a frame that does not decode, a
+/// sink failure) gets its own line; an exit status that came first is the code, with no line.
+#[test]
+fn a_session_whose_input_failed_says_so_and_not_that_the_agent_did() {
+    use super::Interactive;
+    use crate::relay::{Outcome, PumpError};
+    use crate::shim::Pumped;
+    let input_line = "ssh-broker: the session's input failed (the console's input could not be read: the cause); \
+                      whether what it was running finished is not known\n";
+    let protocol_line = failed_line("protocol error: bad frame kind 99");
+    let sink_line = "ssh-broker: the agent's answer could not be relayed (sink failed: stdout is closed); whether \
+                     what it was running finished is not known\n";
+    type End = fn() -> Result<Outcome, PumpError>;
+    let ends: [(End, i32, &str); 6] = [
+        (|| Ok(Outcome::PeerClosed), 255, input_line),
+        (
+            || Err(PumpError::Transport(std::io::ErrorKind::ConnectionAborted.into())),
+            254,
+            input_line,
+        ),
+        (|| Err(PumpError::Truncated { buffered: 3 }), 254, input_line),
+        (
+            || Err(PumpError::Protocol(anyhow::anyhow!("bad frame kind 99"))),
+            254,
+            &protocol_line,
+        ),
+        (
+            || Err(PumpError::Sink(anyhow::anyhow!("stdout is closed"))),
+            254,
+            sink_line,
+        ),
+        (|| Ok(Outcome::Exited(3)), 3, ""),
+    ];
+    for (n, (outcome, code, line)) in ends.into_iter().enumerate() {
+        let (_profile, location, _listener) = location_with_listener(&format!("input-failed-{n}"));
+        let mut stderr = Vec::new();
+
+        let relayed = super::try_relay_with(
+            &folder_of(Ok(location)),
+            &Login {
+                exec: None,
+                elevation: None,
+            },
+            &mut stderr,
+            None,
+            std::io::empty(),
+            &mut Never,
+            &mut |_conn, _modes, _login| {
+                Ok(Interactive::InputFailed(
+                    Pumped {
+                        outcome: outcome(),
+                        heard: true,
+                    },
+                    anyhow::anyhow!("the cause").context("the console's input could not be read"),
+                ))
+            },
+        )
+        .unwrap();
+
+        assert_eq!(relayed, Some(code), "{n}");
+        assert_eq!(said(stderr), line, "{n}");
+    }
+}
+
+/// A write of the input worker's that failed because the agent's side is gone ends the worker as the agent's doing,
+/// which the pump sees too; any other failure is the worker's own, with its cause.
+#[test]
+fn a_failed_input_write_is_the_workers_own_unless_the_agent_is_gone() {
+    use super::{InputEnd, send_failed};
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, PermissionDenied};
+    for kind in [ConnectionReset, ConnectionAborted, BrokenPipe] {
+        let end = send_failed(anyhow::Error::new(std::io::Error::from(kind)).context("transport"));
+        assert!(matches!(end, InputEnd::Ended), "{kind:?}");
+    }
+    let denied = std::io::Error::from(PermissionDenied);
+    let InputEnd::Failed(e) = send_failed(anyhow::Error::new(std::io::Error::from(PermissionDenied))) else {
+        panic!("a write that failed while the agent was there is the worker's own failure");
+    };
+    assert_eq!(
+        format!("{e:#}"),
+        format!("the input could not be sent to the agent: {denied}")
+    );
+}
+
 // The input worker of a terminal session -----
 
 use super::Input;
@@ -1383,24 +1614,22 @@ fn the_input_worker_is_not_started_until_the_answer_and_then_gets_the_write_half
     input.end(|| {}, |_| panic!("a started worker is joined, not closed unstarted"));
 }
 
-/// Teardown of a worker that was started stops it, then joins it.
+/// Teardown of a worker that was started stops it, then joins it, and gives what it returned.
 #[test]
 fn a_started_input_worker_is_stopped_then_joined() {
     let (release, wait_for_stop) = mpsc::channel::<()>();
-    let finished = Arc::new(AtomicBool::new(false));
     let mut input = Input::Waiting(());
     input
         .start(|()| {
-            let finished = Arc::clone(&finished);
             std::thread::spawn(move || {
                 // Ends only when told to stop, as the console read does when woken.
                 wait_for_stop.recv().unwrap();
-                finished.store(true, Ordering::SeqCst);
+                "how it ended"
             })
         })
         .unwrap();
     let mut stopped = 0;
-    input.end(
+    let ended = input.end(
         || {
             stopped += 1;
             release.send(()).unwrap();
@@ -1408,16 +1637,16 @@ fn a_started_input_worker_is_stopped_then_joined() {
         |()| panic!("a started worker is not closed unstarted"),
     );
     assert_eq!(stopped, 1);
-    assert!(finished.load(Ordering::SeqCst), "the worker was not joined");
+    assert_eq!(ended, Some("how it ended"), "the worker was not joined");
     // Ended is ended: nothing more happens.
-    input.end(|| panic!("stopped twice"), |()| panic!("closed twice"));
+    assert_eq!(input.end(|| panic!("stopped twice"), |()| panic!("closed twice")), None);
 }
 
 /// A worker that was never started (a hand-back, a refusal, a failed read) has nothing to stop or join: its
 /// write half is closed from here, so the agent sees the client go.
 #[test]
 fn an_input_worker_that_was_never_started_is_not_stopped_or_joined_and_its_write_half_is_closed() {
-    let mut input = Input::Waiting("the write half");
+    let mut input = Input::<_, ()>::Waiting("the write half");
     let mut closed = Vec::new();
     input.end(|| panic!("stopped a worker that never started"), |tx| closed.push(tx));
     assert_eq!(closed, ["the write half"]);
@@ -1622,7 +1851,7 @@ fn a_withdrawal_of_another_question_leaves_the_open_one_open() {
 fn the_size_is_sent_before_the_answer_and_both_are_whole_frames() {
     for answer in [ConsentAnswer::Allow, ConsentAnswer::Refuse] {
         let mut wire = Vec::new();
-        send_outcome(&mut wire, Some(ConsentReply { id: 7, answer }), (100, 40)).unwrap();
+        send_outcome(&mut wire, Some(ConsentReply { id: 7, answer }), (100, 40), None).unwrap();
         let mut frames = FrameReader::new();
         frames.push(&wire);
         let first = frames.next_frame().unwrap().expect("the size");
@@ -1645,13 +1874,65 @@ fn the_size_is_sent_before_the_answer_and_both_are_whole_frames() {
 #[test]
 fn a_withdrawn_question_sends_the_size_and_no_answer() {
     let mut wire = Vec::new();
-    send_outcome(&mut wire, None, (100, 40)).unwrap();
+    send_outcome(&mut wire, None, (100, 40), None).unwrap();
     let mut frames = FrameReader::new();
     frames.push(&wire);
     let only = frames.next_frame().unwrap().expect("the size");
     assert_eq!(only.kind, FrameKind::Resize);
     assert_eq!(Resize::decode(&only.payload).unwrap(), Resize { cols: 100, rows: 40 });
     assert!(frames.next_frame().unwrap().is_none(), "nothing else was sent");
+}
+
+/// A question whose typed-ahead keys could not be relayed was never shown, and the connection is broken: nothing is
+/// sent for it, neither the size nor the answer, and the error is the relay's failure.
+#[test]
+fn a_question_the_relay_failed_before_sends_nothing() {
+    let mut wire = Vec::new();
+    let failure = send_outcome(
+        &mut wire,
+        reply(7, ConsentAnswer::Refuse),
+        (100, 40),
+        Some(anyhow::anyhow!("the relay's failure")),
+    )
+    .unwrap_err();
+    assert_eq!(format!("{failure:#}"), "the relay's failure");
+    assert!(wire.is_empty(), "sent {} bytes", wire.len());
+}
+
+/// What was typed ahead of a question could not be relayed: the worker ends with that write's failure, not with the
+/// failure of the outcome's send that follows it on the same connection.
+#[test]
+fn a_question_whose_typed_ahead_keys_could_not_be_relayed_ends_with_that_failure() {
+    use super::{MouseGate, RecordRelay, ask_person_on};
+    use crate::console_prompt::fake_queue::{FakeQueue, typed};
+    let (_server, client, dir) = crate::test_support::raw_socket_pair("question-relay");
+    let (_rx, mut tx) = crate::afunix::split(client).unwrap();
+    // Shut down here, so that every write fails: the relay's and the outcome's alike.
+    tx.shutdown_both().unwrap();
+    let gate = MouseGate::default();
+    let mut relay = RecordRelay {
+        stdout: windows::Win32::Foundation::HANDLE::default(),
+        gate: &gate,
+        tx: &mut tx,
+        enc: crate::vtinput::MouseEncoder::default(),
+    };
+    let slot = ConsentSlot::default();
+    slot.put(a_question(1, "whoami")).unwrap();
+    let request = slot.take().unwrap();
+
+    let failure = ask_person_on(
+        &mut FakeQueue::with(typed("x")),
+        &mut |_| Ok(()),
+        &request,
+        &slot,
+        &std::sync::atomic::AtomicBool::new(false),
+        &mut relay,
+    )
+    .unwrap_err();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let shut_down = std::io::Error::from_raw_os_error(10058); // WSAESHUTDOWN
+    assert_eq!(format!("{failure:#}"), shut_down.to_string());
 }
 
 /// The record the shim injects to wake its own read is of a kind the relay never forwards, whatever the console keeps

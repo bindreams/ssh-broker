@@ -278,6 +278,48 @@ pub fn agent_ended_unanswered() -> &'static str {
     "ssh-broker: the agent ended before it answered; the command may or may not have run"
 }
 
+/// What a client of the agent (the shim, `logout`) says when the agent closed the connection without an exit status,
+/// after it had sent something: the client cannot know whether the command, shell or request it was running
+/// finished. No line terminator.
+pub fn agent_closed_without_exit_status() -> &'static str {
+    "ssh-broker: the agent closed the connection without sending an exit status; whether what it was running finished \
+     is not known"
+}
+
+/// `logout`'s line for [`handed_back_unexpectedly`]. `cause` is the agent's. No line terminator.
+pub fn request_handed_back(cause: &str) -> String {
+    format!("ssh-broker: {}", handed_back_unexpectedly(cause))
+}
+
+/// Why an answer cannot be used when the agent handed a request back (`logout`'s, `elevate`'s), which it never
+/// does. `cause` is the agent's.
+pub fn handed_back_unexpectedly(cause: &str) -> String {
+    format!("the agent handed the request back, which it never does: {cause}")
+}
+
+/// What a client says when the agent's answer could not be relayed: its own output failed, or the answer held a
+/// frame the client does not take. `cause` is the error's whole chain. No line terminator.
+pub fn agent_answer_not_relayed(cause: &str) -> String {
+    format!(
+        "ssh-broker: the agent's answer could not be relayed ({cause}); whether what it was running finished is not known"
+    )
+}
+
+/// What the shim says when the input of a session with a terminal failed on the shim's side (the console could not
+/// be read, or a key could not be sent) and ended the connection: the agent is not the cause. `cause` is the error's
+/// whole chain. No line terminator.
+pub fn session_input_failed(cause: &str) -> String {
+    format!("ssh-broker: the session's input failed ({cause}); whether what it was running finished is not known")
+}
+
+/// What a client of the agent (the shim, `logout`) says when the connection to the agent, or the protocol on it,
+/// failed before an exit status came; `cause` is the error. No line terminator.
+pub fn agent_connection_failed(cause: &str) -> String {
+    format!(
+        "ssh-broker: the connection to the agent failed ({cause}); whether what it was running finished is not known"
+    )
+}
+
 /// `elevate` in a session of an account whose agent runs below High, which has no request socket.
 pub fn elevation_needs_high_agent() -> String {
     "ssh-broker: elevate needs an account whose agent runs at High, and this account's agent does not.\r\n".to_owned()

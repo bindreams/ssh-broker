@@ -76,12 +76,11 @@ pub fn ask_with<R: Read, W: Write>(
     if let Err(asked) = send_request(tx, err, kind, payload, what) {
         return asked;
     }
-    let pumped = pump_heard(rx, &mut FrameReader::new(), &mut ReplySink { out, err });
+    let pumped = pump_heard(rx, &mut FrameReader::new(), &mut ReplySink { out, err: &mut *err });
     if pumped.no_answer() {
-        Asked::Unanswered
-    } else {
-        Asked::Code(pumped.code())
+        return Asked::Unanswered;
     }
+    Asked::Code(pumped.finish(err, None))
 }
 
 /// Connect with `connect`, run `ask` on the connection, and hand its exit code to `exit` **while the

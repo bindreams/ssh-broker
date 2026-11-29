@@ -67,7 +67,7 @@ pub fn is_blank_command(command: &str) -> bool {
 /// socket close as a *disconnect* and kills the child, whereas stdin-EOF is signalled by an empty
 /// `DATA(Stdin)` marker. Closing `tx` at stdin EOF would therefore kill a child that is still
 /// producing output.
-pub fn run_exec_on<R, W, O, E, I>(rx: R, tx: W, hs: &Handshake, out: O, err: E, stdin: I) -> anyhow::Result<i32>
+pub fn run_exec_on<R, W, O, E, I>(rx: R, tx: W, hs: &Handshake, out: O, mut err: E, stdin: I) -> anyhow::Result<i32>
 where
     R: Read,
     W: Write + Send + 'static,
@@ -79,14 +79,14 @@ where
         Started::Ready(keep) => keep,
         Started::Closed(e) => return Err(e),
     };
-    let pumped = pump_exec(rx, out, err, keep_open.forwarding(stdin));
+    let pumped = pump_exec(rx, out, &mut err, keep_open.forwarding(stdin));
     if let Some(cause) = pumped.handed_back() {
         anyhow::bail!("the agent handed the session back instead of running it: {cause}");
     }
     // Route the outcome through the shared exit-code policy so a dead agent (PeerClosed) is
     // 255 and a protocol error is 254 — never the in-band exit 1 that would be
     // indistinguishable from a real command's failure (e.g. `findstr`/`grep` no-match).
-    Ok(pumped.code())
+    Ok(pumped.finish(&mut err, None))
 }
 
 /// Read the agent's side of an EXEC session until its `EXIT` frame or the end of the connection. `forward` is
@@ -160,10 +160,54 @@ impl Pumped {
         }
     }
 
-    /// The shim's exit code (see [`map_outcome`]).
-    pub fn code(self) -> i32 {
+    /// The client's exit code (see [`map_outcome`]). Every end but an exit status first writes one line on `stderr`
+    /// naming the cause, [`text::agent_ended_unanswered`] and 255 for a connection the agent ended before a byte
+    /// ([`Pumped::no_answer`]). After the agent has sent anything, the line is preceded by a line break. A line that
+    /// cannot be written leaves the code as it is. Take a session's hand-back ([`Pumped::handed_back`]) before
+    /// calling this, and an unanswered connection that is to be tried again.
+    ///
+    /// `input_failure`: the client's own input failed with this and shut the connection down, so a close, a failed
+    /// read or a cut frame, which that shutdown gives, is named as the input's failure.
+    pub fn finish(self, stderr: &mut dyn Write, input_failure: Option<&anyhow::Error>) -> i32 {
+        // The input worker starts on `Serving`, so an input failure comes only after a byte, and `no_answer` below
+        // never takes one.
+        debug_assert!(
+            input_failure.is_none() || self.heard,
+            "an input failure before the agent spoke"
+        );
+        if self.no_answer() {
+            let _ = writeln!(stderr, "{}", text::agent_ended_unanswered());
+            return 255;
+        }
+        let line = match (&self.outcome, input_failure) {
+            (Ok(Outcome::Exited(_)), _) => None,
+            (Ok(Outcome::PeerClosed) | Err(PumpError::Transport(_) | PumpError::Truncated { .. }), Some(failure)) => {
+                Some(text::session_input_failed(&format!("{failure:#}")))
+            }
+            (Ok(Outcome::PeerClosed), None) => Some(text::agent_closed_without_exit_status().to_owned()),
+            (Err(e), _) if e.peer_gone() => Some(text::agent_connection_failed(&error_chain(e))),
+            (Err(e), _) => Some(text::agent_answer_not_relayed(&error_chain(e))),
+            (Ok(Outcome::HandedBack(cause)), _) => Some(text::request_handed_back(cause)),
+        };
+        if let Some(line) = line {
+            let brk = if self.heard { "\n" } else { "" };
+            let _ = writeln!(stderr, "{brk}{line}");
+        }
         map_outcome(self.outcome)
     }
+}
+
+/// `e`'s message and those of its causes, joined by `: `. Every `PumpError` message already holds its source's, so
+/// the chain is taken from the source's source on.
+fn error_chain(e: &PumpError) -> String {
+    use std::error::Error as _;
+    let mut chain = e.to_string();
+    let mut cause = e.source().and_then(|source| source.source());
+    while let Some(next) = cause {
+        chain.push_str(&format!(": {next}"));
+        cause = next.source();
+    }
+    chain
 }
 
 /// Whether an I/O error kind says the peer closed or reset the connection.
@@ -524,8 +568,8 @@ pub fn fail_open<T, K>(
 /// map to distinct nonzero codes — never 0, so a dead agent can't masquerade as success.
 ///
 /// Every [`PumpError`](crate::relay::PumpError) maps to 254 regardless of side, deliberately:
-/// from the shim's position a sink failure is its own stdout or stderr breaking, which is no
-/// more survivable than a lost agent. The distinction exists for the agent, which can keep a
+/// from the shim's position a sink failure (its own output breaking, or a frame it does not take)
+/// is no more survivable than a lost agent. The distinction exists for the agent, which can keep a
 /// session alive when only its sink failed.
 pub fn map_outcome(outcome: Result<Outcome, crate::relay::PumpError>) -> i32 {
     match outcome {
@@ -536,7 +580,7 @@ pub fn map_outcome(outcome: Result<Outcome, crate::relay::PumpError>) -> i32 {
         }
         // The callers that can run the session themselves take a hand-back before they ask for a code.
         Ok(Outcome::HandedBack(cause)) => {
-            tracing::error!("agent handed the session back, which this caller cannot run itself: {cause}");
+            tracing::error!("agent handed the session or request back, which this caller cannot run itself: {cause}");
             PROTOCOL_VIOLATION_CODE
         }
         Err(e) => {

@@ -148,7 +148,7 @@ fn pump_decode_errors_on_truncation_at_eof() {
     let result = pump_decode(&mut rx, &mut fr, &mut sink);
     writer.join().unwrap();
     assert!(
-        result.is_err(),
+        matches!(result, Err(PumpError::Truncated { buffered: 7 })),
         "truncated stream must error, got {result:?} instead of a truncation error"
     );
 }
@@ -311,8 +311,12 @@ fn a_truncated_frame_is_reported_as_the_peer_going_away() {
     let err = pump_decode(&mut a, &mut fr, &mut TestSink::default()).expect_err("truncated");
     let _ = t.join();
     assert!(
-        matches!(err, PumpError::Protocol(_)),
-        "a truncated stream must be classified as Protocol, got {err:?}"
+        matches!(err, PumpError::Truncated { buffered: 7 }),
+        "a truncated stream must be classified as Truncated, got {err:?}"
+    );
+    assert_eq!(
+        err.to_string(),
+        "protocol error: stream truncated: 7 buffered byte(s) without a complete frame"
     );
     assert!(err.peer_gone(), "a truncated stream means the peer is gone");
 }

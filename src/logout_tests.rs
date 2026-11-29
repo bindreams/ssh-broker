@@ -2,7 +2,7 @@
 use super::*;
 use crate::protocol::{ExitCode, FrameKind, FrameReader, Handshake, Mode, Stream, write_frame};
 use crate::relay::write_data;
-use crate::test_support::ClosedStream;
+use crate::test_support::{ClosedStream, said};
 use std::io::Cursor;
 
 /// What an agent would send: stderr text, then an exit code.
@@ -44,7 +44,8 @@ fn the_agents_reply_goes_to_stderr_and_its_exit_code_is_ours() {
     assert_eq!(err, "desktop\r\n");
 }
 
-/// A logout is not answered `Serving`: an agent that does is a failure, and its text is not shown.
+/// A logout is not answered `Serving`: an agent that does is a failure, its text is not shown, and the line says
+/// why.
 #[test]
 fn a_reply_that_begins_with_the_answer_serving_is_a_failure() {
     let mut server_says = Vec::new();
@@ -52,7 +53,24 @@ fn a_reply_that_begins_with_the_answer_serving_is_a_failure() {
     server_says.extend(reply("bye\r\n", 0));
     let (code, err, _) = logout(server_says);
     assert_eq!(code, 254);
-    assert_eq!(err, "");
+    let err = said(err);
+    assert!(
+        err.starts_with("ssh-broker: the agent's answer could not be relayed (") && err.contains("Serving"),
+        "{err}"
+    );
+}
+
+/// A logout is never handed back: an agent that does fails it with 254, and the line says so and why.
+#[test]
+fn a_reply_that_hands_the_request_back_is_254_and_says_why() {
+    let mut server_says = Vec::new();
+    write_frame(&mut server_says, FrameKind::HandBack, b"the reason").unwrap();
+    let (code, err, _) = logout(server_says);
+    assert_eq!(code, 254);
+    assert_eq!(
+        said(err),
+        "ssh-broker: the agent handed the request back, which it never does: the reason\n"
+    );
 }
 
 /// A connection whose read fails as told.
@@ -90,7 +108,49 @@ fn a_crash_after_a_frame_is_not_unanswered() {
         code, 255,
         "the exec relay's code for a peer that closed without an exit"
     );
-    assert_eq!(err, "partial\r\n");
+    assert_eq!(
+        said(err),
+        "partial\r\nssh-broker: the agent closed the connection without sending an exit status; whether what it was \
+         running finished is not known\n"
+    );
+}
+
+/// The agent's reply stopped in the middle of a line: the line `logout` adds starts on a line of its own.
+#[test]
+fn the_line_after_a_reply_cut_mid_line_starts_on_its_own_line() {
+    let mut half = Vec::new();
+    write_data(&mut half, Stream::Stderr, b"50%").unwrap();
+    let (code, err, _) = logout(half);
+    assert_eq!(code, 255);
+    assert_eq!(
+        err,
+        "50%\nssh-broker: the agent closed the connection without sending an exit status; whether what it was \
+         running finished is not known\n"
+    );
+}
+
+#[test]
+fn a_connection_that_breaks_after_a_frame_exits_254_and_says_so() {
+    use std::io::Read as _;
+    let mut half = Vec::new();
+    write_data(&mut half, Stream::Stderr, b"partial\r\n").unwrap();
+    let mut err = Vec::new();
+    let Asked::Code(code) = logout_on(
+        &mut half.as_slice().chain(Failing(std::io::ErrorKind::ConnectionReset)),
+        &mut Vec::new(),
+        &mut err,
+    ) else {
+        panic!("the agent sent a frame, so it was not unanswered");
+    };
+    assert_eq!(code, 254);
+    let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+    assert_eq!(
+        said(err),
+        format!(
+            "partial\r\nssh-broker: the connection to the agent failed (transport read failed: {reset}); whether what \
+             it was running finished is not known\n"
+        )
+    );
 }
 
 // Which socket -----

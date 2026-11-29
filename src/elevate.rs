@@ -264,9 +264,7 @@ pub fn elevate_on<R: Read, W: Write>(
         (Ok(Outcome::PeerClosed), false) => {
             ElevateOutcome::Unreadable("the agent closed the connection in the middle of its answer".to_owned())
         }
-        (Ok(Outcome::HandedBack(cause)), _) => ElevateOutcome::Unreadable(format!(
-            "the agent handed the request back, which it never does: {cause}"
-        )),
+        (Ok(Outcome::HandedBack(cause)), _) => ElevateOutcome::Unreadable(text::handed_back_unexpectedly(&cause)),
         (Err(e), true) => ElevateOutcome::EndUnread(e.to_string()),
         (Err(e), false) => ElevateOutcome::Unreadable(e.to_string()),
     }

@@ -18,7 +18,7 @@
 
 use crate::cmdline::{Encoding, Login, RawExec, resolve_exec};
 use crate::console_modes::ConsoleModes;
-use crate::console_prompt::ask_consent;
+use crate::console_prompt::{ConsoleInput, InputQueue, ask_consent, write_console};
 use crate::offer::text;
 use crate::protocol::{
     ConsentAnswer, ConsentReply, ConsentRequest, ConsentWithdrawal, ElevationPolicy, FrameKind, FrameReader, Handshake,
@@ -223,6 +223,9 @@ fn try_relay_at(
 enum Interactive {
     /// The relay ran; see [`Pumped`].
     Pumped(Pumped),
+    /// The relay ran, and its input worker failed on its own ([`InputEnd::Failed`]) and shut the connection down, so
+    /// a close, a failed read or a cut frame at the pump's end says nothing of the agent.
+    InputFailed(Pumped, anyhow::Error),
     /// There is no console to relay: fail open.
     NoConsole,
 }
@@ -268,11 +271,7 @@ fn try_relay_with(
             Connected::Done(code) => return Ok(code),
         };
         match interactive(conn, rescued_modes, login)? {
-            Interactive::Pumped(pumped) if pumped.no_answer() => {
-                if command.is_some() {
-                    let _ = writeln!(stderr, "{}", text::agent_ended_unanswered());
-                    return Ok(Some(255));
-                }
+            Interactive::Pumped(pumped) if pumped.no_answer() && command.is_none() => {
                 if closed_before {
                     let path = folder.location().as_ref().ok().map(|location| location.path());
                     let message = closed_twice_message(path);
@@ -290,8 +289,11 @@ fn try_relay_with(
                     hand_back_to_fail_open(cause, stderr);
                     return Ok(None);
                 }
-                return Ok(Some(pumped.code()));
+                // The console is restored, so stderr is safe.
+                return Ok(Some(pumped.finish(stderr, None)));
             }
+            // The console is restored here too.
+            Interactive::InputFailed(pumped, failure) => return Ok(Some(pumped.finish(stderr, Some(&failure)))),
             Interactive::NoConsole => return Ok(None),
         }
     }
@@ -374,18 +376,14 @@ pub(crate) fn relay_exec(
     let hs = make_handshake(&Some(cmd.to_owned()), false, Launch::Shell, term(), 80, 24, elevation);
     // Held until the session is over: the agent takes a close for a disconnect.
     let pumped = match start_exec_input(tx, &hs)? {
-        Started::Ready(keep_open) => pump_exec(rx, std::io::stdout(), std::io::stderr(), keep_open.forwarding(stdin)),
+        Started::Ready(keep_open) => pump_exec(rx, std::io::stdout(), &mut *stderr, keep_open.forwarding(stdin)),
         Started::Closed(e) => Pumped::closed(e),
     };
     if let Some(cause) = pumped.handed_back() {
         hand_back_to_fail_open(cause, stderr);
         return Ok(None);
     }
-    if pumped.no_answer() {
-        let _ = writeln!(stderr, "{}", text::agent_ended_unanswered());
-        return Ok(Some(255));
-    }
-    Ok(Some(pumped.code()))
+    Ok(Some(pumped.finish(stderr, None)))
 }
 
 /// Say, before the shim runs a session itself, that the agent handed it back and why. Both modes: the console
@@ -416,7 +414,7 @@ fn relay_interactive(conn: Socket, rescued_modes: Option<ConsoleModes>, login: &
     let (cols, rows) = console_size(modes.stdout);
     let command = login.exec.as_ref().map(|exec| exec.command.clone());
     let hs = make_handshake(&command, true, Launch::Shell, term(), cols, rows, login.elevation);
-    Ok(Interactive::Pumped(run_pty(modes, rx, FrameReader::new(), tx, &hs)?))
+    run_pty(modes, rx, FrameReader::new(), tx, &hs)
 }
 
 /// The message of a fail-open, for a location that cannot be used or a connect that failed.
@@ -699,7 +697,7 @@ fn run_pty(
     mut fr: FrameReader,
     mut tx: afunix::ConnTx,
     hs: &Handshake,
-) -> anyhow::Result<Pumped> {
+) -> anyhow::Result<Interactive> {
     let stdin_raw = modes.stdin.0 as isize;
     let stdout_raw = modes.stdout.0 as isize;
 
@@ -708,7 +706,7 @@ fn run_pty(
     // and sized the shell.
     if let Err(e) = write_frame(&mut tx, FrameKind::Handshake, &hs.encode()?) {
         return if peer_gone(&e).is_some() {
-            Ok(Pumped::closed(e))
+            Ok(Interactive::Pumped(Pumped::closed(e)))
         } else {
             Err(e)
         };
@@ -738,7 +736,7 @@ fn run_pty(
     // Ordered teardown: a started worker is stopped, woken and joined; an unstarted one has nothing parked, so no
     // console record is injected and the write half is closed. Console modes are restored by `modes` dropping at
     // scope end — AFTER the join, so the worker is provably done before the restore.
-    sink.input.end(
+    let input = sink.input.end(
         || {
             stopping.store(true, Ordering::Relaxed);
             wake_console_input(stdin_raw);
@@ -749,25 +747,29 @@ fn run_pty(
     );
 
     drop(modes); // explicit: restore console modes before we return into run_on's process::exit
-    Ok(pumped)
+    Ok(match input {
+        Some(InputEnd::Failed(failure)) => Interactive::InputFailed(pumped, failure),
+        Some(InputEnd::Ended) | None => Interactive::Pumped(pumped),
+    })
 }
 
 /// The input worker of a terminal session, which the agent's answer starts. `T` is the connection's write
 /// half, which the worker owns once it runs.
 ///
-/// Until then the write half is held here, in `Waiting`. The half or the worker's handle is held, never both.
-enum Input<T> {
+/// Until then the write half is held here, in `Waiting`. The half or the worker's handle is held, never both. `R` is
+/// what the worker returns.
+enum Input<T, R> {
     /// Not started: nothing was answered yet, or the answer was not `Serving`.
     Waiting(T),
-    Running(std::thread::JoinHandle<()>),
+    Running(std::thread::JoinHandle<R>),
     /// Over: stopped or closed.
     Ended,
 }
 
-impl<T> Input<T> {
+impl<T, R> Input<T, R> {
     /// Start the worker with `spawn`, which is given the write half. An error if already started or over
     /// (the pump takes `Serving` once, so it does not reach this).
-    fn start(&mut self, spawn: impl FnOnce(T) -> std::thread::JoinHandle<()>) -> anyhow::Result<()> {
+    fn start(&mut self, spawn: impl FnOnce(T) -> std::thread::JoinHandle<R>) -> anyhow::Result<()> {
         match std::mem::replace(self, Input::Ended) {
             Input::Waiting(tx) => {
                 *self = Input::Running(spawn(tx));
@@ -785,17 +787,20 @@ impl<T> Input<T> {
         matches!(self, Input::Running(_))
     }
 
-    /// Tear down. A started worker is stopped with `stop`, then joined; one that never started is closed with
-    /// `unstarted`, which gets the write half, and there is nothing to stop or join. Nothing at all happens
-    /// the second time.
-    fn end(&mut self, stop: impl FnOnce(), unstarted: impl FnOnce(T)) {
+    /// Tear down. A started worker is stopped with `stop`, then joined, and what it returned is returned (`None` if
+    /// it panicked); one that never started is closed with `unstarted`, which gets the write half, and there is
+    /// nothing to stop or join. Nothing at all happens the second time.
+    fn end(&mut self, stop: impl FnOnce(), unstarted: impl FnOnce(T)) -> Option<R> {
         match std::mem::replace(self, Input::Ended) {
-            Input::Waiting(tx) => unstarted(tx),
+            Input::Waiting(tx) => {
+                unstarted(tx);
+                None
+            }
             Input::Running(worker) => {
                 stop();
-                let _ = worker.join();
+                worker.join().ok()
             }
-            Input::Ended => {}
+            Input::Ended => None,
         }
     }
 }
@@ -932,7 +937,7 @@ struct StdoutSink {
     sniffer: MouseModeSniffer,
     gate: Arc<MouseGate>,
     consent: Arc<ConsentSlot>,
-    input: Input<afunix::ConnTx>,
+    input: Input<afunix::ConnTx, InputEnd>,
     stdin_raw: isize,
     stopping: Arc<AtomicBool>,
 }
@@ -999,9 +1004,27 @@ struct MouseGate {
     focus: AtomicBool,
 }
 
+/// Why the input worker ended.
+enum InputEnd {
+    /// It was told to stop, or a write found the agent's side of the connection gone, which the main pump sees too.
+    Ended,
+    /// A failure of its own: the console's input could not be read, or a write to the agent failed other than by the
+    /// agent's side being gone. The worker's shutdown of the connection then ends the main pump.
+    Failed(anyhow::Error),
+}
+
+/// How the worker ends on a write to the agent that failed with `e` ([`InputEnd`]).
+fn send_failed(e: anyhow::Error) -> InputEnd {
+    if peer_gone(&e).is_some() {
+        tracing::debug!("the input could not be sent, as the agent's side of the connection is gone: {e:#}");
+        return InputEnd::Ended;
+    }
+    InputEnd::Failed(e.context("the input could not be sent to the agent"))
+}
+
 /// The single input thread: owns `tx`, reads `ReadConsoleInputW`, re-encodes keys/mouse and
 /// re-queries the window size on resize. On any exit it FINs the socket so the agent (and the
-/// MAIN pump) observe the disconnect.
+/// MAIN pump) observe the disconnect, and returns why it ended.
 fn input_worker(
     stdin_raw: isize,
     stdout_raw: isize,
@@ -1009,12 +1032,16 @@ fn input_worker(
     gate: Arc<MouseGate>,
     consent: Arc<ConsentSlot>,
     stopping: Arc<AtomicBool>,
-) {
-    unsafe { input_loop(stdin_raw, stdout_raw, &mut tx, &gate, &consent, &stopping) };
+) -> InputEnd {
+    let end = unsafe { input_loop(stdin_raw, stdout_raw, &mut tx, &gate, &consent, &stopping) };
+    if let InputEnd::Failed(e) = &end {
+        tracing::warn!("the session's input failed, so the connection is shut down: {e:#}");
+    }
     // FIN: in the disconnect-first case this makes the agent kill the brokered shell and
     // unblocks MAIN's pump; in the EXIT case it ends the agent's drain, which keeps reading
     // until the client closes.
     let _ = tx.shutdown_both();
+    end
 }
 
 /// # Safety
@@ -1028,7 +1055,7 @@ unsafe fn input_loop(
     gate: &MouseGate,
     consent: &ConsentSlot,
     stopping: &AtomicBool,
-) {
+) -> InputEnd {
     let stdin = HANDLE(stdin_raw as *mut core::ffi::c_void);
     let stdout = HANDLE(stdout_raw as *mut core::ffi::c_void);
     let mut relay = RecordRelay {
@@ -1040,31 +1067,32 @@ unsafe fn input_loop(
     let mut recs: [INPUT_RECORD; 64] = unsafe { std::mem::zeroed() };
     loop {
         if stopping.load(Ordering::Relaxed) {
-            return;
+            return InputEnd::Ended;
         }
         let mut n = 0u32;
-        if unsafe { ReadConsoleInputW(stdin, &mut recs, &mut n) }.is_err() {
-            return; // console input closed (SSH side gone)
+        // Fails when the console input is closed (the SSH side is gone), among others.
+        if let Err(e) = unsafe { ReadConsoleInputW(stdin, &mut recs, &mut n) } {
+            return InputEnd::Failed(anyhow::Error::new(e).context("the console's input could not be read"));
         }
         // The wake record (or a real one) returns the read; re-check before processing so the
         // teardown signal is honored without forwarding the synthetic record.
         if stopping.load(Ordering::Relaxed) {
-            return;
+            return InputEnd::Ended;
         }
         // What the read returned is the session's, whether or not a question is waiting, and goes first: a question
         // wakes the read (`on_consent` always injects a wake record), and what was typed before it reached here was
         // typed before it was asked.
-        if !relay.relay(&recs[..n as usize]) {
-            return;
+        if let Err(e) = relay.relay(&recs[..n as usize]) {
+            return send_failed(e);
         }
         // A question handed over while the last one's answer was being sent is asked at once (its wake record is
         // then read as a record that says nothing). The mouse's state is dropped after each, as the question took
         // its records.
         while let Some(request) = consent.take() {
-            let connected = ask_person(stdin, stdout, &request, consent, stopping, &mut relay);
+            let sent = ask_person(stdin, stdout, &request, consent, stopping, &mut relay);
             relay.enc.reset();
-            if !connected {
-                return;
+            if let Err(e) = sent {
+                return send_failed(e);
             }
         }
     }
@@ -1080,8 +1108,8 @@ struct RecordRelay<'a> {
 }
 
 impl RecordRelay<'_> {
-    /// Send `records` in order. `false` when the connection can no longer be written to.
-    fn relay(&mut self, records: &[INPUT_RECORD]) -> bool {
+    /// Send `records` in order. An error when the connection can no longer be written to.
+    fn relay(&mut self, records: &[INPUT_RECORD]) -> anyhow::Result<()> {
         let (stdout, gate, tx, enc) = (self.stdout, self.gate, &mut *self.tx, &mut self.enc);
         for rec in records {
             match rec.EventType {
@@ -1095,18 +1123,14 @@ impl RecordRelay<'_> {
                         control_key_state: k.dwControlKeyState,
                         repeat_count: k.wRepeatCount,
                     };
-                    if write_data(tx, Stream::Pty, &vtinput::encode_key_event(&ke)).is_err() {
-                        return false;
-                    }
+                    write_data(tx, Stream::Pty, &vtinput::encode_key_event(&ke))?;
                 }
                 EVT_WINDOW_BUFFER_SIZE => {
                     // The record carries only the scrollback buffer size; the agent needs the
                     // visible window, so re-query it.
                     let (cols, rows) = console_size(stdout);
                     let r = size_to_resize(cols, rows);
-                    if write_frame(tx, FrameKind::Resize, &r.encode()).is_err() {
-                        return false;
-                    }
+                    write_frame(tx, FrameKind::Resize, &r.encode())?;
                 }
                 EVT_MOUSE => {
                     let m = unsafe { rec.Event.MouseEvent };
@@ -1119,8 +1143,8 @@ impl RecordRelay<'_> {
                     };
                     if gate.forward.load(Ordering::Relaxed) {
                         let sgr = enc.encode_sgr(&mev);
-                        if !sgr.is_empty() && write_data(tx, Stream::Pty, &sgr).is_err() {
-                            return false;
+                        if !sgr.is_empty() {
+                            write_data(tx, Stream::Pty, &sgr)?;
                         }
                     } else {
                         // Forwarding off: keep the encoder's view clean so a later enable
@@ -1135,20 +1159,18 @@ impl RecordRelay<'_> {
                 EVT_FOCUS if gate.focus.load(Ordering::Relaxed) => {
                     let focused = unsafe { rec.Event.FocusEvent }.bSetFocus.0 != 0;
                     let seq: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
-                    if write_data(tx, Stream::Pty, seq).is_err() {
-                        return false;
-                    }
+                    write_data(tx, Stream::Pty, seq)?;
                 }
                 // MENU (the shim's own wake record, [`wake_console_input`]) and anything else: ignored.
                 _ => {}
             }
         }
-        true
+        Ok(())
     }
 }
 
-/// Ask the person at this console `request`, on the console's own screen, and send the answer. `false` when the
-/// connection can no longer be written to, so the worker is over.
+/// Ask the person at this console `request`, on the console's own screen, and send the answer. An error when the
+/// connection can no longer be written to, so the worker is over: the first write that failed, whatever came after it.
 ///
 /// What is drained before the question, and what is refused, is [`ask_consent`]'s. `stopping` ends the question as a
 /// refusal. So does the agent's withdrawal of it ([`ConsentSlot::withdraw`]), but then no answer is sent: the agent
@@ -1160,13 +1182,40 @@ fn ask_person(
     consent: &ConsentSlot,
     stopping: &AtomicBool,
     relay: &mut RecordRelay<'_>,
-) -> bool {
+) -> anyhow::Result<()> {
+    ask_person_on(
+        &mut ConsoleInput(stdin),
+        &mut |text| write_console(stdout, text),
+        request,
+        consent,
+        stopping,
+        relay,
+    )
+}
+
+/// [`ask_person`] on the console's input queue and a way to write to its screen, which a test stands in for. The size
+/// sent is that of `relay`'s console.
+fn ask_person_on(
+    queue: &mut impl InputQueue,
+    write: &mut dyn FnMut(&str) -> windows::core::Result<()>,
+    request: &ConsentRequest,
+    consent: &ConsentSlot,
+    stopping: &AtomicBool,
+    relay: &mut RecordRelay<'_>,
+) -> anyhow::Result<()> {
     let _in_question = consent.in_question();
     let question = text::consent_question(&request.command, &request.cwd, text::CONSENT_ANSWER_LINE);
+    let mut relay_failure = None;
     let answer = ask_consent(
-        stdin,
-        stdout,
-        &mut |records| relay.relay(records),
+        queue,
+        write,
+        &mut |records| match relay.relay(records) {
+            Ok(()) => true,
+            Err(e) => {
+                relay_failure.get_or_insert(e);
+                false
+            }
+        },
         &question,
         &text::CONSENT_ALLOWING_ANSWERS,
         &|| stopping.load(Ordering::Relaxed) || consent.withdrawn(),
@@ -1175,29 +1224,35 @@ fn ask_person(
         tracing::warn!("the consent question could not be put on the console, so it is refused: {e}");
         ConsentAnswer::Refuse
     });
-    match send_outcome(&mut *relay.tx, consent.finish(request.id, answer), console_size(stdout)) {
-        Ok(()) => true,
-        Err(e) => {
-            tracing::debug!("the consent question's outcome could not be sent, so the connection is gone: {e:#}");
-            false
-        }
-    }
+    send_outcome(
+        &mut *relay.tx,
+        consent.finish(request.id, answer),
+        console_size(relay.stdout),
+        relay_failure,
+    )
 }
 
 /// Send the console's size, and then the answer if there is one. The question's own resize records were taken from the
 /// console's queue, so the size the agent has may be stale; it is given before the answer, so that the command an
 /// `Allow` starts is started at the size the person has, and the session is repainted at it. A question the agent
 /// withdrew has no answer, and took the resize records all the same.
+///
+/// `relay_failure`: the records drained before the question could not be relayed, so the question was never shown
+/// and the connection is broken. Nothing is sent, and that failure is the error.
 fn send_outcome(
     tx: &mut impl std::io::Write,
     reply: Option<ConsentReply>,
     (cols, rows): (u16, u16),
+    relay_failure: Option<anyhow::Error>,
 ) -> anyhow::Result<()> {
-    write_frame(tx, FrameKind::Resize, &size_to_resize(cols, rows).encode())?;
-    match reply {
+    if let Some(e) = relay_failure {
+        return Err(e);
+    }
+    let sent = write_frame(tx, FrameKind::Resize, &size_to_resize(cols, rows).encode()).and_then(|()| match reply {
         Some(reply) => write_frame(tx, FrameKind::ConsentAnswer, &reply.encode()?),
         None => Ok(()),
-    }
+    });
+    sent.map_err(|e| e.context("the consent question's outcome could not be sent"))
 }
 
 /// Wake a parked `ReadConsoleInputW` by injecting one MENU record, which the console queues as it is written and
