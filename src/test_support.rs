@@ -53,6 +53,8 @@ pub struct FakeSshdTask {
     pub register: Result<(), &'static str>,
     pub run: Result<(), &'static str>,
     pub withdraw: Result<crate::provision::sshd_task::WithdrawOutcome, &'static str>,
+    /// The withdrawal finds the step file's lock held, and waits for it (logged as `withdraw waited`).
+    pub withdraw_waits: bool,
     pub wait: Result<crate::provision::schtasks::WaitOutcome, &'static str>,
     pub report: Result<String, &'static str>,
     pub remove: Result<(), &'static str>,
@@ -66,6 +68,7 @@ impl FakeSshdTask {
             register: Ok(()),
             run: Ok(()),
             withdraw: Ok(crate::provision::sshd_task::WithdrawOutcome::Withdrawn),
+            withdraw_waits: false,
             wait: Ok(crate::provision::schtasks::WaitOutcome::Ended),
             report: Ok(format!(
                 "sshd restarted; it accepts SSH_BROKER_ELEVATION\r\n{}\r\n",
@@ -88,8 +91,13 @@ impl crate::provision::sshd_task::SshdTask for FakeSshdTask {
     fn run(&mut self) -> anyhow::Result<()> {
         self.call("run", &self.run)
     }
-    fn withdraw(&mut self) -> anyhow::Result<crate::provision::sshd_task::WithdrawOutcome> {
-        self.call("withdraw", &self.withdraw)
+    fn withdraw(&mut self, on_wait: &mut dyn FnMut()) -> anyhow::Result<crate::provision::sshd_task::WithdrawOutcome> {
+        let answer = self.call("withdraw", &self.withdraw);
+        if self.withdraw_waits {
+            on_wait();
+            self.log.borrow_mut().push("task: withdraw waited".to_owned());
+        }
+        answer
     }
     fn wait(&mut self) -> anyhow::Result<crate::provision::schtasks::WaitOutcome> {
         self.call("wait", &self.wait)

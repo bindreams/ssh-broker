@@ -1,9 +1,10 @@
 //! provision::sshd_task::step_file — the step file: the lock of the sshd step, the ticket of the run that may do it,
-//! and the record of the process of the last run that took a ticket.
+//! and the record of the process of the last run that took the lock.
 //!
-//! `install` writes a fresh ticket before it starts the task, which runs `install-sshd <generation>`; the verb that
-//! finds its generation in the ticket clears it and does the step, and any other run does nothing. Every read and
-//! write is made under the file's lock ([`HeldStepFile`]); the verb keeps the lock while it runs.
+//! `install` writes a fresh ticket before it starts the task, which runs `install-sshd <generation>`; every run
+//! records itself, the verb that finds its generation in the ticket clears it and does the step, and any other run
+//! does nothing else. Every read and write is made under the file's lock ([`HeldStepFile`]); the verb keeps the lock
+//! while it runs.
 //!
 //! The file is one line of [`LEN`] bytes, with no line break: the ticket (32 hex digits), the pid (10 digits) and
 //! the creation time in nanoseconds since 1970 (20 digits), separated by a space. A field that is not there is
@@ -21,11 +22,6 @@ pub const LEN: usize = TICKET_LEN + 1 + PID_LEN + 1 + STARTED_LEN;
 const TICKET_LEN: usize = 32;
 const PID_LEN: usize = 10;
 const STARTED_LEN: usize = 20;
-
-/// The PowerShell command that lists the processes of the exe with their command lines, as README's Upgrading gives
-/// it: a run of the step is the one whose command line has `install-sshd`.
-const FIND_STEP_PROCESSES: &str =
-    "`Get-CimInstance Win32_Process -Filter \"Name = 'ssh-broker.exe'\" | Select-Object ProcessId, CommandLine`";
 
 /// The generation of one run of `install`'s sshd step: the ticket `install` writes and the argument of the verb.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,7 +93,7 @@ impl StepProcess {
 pub struct StepFile {
     /// The generation that may run the step; `None` once a run took it, or `install` withdrew it.
     pub ticket: Option<Generation>,
-    /// The process of the last run that took a ticket.
+    /// The process of the last run that took the lock, ticket or not: the last process that may hold the exe.
     pub record: Option<StepProcess>,
 }
 
@@ -118,8 +114,7 @@ impl StepFile {
     }
 
     /// The `text` of the file at `path`: empty, or what [`render`](StepFile::render) writes. Anything else is an
-    /// error naming the file and the text, and saying how to remove the file without cutting a run of the step short:
-    /// every later `install` reads it first, so it would stop them all.
+    /// error naming the file, the text and why; `install` adds [`with_removal_advice`].
     pub fn parse(path: &Path, text: &[u8]) -> anyhow::Result<StepFile> {
         if text.is_empty() {
             return Ok(StepFile::default());
@@ -127,9 +122,7 @@ impl StepFile {
         let shown = String::from_utf8_lossy(text);
         StepFile::parse_fields(&shown).map_err(|cause| {
             anyhow::anyhow!(
-                "{} holds {shown:?}, which is not what the step file holds ({cause:#}). Remove it once no \
-                 `install-sshd` process runs: {FIND_STEP_PROCESSES} in an elevated PowerShell lists none whose \
-                 command line has `install-sshd`. Then run `install` again",
+                "{} holds {shown:?}, which is not what the step file holds ({cause:#})",
                 path.display()
             )
         })
@@ -159,6 +152,25 @@ impl StepFile {
         };
         Ok(StepFile { ticket, record })
     }
+}
+
+/// `install`'s error `e` of a step file that does not parse ([`StepFile::parse`]), followed by how to remove the file
+/// without cutting a run of the step short: every later `install` reads it first, so it would stop them all.
+pub fn with_removal_advice(e: anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{e:#}. Remove it once no `install-sshd` process runs: {} in an elevated PowerShell lists none whose command \
+         line has `install-sshd`. Then run `install` again",
+        find_step_processes()
+    )
+}
+
+/// The PowerShell command that lists the processes of the exe with their command lines, as README's Upgrading gives
+/// it: a run of the step is the one whose command line has `install-sshd`.
+fn find_step_processes() -> String {
+    format!(
+        "`Get-CimInstance Win32_Process -Filter \"Name = '{}'\" | Select-Object ProcessId, CommandLine`",
+        crate::provision::EXE_NAME
+    )
 }
 
 /// The step file, held under its lock: the lock is let go of when this is dropped.

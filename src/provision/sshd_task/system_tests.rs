@@ -36,6 +36,30 @@ fn the_step_file_is_read_back_through_its_lock_as_it_was_last_written() {
     );
 }
 
+/// Only `install`'s side, where every later `install` reads the file first, says how to remove a file that does not
+/// parse; the verb's says what the file holds.
+#[test]
+fn only_install_s_side_says_how_to_remove_a_step_file_that_does_not_parse() {
+    let dir = TempProfile::new("step-file-bad");
+    let path = dir.0.join("install-sshd.step");
+    std::fs::write(&path, "x").unwrap();
+
+    let mut verb = LockedStepFile::existing(&path).unwrap().expect("the file is there");
+    let verb_err = format!("{:#}", verb.read().unwrap_err());
+    drop(verb);
+    assert!(verb_err.contains("which is not what the step file holds"), "{verb_err}");
+    assert!(!verb_err.contains("Remove it"), "{verb_err}");
+
+    let file = open_existing(&path).unwrap().expect("the file is there");
+    let mut install = LockedStepFile::lock(file, &path, Holder::Install, &mut || {}).unwrap();
+    let install_err = format!("{:#}", install.read().unwrap_err());
+    assert!(install_err.starts_with(&verb_err), "{install_err}");
+    assert!(
+        install_err.contains("Remove it once no `install-sshd` process runs"),
+        "{install_err}"
+    );
+}
+
 /// The verb never makes the file: without it there is no ticket to take.
 #[test]
 fn the_verb_finds_no_step_file_where_there_is_none_and_makes_none() {

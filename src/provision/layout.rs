@@ -166,8 +166,8 @@ fn copy_failure(canonical: &Path, err: &std::io::Error) -> String {
         format!(
             "could not replace {}: {err}. It is in use although the agents of the logon task have exited: \
              by an agent started by hand with `ssh-broker agent`, by the shim of an open SSH session (the exe is \
-             sshd's DefaultShell), or by a run of the task {}. A run of it that began after an install withdrew its \
-             turn changes nothing and ends by itself; a sshd step that an earlier version left running may still be \
+             sshd's DefaultShell), or by a run of the task {}. A run of it that began after this install waited for \
+             an earlier sshd step changes nothing and ends by itself; a sshd step that an earlier version left running may still be \
              restarting sshd: wait for it to end as the README's Upgrading section says. Then find the processes with \
              `tasklist /fi \"imagename eq {}\"`, end them or close the SSH sessions, and run install again",
             canonical.display(),

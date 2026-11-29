@@ -2,7 +2,7 @@
 //! what the test states and logs every call and the release. The real file, lock and task are reached by
 //! `tests/sshd_config_windows.rs`, which CI runs; the wait for a recorded process is `procwait_tests`.
 use super::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::time::UNIX_EPOCH;
 
@@ -49,11 +49,12 @@ fn log(events: &Events, event: &str) {
 }
 
 /// One hold of the lock: its read answers `content`, its write answers `write`; both are logged, and so is the
-/// release.
+/// release. A write is kept in `written`, when there is one, for the test to hand on.
 struct Held<'a> {
     events: &'a Events,
     content: StepFile,
     write: Result<(), &'static str>,
+    written: Option<&'a Cell<Option<StepFile>>>,
 }
 
 impl<'a> Held<'a> {
@@ -62,6 +63,7 @@ impl<'a> Held<'a> {
             events,
             content,
             write: Ok(()),
+            written: None,
         }
     }
 }
@@ -74,6 +76,9 @@ impl HeldStepFile for Held<'_> {
 
     fn write(&mut self, file: &StepFile) -> anyhow::Result<()> {
         log(self.events, &describe(file));
+        if let Some(written) = self.written {
+            written.set(Some(*file));
+        }
         self.write.map_err(|cause| anyhow::anyhow!("{cause}"))
     }
 }
@@ -141,15 +146,17 @@ fn gone<'a>(
 
 // the verb's turn =====
 
-/// The verb that finds its own generation clears the ticket and records itself in one write, before the step, and
-/// lets go of the lock only once the step has returned: a wait that takes the lock finds the step over.
+/// The verb that finds its own generation waits for the recorded process to be gone, then clears the ticket and
+/// records itself in one write, before the step, and lets go of the lock only once the step has returned: a wait that
+/// takes the lock finds the step over.
 #[test]
-fn the_run_whose_generation_is_the_ticket_takes_it_and_does_the_step_holding_the_lock() {
+fn the_run_whose_generation_is_the_ticket_waits_for_the_recorded_process_then_takes_it_and_does_the_step() {
     let events = Events::default();
     take_turn(
         || Ok(Some(Held::of(&events, file(Some(OURS), Some(earlier()))))),
         OURS,
         me(),
+        gone(&events, &[1111]),
         || {
             log(&events, "step");
             Ok(())
@@ -158,30 +165,85 @@ fn the_run_whose_generation_is_the_ticket_takes_it_and_does_the_step_holding_the
     .unwrap();
     assert_eq!(
         events.into_inner(),
-        ["read", "write ticket none, record 4242", "step", "unlock"]
+        [
+            "read",
+            "gone? 1111",
+            "waited for 1111",
+            "write ticket none, record 4242",
+            "step",
+            "unlock"
+        ]
     );
 }
 
-/// A run of an earlier generation, or one that begins after the taker or `install` cleared the ticket, changes
-/// nothing and writes nothing: the record stays that of the run that did the step, which a later `install` waits for.
+/// A run of an earlier generation, or one that begins after the taker or `install` cleared the ticket, does no step
+/// and leaves the ticket as it found it, but runs the installed exe until it exits: it waits for the recorded process
+/// to be gone and records itself, so the record is always the last process that may hold the exe.
 #[test]
-fn a_run_whose_generation_is_not_the_ticket_leaves_the_takers_record_and_does_nothing() {
-    for ticket in [Some(OTHER), None] {
+fn a_late_run_waits_for_the_recorded_process_and_records_itself_and_does_nothing() {
+    for (ticket, written) in [
+        (Some(OTHER), "write ticket other, record 4242"),
+        (None, "write ticket none, record 4242"),
+    ] {
         let events = Events::default();
         take_turn(
             || Ok(Some(Held::of(&events, file(ticket, Some(earlier()))))),
             OURS,
             me(),
+            gone(&events, &[1111]),
             || panic!("no step is run without the ticket"),
         )
         .unwrap();
-        assert_eq!(events.into_inner(), ["read", "unlock"], "{ticket:?}");
+        assert_eq!(
+            events.into_inner(),
+            ["read", "gone? 1111", "waited for 1111", written, "unlock"],
+            "{ticket:?}"
+        );
     }
+}
+
+/// A late run that came after the taker is what a later `install`'s wait finds recorded, and waits for.
+#[test]
+fn a_later_install_waits_for_a_late_run_that_came_after_the_taker() {
+    let events = Events::default();
+    let written = Cell::new(None);
+    take_turn(
+        || {
+            Ok(Some(Held {
+                written: Some(&written),
+                ..Held::of(&events, file(None, Some(earlier())))
+            }))
+        },
+        OURS,
+        me(),
+        gone(&events, &[]),
+        || panic!("no step is run without the ticket"),
+    )
+    .unwrap();
+    let left = written.get().expect("the late run wrote the file");
+
+    let events = Events::default();
+    let look = Look {
+        held: false,
+        content: left,
+    };
+    earlier_wait(look, &[4242], &events).unwrap();
+    assert_eq!(
+        events.into_inner(),
+        ["lock", "read", "gone? 4242", "waiting", "waited for 4242", "unlock"]
+    );
 }
 
 #[test]
 fn with_no_step_file_the_verb_does_nothing() {
-    take_turn::<Held>(|| Ok(None), OURS, me(), || panic!("no step is run without the file")).unwrap();
+    take_turn::<Held>(
+        || Ok(None),
+        OURS,
+        me(),
+        |_, _| panic!("no process is waited for without the file"),
+        || panic!("no step is run without the file"),
+    )
+    .unwrap();
 }
 
 /// The step runs only once the run is recorded: otherwise `install` would not wait for its process.
@@ -197,9 +259,26 @@ fn a_run_that_cannot_record_itself_does_no_step() {
         },
         OURS,
         me(),
+        gone(&events, &[]),
         || panic!("no step is run without the record"),
     );
     assert!(result.is_err());
+}
+
+/// A recorded process that cannot be waited for may still hold the exe: the run does not replace its record, and so
+/// does no step.
+#[test]
+fn a_run_whose_recorded_process_cannot_be_waited_for_writes_nothing_and_does_no_step() {
+    let events = Events::default();
+    let result = take_turn(
+        || Ok(Some(Held::of(&events, file(Some(OURS), Some(earlier()))))),
+        OURS,
+        me(),
+        |_, _| anyhow::bail!("access denied"),
+        || panic!("no step is run before the recorded process is gone"),
+    );
+    assert!(result.is_err());
+    assert_eq!(events.into_inner(), ["read", "unlock"], "nothing is written");
 }
 
 // install's ticket =====

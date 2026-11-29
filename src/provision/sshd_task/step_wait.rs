@@ -3,7 +3,7 @@
 //!
 //! Every read and write is made holding the file's lock, and the verb holds it from before it takes the ticket until
 //! its step has returned. Its process outlives that hold by its exit, and runs the installed exe until then, so a
-//! wait that holds the lock also waits for the process the file records, that of the last run that took a ticket, to
+//! wait that holds the lock also waits for the process the file records, that of the last run that took the lock, to
 //! be gone.
 
 use std::time::{Duration, Instant};
@@ -12,24 +12,31 @@ use super::step_file::{Generation, HeldStepFile, StepFile, StepProcess};
 use crate::provision::schtasks::WaitOutcome;
 
 /// The verb's turn, as the run of `generation`, whose process is `me`. `lock` takes the step file's lock, waiting
-/// for it with no bound; `None`: there is no step file, and nothing is done. Holding it, the verb whose ticket is
-/// `generation` clears it and records itself in one write, then runs `step`; any other run writes nothing, so the
-/// record stays that of the run that did the step. The lock is let go of once `step` has returned. A record that
-/// cannot be written runs no step: `install` would not wait for it.
+/// for it with no bound; `None`: there is no step file, and nothing is done. Holding it, every run waits for the
+/// process the file records to be gone (`gone`, with no bound), then records itself, so the record is always the last
+/// process that may hold the installed exe. The run whose ticket is `generation` clears it in that same write, then
+/// runs `step`; any other run leaves the ticket as it found it. The lock is let go of once `step` has returned. A
+/// record that cannot be waited for or written runs no step: `install` would not wait for it.
 pub fn take_turn<H: HeldStepFile>(
     lock: impl FnOnce() -> anyhow::Result<Option<H>>,
     generation: Generation,
     me: StepProcess,
+    gone: impl FnOnce(&StepProcess, &mut dyn FnMut()) -> anyhow::Result<()>,
     step: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let Some(mut held) = lock()? else {
         return Ok(());
     };
-    if held.read()?.ticket == Some(generation) {
-        held.write(&StepFile {
-            ticket: None,
-            record: Some(me),
-        })?;
+    let file = held.read()?;
+    if let Some(process) = &file.record {
+        gone(process, &mut || {})?;
+    }
+    let ours = file.ticket == Some(generation);
+    held.write(&StepFile {
+        ticket: if ours { None } else { file.ticket },
+        record: Some(me),
+    })?;
+    if ours {
         step()?;
     }
     drop(held);

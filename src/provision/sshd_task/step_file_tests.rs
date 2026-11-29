@@ -120,11 +120,23 @@ fn a_text_that_is_not_a_step_file_is_an_error_naming_it() {
     }
 }
 
-/// Every later `install` reads the file first, so one that does not parse would stop them all: the error names the
-/// file and how to clear it without cutting a run of the step short.
+/// The error of a file that does not parse names the file, what it holds and why; the verb, which has no one to tell
+/// how to remove it, says only that.
 #[test]
-fn a_step_file_that_does_not_parse_is_named_with_how_to_remove_it_safely() {
+fn a_step_file_that_does_not_parse_is_named_by_what_it_holds() {
     let err = StepFile::parse(Path::new(STEP), b"x").unwrap_err();
+    assert_eq!(
+        format!("{err:#}"),
+        "C:\\ProgramData\\ssh-broker\\install-sshd.step holds \"x\", which is not what the step file holds (it is \
+         not 64 characters)"
+    );
+}
+
+/// Every later `install` reads the file first, so one that does not parse would stop them all: `install`'s error
+/// says how to clear it without cutting a run of the step short.
+#[test]
+fn install_says_how_to_remove_a_step_file_that_does_not_parse_safely() {
+    let err = with_removal_advice(StepFile::parse(Path::new(STEP), b"x").unwrap_err());
     assert_eq!(
         format!("{err:#}"),
         "C:\\ProgramData\\ssh-broker\\install-sshd.step holds \"x\", which is not what the step file holds (it is \

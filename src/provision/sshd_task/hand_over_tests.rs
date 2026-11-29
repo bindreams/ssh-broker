@@ -303,10 +303,10 @@ fn a_task_whose_start_failed_but_whose_run_took_its_turn_is_waited_for_and_its_r
     );
 }
 
-/// A start that failed and a turn that could not be withdrawn leave a run that may still do the step: it is said as
-/// a wait that failed, and the task is left registered.
+/// A start that failed and a turn that could not be withdrawn leave a run that may still do the step: both errors
+/// are said, with what a failed wait says of the task, which is left registered.
 #[test]
-fn a_task_whose_start_failed_and_whose_turn_cannot_be_withdrawn_is_said_as_a_failed_wait() {
+fn a_task_whose_start_failed_and_whose_turn_cannot_be_withdrawn_names_both_errors() {
     let log = new_log();
     let mut fake = FakeSshdTask::new(&log);
     fake.run = Err("the RPC server is unavailable");
@@ -315,14 +315,66 @@ fn a_task_whose_start_failed_and_whose_turn_cannot_be_withdrawn_is_said_as_a_fai
     assert_eq!(
         said(&log),
         [format!(
-            "Err: waiting for the task {TASK} failed (access denied); it may still run. Its report is {REPORT}. The \
-             next install waits for the task's run to end and then replaces the task. End and remove the task \
-             (`schtasks /End /TN {TASK}`, then `schtasks /Delete /TN {TASK} /F`, elevated) when it is not wanted; if \
-             the step has started meanwhile, ending it can leave sshd stopped. Check sshd at this PC: `sc query \
-             sshd`; start it with `net start sshd` if it is stopped."
+            "Err: the task {TASK} could not be started (the RPC server is unavailable) and its turn could not be \
+             withdrawn (access denied); it may still run. Its report is {REPORT}. The next install waits for the \
+             task's run to end and then replaces the task. End and remove the task (`schtasks /End /TN {TASK}`, then \
+             `schtasks /Delete /TN {TASK} /F`, elevated) when it is not wanted; if the step has started meanwhile, \
+             ending it can leave sshd stopped. Check sshd at this PC: `sc query sshd`; start it with `net start \
+             sshd` if it is stopped."
         )]
     );
     assert_eq!(calls(&log), ["register", "run", "withdraw"]);
+}
+
+/// The withdrawal waits while a run holds the step file's lock: the step line is said before that wait, once, and the
+/// hand-over goes on as for a started run when that run had taken the turn.
+#[test]
+fn a_withdrawal_that_waits_for_a_run_says_the_step_line_once_before_it_waits() {
+    let log = new_log();
+    let mut fake = FakeSshdTask::new(&log);
+    fake.run = Err("the RPC server is unavailable");
+    fake.withdraw_waits = true;
+    fake.withdraw = Ok(WithdrawOutcome::Taken);
+    fake.report = Ok(closed(&[(LineKind::Warning, "a warning")]));
+    let log = run(&mut fake);
+    assert_eq!(
+        *log.borrow(),
+        [
+            "task: register",
+            "task: run",
+            "task: withdraw",
+            &format!("said Out: {STEP_LINE}"),
+            "task: withdraw waited",
+            "task: wait",
+            "task: report",
+            "said Err: a warning",
+            "task: remove",
+        ]
+    );
+}
+
+/// The run that held the lock was not this task's run with its turn: the turn is withdrawn, and the step line said
+/// while waiting is followed by the warning that nothing was set up.
+#[test]
+fn a_withdrawal_that_waited_and_withdrew_the_turn_says_the_step_was_not_set_up() {
+    let log = new_log();
+    let mut fake = FakeSshdTask::new(&log);
+    fake.run = Err("the task is disabled");
+    fake.withdraw_waits = true;
+    let log = run(&mut fake);
+    assert_eq!(
+        said(&log),
+        [
+            format!("Out: {STEP_LINE}"),
+            "Err: sshd was not set up to accept SSH_BROKER_ELEVATION: the task ssh-broker-install-sshd could not be \
+             started: the task is disabled. Nothing of sshd's was changed; `ssh-broker elevate` works without it."
+                .to_owned(),
+        ]
+    );
+    assert_eq!(
+        calls(&log),
+        ["register", "run", "withdraw", "withdraw waited", "remove"]
+    );
 }
 
 /// What is said of a task that could not be removed: it runs nothing by itself, and the next install replaces it.

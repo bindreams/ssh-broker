@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 
-use super::step_file::{Generation, HeldStepFile, StepFile, StepProcess};
+use super::step_file::{Generation, HeldStepFile, StepFile, StepProcess, with_removal_advice};
 use super::{
     SshdTask, WithdrawOutcome, hand_over, issue_ticket, take_turn, wait_for_earlier_step, wait_for_step,
     withdraw_ticket, write_report,
@@ -31,10 +31,20 @@ pub fn report_path() -> PathBuf {
     Layout::production().install_sshd_report_path()
 }
 
-/// The step file at `path`, held under its lock; read and written through the handle that holds it.
+/// The step file at `path`, held under its lock by `holder`; read and written through the handle that holds it.
 struct LockedStepFile {
     lock: UserLock,
     path: PathBuf,
+    holder: Holder,
+}
+
+/// Which side holds the step file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holder {
+    /// `install`, which every later `install` repeats: a file that does not parse is said with how to remove it.
+    Install,
+    /// The verb, run by the task, which nobody reads at once.
+    Verb,
 }
 
 impl LockedStepFile {
@@ -44,21 +54,22 @@ impl LockedStepFile {
     fn ensure(path: &Path, on_wait: &mut dyn FnMut()) -> anyhow::Result<LockedStepFile> {
         crate::acl::ensure_admin_only_file(path)?;
         let file = open_existing(path)?.with_context(|| format!("{} was removed as it was opened", path.display()))?;
-        LockedStepFile::lock(file, path, on_wait)
+        LockedStepFile::lock(file, path, Holder::Install, on_wait)
     }
 
     /// The verb's side: the file `install` made, locked, or `None` if it is not there. It is never made here.
     fn existing(path: &Path) -> anyhow::Result<Option<LockedStepFile>> {
         match open_existing(path)? {
-            Some(file) => LockedStepFile::lock(file, path, &mut || {}).map(Some),
+            Some(file) => LockedStepFile::lock(file, path, Holder::Verb, &mut || {}).map(Some),
             None => Ok(None),
         }
     }
 
-    fn lock(file: File, path: &Path, on_wait: &mut dyn FnMut()) -> anyhow::Result<LockedStepFile> {
+    fn lock(file: File, path: &Path, holder: Holder, on_wait: &mut dyn FnMut()) -> anyhow::Result<LockedStepFile> {
         Ok(LockedStepFile {
             lock: UserLock::acquire_open(file, path, on_wait)?,
             path: path.to_owned(),
+            holder,
         })
     }
 }
@@ -79,7 +90,10 @@ impl HeldStepFile for LockedStepFile {
         file.seek(SeekFrom::Start(0))
             .and_then(|_| file.read_to_end(&mut text))
             .with_context(|| format!("read {}", self.path.display()))?;
-        StepFile::parse(&self.path, &text)
+        StepFile::parse(&self.path, &text).map_err(|e| match self.holder {
+            Holder::Install => with_removal_advice(e),
+            Holder::Verb => e,
+        })
     }
 
     fn write(&mut self, step: &StepFile) -> anyhow::Result<()> {
@@ -130,8 +144,8 @@ impl SshdTask for SystemTask<'_> {
         taskscheduler::run_task(INSTALL_SSHD_TASK)
     }
 
-    fn withdraw(&mut self) -> anyhow::Result<WithdrawOutcome> {
-        withdraw_ticket(LockedStepFile::ensure(self.step, &mut || {})?)
+    fn withdraw(&mut self, on_wait: &mut dyn FnMut()) -> anyhow::Result<WithdrawOutcome> {
+        withdraw_ticket(LockedStepFile::ensure(self.step, on_wait)?)
     }
 
     fn wait(&mut self) -> anyhow::Result<WaitOutcome> {
@@ -191,6 +205,7 @@ pub fn run_sshd_step(generation: Generation, step: impl FnOnce(&mut dyn FnMut(Li
         || LockedStepFile::existing(&path),
         generation,
         this_process()?,
+        wait_until_gone,
         || write_report(&layout.install_sshd_report_path(), step),
     )
 }

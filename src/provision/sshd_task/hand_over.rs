@@ -16,8 +16,9 @@ pub trait SshdTask {
     /// Start the task and return without waiting for it.
     fn run(&mut self) -> anyhow::Result<()>;
     /// Withdraw the ticket of the run after a [`run`](SshdTask::run) that failed (see
-    /// [`withdraw_ticket`](super::withdraw_ticket)).
-    fn withdraw(&mut self) -> anyhow::Result<WithdrawOutcome>;
+    /// [`withdraw_ticket`](super::withdraw_ticket)), taking the step file's lock; `on_wait` is called once before it
+    /// waits for a run that holds it.
+    fn withdraw(&mut self, on_wait: &mut dyn FnMut()) -> anyhow::Result<WithdrawOutcome>;
     /// Wait for the run that [`run`](SshdTask::run) started to end (see [`wait_for_step`](super::wait_for_step)).
     fn wait(&mut self) -> anyhow::Result<WaitOutcome>;
     /// The report the verb wrote.
@@ -51,13 +52,15 @@ pub fn step_line(report: &Path) -> String {
 ///
 /// A start that fails may still have queued the run, so the run's ticket is withdrawn first. If a run had already
 /// taken it, that run did the step, and the hand-over goes on as for a start that worked, without the start's error.
+/// A withdrawal that finds a run holding the step file says the step line before it waits for it.
 ///
 /// Warnings of its own (stderr): the task could not be registered, started or removed, its run ended before it
 /// created the report or no run took its turn under the bound and it was withdrawn (then the task is removed), the
 /// report could not be read, or it lacks [`REPORT_END`](super::REPORT_END) (then the whole report follows, notes
 /// included). A wait, or a withdrawal after a failed start, that cannot tell the run ended leaves the task registered
 /// and says the step may still run, that the next `install` replaces the task once its run has ended, and how to end
-/// and remove it. No step line when the step could not be handed over. No failure fails `install`.
+/// and remove it; a failed withdrawal names the start's error with its own. No step line when the step could not be
+/// handed over, unless the withdrawal waited for a run first. No failure fails `install`.
 pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut Say<'_>) {
     if let Err(e) = task.register() {
         say(
@@ -66,25 +69,41 @@ pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut S
         );
         return;
     }
-    if let Err(e) = task.run() {
+    let mut step_said = false;
+    if let Err(start) = task.run() {
         // The start may have queued the run all the same; a run that took its turn first did the step.
-        match task.withdraw() {
+        let withdrawn = task.withdraw(&mut || {
+            say(Stream::Out, &step_line(report));
+            step_said = true;
+        });
+        match withdrawn {
             Ok(WithdrawOutcome::Withdrawn) => {
                 say(
                     Stream::Err,
-                    &not_set_up(&format!("the task {INSTALL_SSHD_TASK} could not be started: {e:#}")),
+                    &not_set_up(&format!("the task {INSTALL_SSHD_TASK} could not be started: {start:#}")),
                 );
                 remove(task, say);
                 return;
             }
             Ok(WithdrawOutcome::Taken) => {}
-            Err(e) => {
-                say(Stream::Err, &wait_failed(&e, report));
+            Err(withdraw) => {
+                say(
+                    Stream::Err,
+                    &may_still_run(
+                        &format!(
+                            "the task {INSTALL_SSHD_TASK} could not be started ({start:#}) and its turn could not be \
+                             withdrawn ({withdraw:#})"
+                        ),
+                        report,
+                    ),
+                );
                 return;
             }
         }
     }
-    say(Stream::Out, &step_line(report));
+    if !step_said {
+        say(Stream::Out, &step_line(report));
+    }
     let mut warn = |text: &str| say(Stream::Err, text);
 
     match task.wait() {
@@ -108,7 +127,10 @@ pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut S
             return;
         }
         Err(e) => {
-            warn(&wait_failed(&e, report));
+            warn(&may_still_run(
+                &format!("waiting for the task {INSTALL_SSHD_TASK} failed ({e:#})"),
+                report,
+            ));
             return;
         }
     }
@@ -150,13 +172,12 @@ pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut S
 /// What becomes of a task left registered and its run (see `flow::wait_for_earlier_sshd_step`).
 const NEXT_INSTALL_REPLACES_IT: &str = "The next install waits for the task's run to end and then replaces the task.";
 
-/// The warning of a task left registered because whether its run will end, or has, is not known (`e`): it may still
-/// run, and writes `report`.
-fn wait_failed(e: &anyhow::Error, report: &Path) -> String {
+/// The warning of a task left registered because whether its run will end, or has, is not known (`why`, what
+/// failed): it may still run, and writes `report`.
+fn may_still_run(why: &str, report: &Path) -> String {
     format!(
-        "waiting for the task {INSTALL_SSHD_TASK} failed ({e:#}); it may still run. Its report is {}. \
-         {NEXT_INSTALL_REPLACES_IT} End and remove the task {} when it is not wanted; if the step has started \
-         meanwhile, ending it can leave sshd stopped. {CHECK_SSHD}",
+        "{why}; it may still run. Its report is {}. {NEXT_INSTALL_REPLACES_IT} End and remove the task {} when it \
+         is not wanted; if the step has started meanwhile, ending it can leave sshd stopped. {CHECK_SSHD}",
         report.display(),
         end_and_remove_install_sshd_task()
     )
