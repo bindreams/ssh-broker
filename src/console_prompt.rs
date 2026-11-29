@@ -25,9 +25,10 @@ use crate::socket_loc::SocketLocation;
 use crate::userdir::NoProfile;
 
 mod batch;
-use batch::{Batch, InputQueue};
+use batch::Batch;
+pub(crate) use batch::InputQueue;
 #[cfg(test)]
-mod fake_queue;
+pub(crate) mod fake_queue;
 
 /// Whether stdin and stdout are both a console: the precondition for a prompt. A session without
 /// one is a login without a terminal and is never prompted, nor is its console mode touched.
@@ -88,7 +89,7 @@ impl ConsolePrompt {
 
 /// Write `text` to the console `output` as UTF-16, all of it. The error is the first write that failed or took
 /// nothing.
-fn write_console(output: HANDLE, text: &str) -> windows::core::Result<()> {
+pub(crate) fn write_console(output: HANDLE, text: &str) -> windows::core::Result<()> {
     let units: Vec<u16> = text.encode_utf16().collect();
     let mut rest = units.as_slice();
     while !rest.is_empty() {
@@ -123,26 +124,10 @@ fn write_console(output: HANDLE, text: &str) -> windows::core::Result<()> {
 /// is queued when it is seen true stays queued for the relay. Whatever makes it true must then put a record in the
 /// queue (the shim's does, with `wake_console_input`), which wakes the read. That record is where the question ends:
 /// nothing behind it is taken by the question, and of what is ahead of it only what the question had already read.
-pub fn ask_consent(
-    stdin: HANDLE,
-    stdout: HANDLE,
-    relay: &mut dyn FnMut(&[INPUT_RECORD]) -> bool,
-    question: &str,
-    accepted: &[&str],
-    stop: &dyn Fn() -> bool,
-) -> windows::core::Result<ConsentAnswer> {
-    ask_on(
-        &mut ConsoleInput(stdin),
-        &mut |text| write_console(stdout, text),
-        relay,
-        question,
-        accepted,
-        stop,
-    )
-}
-
-/// [`ask_consent`] on a queue and a way to write that a test can stand in for.
-fn ask_on(
+///
+/// `queue` is the console's input ([`ConsoleInput`]) and `write` writes to its screen ([`write_console`]); a test
+/// stands in for both.
+pub(crate) fn ask_consent(
     queue: &mut impl InputQueue,
     write: &mut dyn FnMut(&str) -> windows::core::Result<()>,
     relay: &mut dyn FnMut(&[INPUT_RECORD]) -> bool,
@@ -176,7 +161,7 @@ fn ask_on(
 }
 
 /// The real console's input queue.
-struct ConsoleInput(HANDLE);
+pub(crate) struct ConsoleInput(pub(crate) HANDLE);
 
 impl InputQueue for ConsoleInput {
     fn queued(&mut self) -> windows::core::Result<u32> {

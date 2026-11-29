@@ -18,7 +18,7 @@
 
 use crate::cmdline::{Encoding, Login, RawExec, resolve_exec};
 use crate::console_modes::ConsoleModes;
-use crate::console_prompt::ask_consent;
+use crate::console_prompt::{ConsoleInput, InputQueue, ask_consent, write_console};
 use crate::offer::text;
 use crate::protocol::{
     ConsentAnswer, ConsentReply, ConsentRequest, ConsentWithdrawal, ElevationPolicy, FrameKind, FrameReader, Handshake,
@@ -1170,7 +1170,7 @@ impl RecordRelay<'_> {
 }
 
 /// Ask the person at this console `request`, on the console's own screen, and send the answer. An error when the
-/// connection can no longer be written to, so the worker is over.
+/// connection can no longer be written to, so the worker is over: the first write that failed, whatever came after it.
 ///
 /// What is drained before the question, and what is refused, is [`ask_consent`]'s. `stopping` ends the question as a
 /// refusal. So does the agent's withdrawal of it ([`ConsentSlot::withdraw`]), but then no answer is sent: the agent
@@ -1183,13 +1183,39 @@ fn ask_person(
     stopping: &AtomicBool,
     relay: &mut RecordRelay<'_>,
 ) -> anyhow::Result<()> {
+    ask_person_on(
+        &mut ConsoleInput(stdin),
+        &mut |text| write_console(stdout, text),
+        request,
+        consent,
+        stopping,
+        relay,
+    )
+}
+
+/// [`ask_person`] on the console's input queue and a way to write to its screen, which a test stands in for. The size
+/// sent is that of `relay`'s console.
+fn ask_person_on(
+    queue: &mut impl InputQueue,
+    write: &mut dyn FnMut(&str) -> windows::core::Result<()>,
+    request: &ConsentRequest,
+    consent: &ConsentSlot,
+    stopping: &AtomicBool,
+    relay: &mut RecordRelay<'_>,
+) -> anyhow::Result<()> {
     let _in_question = consent.in_question();
     let question = text::consent_question(&request.command, &request.cwd, text::CONSENT_ANSWER_LINE);
+    let mut relay_failure = None;
     let answer = ask_consent(
-        stdin,
-        stdout,
-        // The cause of a write that fails here is the next write's: `send_outcome`'s, or the next record's.
-        &mut |records| relay.relay(records).is_ok(),
+        queue,
+        write,
+        &mut |records| match relay.relay(records) {
+            Ok(()) => true,
+            Err(e) => {
+                relay_failure.get_or_insert(e);
+                false
+            }
+        },
         &question,
         &text::CONSENT_ALLOWING_ANSWERS,
         &|| stopping.load(Ordering::Relaxed) || consent.withdrawn(),
@@ -1198,8 +1224,16 @@ fn ask_person(
         tracing::warn!("the consent question could not be put on the console, so it is refused: {e}");
         ConsentAnswer::Refuse
     });
-    send_outcome(&mut *relay.tx, consent.finish(request.id, answer), console_size(stdout))
-        .map_err(|e| e.context("the consent question's outcome could not be sent"))
+    let sent = send_outcome(
+        &mut *relay.tx,
+        consent.finish(request.id, answer),
+        console_size(relay.stdout),
+    )
+    .map_err(|e| e.context("the consent question's outcome could not be sent"));
+    match relay_failure {
+        Some(e) => Err(e),
+        None => sent,
+    }
 }
 
 /// Send the console's size, and then the answer if there is one. The question's own resize records were taken from the

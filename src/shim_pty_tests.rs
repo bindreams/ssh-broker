@@ -1882,6 +1882,42 @@ fn a_withdrawn_question_sends_the_size_and_no_answer() {
     assert!(frames.next_frame().unwrap().is_none(), "nothing else was sent");
 }
 
+/// What was typed ahead of a question could not be relayed: the worker ends with that write's failure, not with the
+/// failure of the outcome's send that follows it on the same connection.
+#[test]
+fn a_question_whose_typed_ahead_keys_could_not_be_relayed_ends_with_that_failure() {
+    use super::{MouseGate, RecordRelay, ask_person_on};
+    use crate::console_prompt::fake_queue::{FakeQueue, typed};
+    let (_server, client, dir) = crate::test_support::raw_socket_pair("question-relay");
+    let (_rx, mut tx) = crate::afunix::split(client).unwrap();
+    // Shut down here, so that every write fails: the relay's and the outcome's alike.
+    tx.shutdown_both().unwrap();
+    let gate = MouseGate::default();
+    let mut relay = RecordRelay {
+        stdout: windows::Win32::Foundation::HANDLE::default(),
+        gate: &gate,
+        tx: &mut tx,
+        enc: crate::vtinput::MouseEncoder::default(),
+    };
+    let slot = ConsentSlot::default();
+    slot.put(a_question(1, "whoami")).unwrap();
+    let request = slot.take().unwrap();
+
+    let failure = ask_person_on(
+        &mut FakeQueue::with(typed("x")),
+        &mut |_| Ok(()),
+        &request,
+        &slot,
+        &std::sync::atomic::AtomicBool::new(false),
+        &mut relay,
+    )
+    .unwrap_err();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let shut_down = std::io::Error::from_raw_os_error(10058); // WSAESHUTDOWN
+    assert_eq!(format!("{failure:#}"), shut_down.to_string());
+}
+
 /// The record the shim injects to wake its own read is of a kind the relay never forwards, whatever the console keeps
 /// of its content: one left in the queue after a question is read later by the relay, which would send the program
 /// `ESC[O` if it were a focus report and the program asked for them.

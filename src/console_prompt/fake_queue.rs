@@ -1,5 +1,5 @@
-//! A console's input queue for the tests of `batch` and of the consent question on a console: records that are typed,
-//! and the console's blocking wait.
+//! A console's input queue for the tests of `batch`, of the consent question on a console and of the shim's asking of
+//! it: records that are typed, and the console's blocking wait.
 use std::collections::VecDeque;
 
 use windows::Win32::System::Console::{
@@ -46,7 +46,7 @@ pub(super) fn size_record() -> INPUT_RECORD {
 }
 
 /// The records of text pasted into the console: Enter for each `\r`.
-pub(super) fn typed(text: &str) -> Vec<INPUT_RECORD> {
+pub(crate) fn typed(text: &str) -> Vec<INPUT_RECORD> {
     text.encode_utf16()
         .map(|unit| if unit == 0x0D { key(0x0D, 0x0D) } else { key(0x41, unit) })
         .collect()
@@ -64,7 +64,7 @@ pub(super) fn characters<'a>(records: impl IntoIterator<Item = &'a INPUT_RECORD>
 /// A console input queue: `peek` copies from the head, `read` removes from the head. A `read` of an
 /// empty queue is the console's blocking wait: the next `arrivals` entry lands in the queue first.
 #[derive(Default)]
-pub(super) struct FakeQueue {
+pub(crate) struct FakeQueue {
     pub(super) queue: VecDeque<INPUT_RECORD>,
     pub(super) arrivals: VecDeque<Vec<INPUT_RECORD>>,
     pub(super) removed: usize,
@@ -81,7 +81,7 @@ pub(super) struct FakeQueue {
 }
 
 impl FakeQueue {
-    pub(super) fn with(records: Vec<INPUT_RECORD>) -> Self {
+    pub(crate) fn with(records: Vec<INPUT_RECORD>) -> Self {
         FakeQueue {
             queue: records.into(),
             ..Default::default()

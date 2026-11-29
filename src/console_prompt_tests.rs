@@ -193,7 +193,7 @@ fn ask_relaying(
     stop: &dyn Fn() -> bool,
 ) -> windows::core::Result<ConsentAnswer> {
     let (writes, relays) = (Rc::clone(log), Rc::clone(log));
-    ask_on(
+    ask_consent(
         queue,
         &mut |text: &str| {
             writes.borrow_mut().push(format!("write {text}"));
@@ -413,7 +413,7 @@ fn a_console_that_cannot_be_read_or_written_is_not_asked() {
 
     // Nothing arrives, so a read for the answer would panic: the question was not asked.
     let mut queue = FakeQueue::with(typed("y\r"));
-    let outcome = ask_on(
+    let outcome = ask_consent(
         &mut queue,
         &mut |_: &str| Err(crate::console_prompt::fake_queue::failure()),
         &mut |_: &[INPUT_RECORD]| true,
