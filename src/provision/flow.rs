@@ -4,10 +4,8 @@
 use anyhow::Context;
 
 use super::path_env;
-use super::procwait::{self, StillRunning, Survivor};
-use super::schtasks::{INSTALL_SSHD_TASK, WaitOutcome, end_and_remove_install_sshd_task};
+use super::procwait::{StillRunning, Survivor};
 use super::sessions::Targets;
-use super::sshd_config::CHECK_SSHD;
 use super::{Say, Stream};
 
 /// Run `install`: say that it starts, run `body` (everything up to the sshd step, which gives back what must be
@@ -46,28 +44,21 @@ pub fn wait_for_lock<L>(
 /// The wait, at the start of `install` and right after its lock, for the sshd step of an earlier `install`.
 ///
 /// The lock makes one `install` run at a time for its whole run, and an earlier `install` that was ended after its
-/// hand-over has the sshd step as the rest of that run: its task's instance outlives its process, running the
+/// hand-over has the sshd step as the rest of that run: its task's run outlives its process, running the
 /// installed exe, and ending it between its stop of sshd and its start would leave sshd stopped. So it is waited
-/// for, with no bound once it has launched, before this run stops, replaces or reads anything it works on.
-/// `wait` is given the function that says the wait has begun, and calls it when it finds an earlier step; it
-/// returns when the instances have ended. An instance the Task Scheduler never launched stops `install`, as a
-/// task that never clears does in `stop_instances`: nothing goes on beside an instance that may still start.
+/// for, with no bound, before this run stops, replaces or reads anything it works on. `wait` is
+/// [`sshd_task::wait_for_earlier_step`](super::sshd_task::wait_for_earlier_step) over the step file; it calls the
+/// function it is given when there is something to wait for.
+///
+/// A run that begins only after this wait changes nothing. Its short-lived process still runs the installed exe, and
+/// if that falls inside this run's copy of the exe, the copy fails "in use", as it does for an SSH login that starts
+/// then.
 pub fn wait_for_earlier_sshd_step(
     say: &mut Say<'_>,
-    wait: impl FnOnce(&mut dyn FnMut()) -> anyhow::Result<WaitOutcome>,
+    wait: impl FnOnce(&mut dyn FnMut()) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let outcome = wait(&mut || say(Stream::Out, "Waiting for an earlier sshd step to finish..."))
-        .context("wait for an earlier install's sshd step")?;
-    match outcome {
-        WaitOutcome::Ended => Ok(()),
-        WaitOutcome::NeverLaunched { count } => anyhow::bail!(
-            "the Task Scheduler lists {count} instance(s) of the task {INSTALL_SSHD_TASK} that it has not started \
-             after {} s, so install went no further. End and remove the task {}; if the step has started meanwhile, \
-             ending it can leave sshd stopped. {CHECK_SSHD} Then run install again",
-            procwait::EXIT_BOUND.as_secs(),
-            end_and_remove_install_sshd_task()
-        ),
-    }
+    wait(&mut || say(Stream::Out, "Waiting for an earlier sshd step to finish..."))
+        .context("wait for an earlier install's sshd step")
 }
 
 /// Run `set_up`, then `start` the agents.

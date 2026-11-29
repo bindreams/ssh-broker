@@ -5,6 +5,7 @@
 
 use super::{AgentArgs, AutoLoginArgs, BackgroundArgs, ProbeLink, Route, Toggle, Verb, route};
 use crate::cmdline::{Encoding, RawExec, resolve_exec, split_args};
+use crate::provision::sshd_task::step_file::Generation;
 
 fn route_line(line: &str) -> Route {
     let args = split_args(line);
@@ -312,16 +313,27 @@ fn verify_is_not_a_verb() {
     }
 }
 
-/// The hidden verb of the task that sets sshd up takes no arguments; any other shape is a usage error,
-/// never the shim.
+/// The hidden verb of the task that sets sshd up takes the generation `install` wrote as the ticket; any other
+/// shape is a usage error, never the shim.
 #[test]
-fn install_sshd_is_the_hidden_verb_that_takes_no_arguments() {
+fn install_sshd_is_the_hidden_verb_that_takes_the_generation() {
     let args = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
-    assert_eq!(route_line("ssh-broker.exe install-sshd"), Route::InstallSshd);
     assert_eq!(
-        route(&args(&["install-sshd", "now"]), "ignored"),
-        Route::Usage(Verb::InstallSshd)
+        route_line("ssh-broker.exe install-sshd 0123456789abcdeffedcba9876543210"),
+        Route::InstallSshd(Generation::from_u128(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210))
     );
+    for shape in [
+        &["install-sshd"][..],
+        &["install-sshd", "now"],
+        &["install-sshd", "0123456789ABCDEFFEDCBA9876543210"],
+        &["install-sshd", "0123456789abcdeffedcba9876543210", "now"],
+    ] {
+        assert_eq!(
+            route(&args(shape), "ignored"),
+            Route::Usage(Verb::InstallSshd),
+            "{shape:?}"
+        );
+    }
 }
 
 /// The hidden probe takes the directory of the junction it makes or the one it follows, which `doctor`

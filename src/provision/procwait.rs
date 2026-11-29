@@ -1,4 +1,5 @@
-//! provision::procwait — wait for the agent processes of a stopped task to be gone.
+//! provision::procwait — wait for processes to be gone: the agents of a stopped task, and the last process of the
+//! sshd step ([`wait_until_gone`]).
 //!
 //! `IRegisteredTask::Stop` ends a process with `TerminateProcess`, which returns before the
 //! process is gone: its image stays mapped and its handles stay open until teardown ends. Anything
@@ -8,7 +9,7 @@
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
 use windows::Wdk::System::SystemServices::PROCESS_EXTENDED_BASIC_INFORMATION;
@@ -16,27 +17,28 @@ use windows::Wdk::System::Threading::{
     NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation, ProcessImageFileNameWin32,
 };
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, HANDLE, NTSTATUS, STATUS_PROCESS_IS_TERMINATING, STILL_ACTIVE,
-    UNICODE_STRING, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, NTSTATUS, STATUS_PROCESS_IS_TERMINATING,
+    STILL_ACTIVE, UNICODE_STRING, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
 use windows::core::{HRESULT, PWSTR};
 
 use crate::acl::Sid;
-use crate::route::INSTALL_SSHD_VERB;
 use crate::socket_loc::Integrity;
 use crate::winutil::{FileId, OwnedHandle};
 
-/// How long a stopped agent may take to exit before the stop is reported as failed. The exit is
-/// the kernel's to finish and nothing here can hurry it, so this only bounds a process that never
-/// ends (a wedged driver), and says which one.
+/// The failure bound of two external events that may never come. A stopped agent's exit: it is the kernel's to
+/// finish and nothing here can hurry it, so this bounds a process that never ends (a wedged driver), and the stop
+/// is reported as failed, naming it. A task's launch of the sshd step: the Task Scheduler starts the run when it
+/// does, and the wait that has found its ticket untaken for this long withdraws it, so that a run that begins later
+/// changes nothing. Neither expiry proves anything about the state.
 pub const EXIT_BOUND: Duration = Duration::from_secs(60);
 
 /// An open handle on a process, which stays the same process even if its PID is reused.
@@ -70,6 +72,20 @@ impl Process {
             std::io::Error::last_os_error()
         );
         Ok(())
+    }
+
+    /// When the process was created; with its pid, it names the process for as long as the machine runs.
+    pub fn started(&self) -> anyhow::Result<SystemTime> {
+        let (mut created, mut exited, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        // SAFETY: the handle is open with the right to query for the life of `self`; the out-pointers are locals.
+        unsafe { GetProcessTimes(self.handle.0, &mut created, &mut exited, &mut kernel, &mut user) }
+            .with_context(|| format!("read when process {} was created", self.pid))?;
+        crate::winutil::system_time(created)
     }
 
     /// The exit code of the process once it has exited; `Err` while it runs, and when the code cannot be read.
@@ -259,20 +275,17 @@ pub enum Role {
     DesktopAgent,
     /// `agent --background`: started by the password prompt or by an auto-login task.
     BackgroundAgent,
-    /// `install-sshd`: the sshd step of `install`, run by the task `ssh-broker-install-sshd`.
-    InstallSshd,
 }
 
 /// The role of the process whose command line is `command_line`. The first argument after the
 /// program decides: `agent` with `--background` among its flags is a background agent, `agent`
-/// without it a desktop agent, `install-sshd` the sshd step; anything else is a shim, including no argument
-/// and `-c <text>` (sshd's form), whose text may itself contain the word `agent`.
+/// without it a desktop agent; anything else is a shim, including no argument and `-c <text>`
+/// (sshd's form), whose text may itself contain the word `agent`.
 pub fn role_of(command_line: &str) -> Role {
     let args = crate::cmdline::split_args(command_line);
     match args.get(1).map(String::as_str) {
         Some("agent") if args[2..].iter().any(|arg| arg == "--background") => Role::BackgroundAgent,
         Some("agent") => Role::DesktopAgent,
-        Some(INSTALL_SSHD_VERB) => Role::InstallSshd,
         _ => Role::Shim,
     }
 }
@@ -446,31 +459,6 @@ pub fn open_if_image(pid: u32, image: &Path) -> anyhow::Result<Option<Process>> 
     open_if_image_by(pid, image, &file_id, &image_of, IfEnding::TakeForRunning)
 }
 
-/// [`open_if_image`], and the process must be running `role` (read from its command line, on the opened handle:
-/// the same exe is the shim and the agent too, and a pid the engine still lists can be one of theirs).
-///
-/// `None` as for [`open_if_image`], and for a process of the image in another role. A role that cannot be read
-/// of a process that has exited is `None`; of one that is ending, it is waited for with the process, as an
-/// ending process whose image cannot be read is; of any other it is an error.
-pub fn open_if_image_in_role(pid: u32, image: &Path, role: Role) -> anyhow::Result<Option<Process>> {
-    match open_if_image(pid, image)? {
-        Some(process) => in_role(process, role),
-        None => Ok(None),
-    }
-}
-
-/// `process`, if its command line says `role`: see [`open_if_image_in_role`].
-fn in_role<P: Inspect>(process: P, role: Role) -> anyhow::Result<Option<P>> {
-    match process.command_line() {
-        Ok(line) => Ok((role_of(&line) == role).then_some(process)),
-        Err(e) => match unreadable(&e, process.has_exited()) {
-            Unreadable::Exited => Ok(None),
-            Unreadable::Ending => Ok(Some(process)),
-            Unreadable::Failed => Err(e),
-        },
-    }
-}
-
 /// What to make of a process whose image cannot be read because it is ending.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IfEnding {
@@ -589,7 +577,7 @@ pub fn user_agents(image: &Path, user: &Sid, integrity: Integrity) -> anyhow::Re
     )
 }
 
-/// What the scan for a user's agents asks of a process it has opened.
+/// What the scan for a user's agents, and the wait for a recorded process, ask of a process they have opened.
 trait Inspect {
     /// The SID of the process's owner, in SDDL form.
     fn owner(&self) -> anyhow::Result<String>;
@@ -601,6 +589,10 @@ trait Inspect {
     /// Whether the kernel says the process is ending, whether or not its reads still succeed.
     fn is_ending(&self) -> bool;
     fn command_line(&self) -> anyhow::Result<String>;
+    /// When the process was created.
+    fn started(&self) -> anyhow::Result<SystemTime>;
+    /// Wait, with no bound, until the process has exited.
+    fn wait_for_exit(&self) -> anyhow::Result<()>;
 }
 
 impl Inspect for Process {
@@ -632,6 +624,58 @@ impl Inspect for Process {
     fn command_line(&self) -> anyhow::Result<String> {
         command_line_of(self)
     }
+
+    fn started(&self) -> anyhow::Result<SystemTime> {
+        Process::started(self)
+    }
+
+    fn wait_for_exit(&self) -> anyhow::Result<()> {
+        Process::wait_for_exit(self)
+    }
+}
+
+/// Return once the process that has `pid` and was created at `started` is gone, with no bound. `running` is called
+/// before the process is waited for.
+///
+/// Gone at once: no process has `pid`, the one that has it may not be opened by this one (it is not the process
+/// that was recorded: an elevated administrator may open a process of SYSTEM to wait on it), it has exited, or it was
+/// created at another time (the pid was given to another process). Waited for: a process that is ending, whose
+/// creation time it may refuse, and one created at `started`. A creation time refused for any other reason is an
+/// error: it might be the process.
+pub fn wait_until_gone(pid: u32, started: SystemTime, running: &mut dyn FnMut()) -> anyhow::Result<()> {
+    wait_until_gone_by(pid, started, &Process::open, running)
+}
+
+/// [`wait_until_gone`] with the open of a process as a parameter, so a test can make up processes.
+fn wait_until_gone_by<P: Inspect>(
+    pid: u32,
+    started: SystemTime,
+    open: &dyn Fn(u32) -> anyhow::Result<Option<P>>,
+    running: &mut dyn FnMut(),
+) -> anyhow::Result<()> {
+    let process = match open(pid) {
+        Ok(Some(process)) => process,
+        Ok(None) => return Ok(()),
+        Err(e) if is_denied(&e) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    // Exited, then ending, then the creation time: an ending process may refuse to say when it was created.
+    if process.has_exited() {
+        return Ok(());
+    }
+    let waited = process.is_ending()
+        || match process.started() {
+            Ok(created) => created == started,
+            Err(_) if process.has_exited() => false,
+            // It began to end as it was asked.
+            Err(_) if process.is_ending() => true,
+            Err(e) => return Err(e),
+        };
+    if waited {
+        running();
+        process.wait_for_exit()?;
+    }
+    Ok(())
 }
 
 /// [`user_agents`] over the processes `names` lists, each opened by `open` (`None`: not to be

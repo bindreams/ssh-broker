@@ -41,6 +41,18 @@ impl Layout {
         self.base.join("install-sshd.log")
     }
 
+    /// The sshd step's lock, the ticket of the run that may do it and the record of its last process; see
+    /// [`super::sshd_task::step_file`]. Private to SYSTEM and Administrators, as the install lock is.
+    pub fn install_sshd_step_path(&self) -> PathBuf {
+        self.base.join("install-sshd.step")
+    }
+
+    /// The error of the sshd step's last run that failed, which `install` quotes; see [`super::sshd_task`]. Private
+    /// to SYSTEM and Administrators, as the step file is.
+    pub fn install_sshd_error_path(&self) -> PathBuf {
+        self.base.join("install-sshd.err")
+    }
+
     /// The system layer of the shell configuration; see [`crate::shell`].
     pub fn system_config_path(&self) -> PathBuf {
         self.base.join("config.yaml")
@@ -159,10 +171,13 @@ fn copy_failure(canonical: &Path, err: &std::io::Error) -> String {
     if in_use {
         format!(
             "could not replace {}: {err}. It is in use although the agents of the logon task have exited: \
-             either by an agent started by hand with `ssh-broker agent`, or by the shim of an open SSH \
-             session (the exe is sshd's DefaultShell). Find the processes with `tasklist /fi \"imagename eq {}\"`, \
-             end them or close the SSH sessions, and run install again",
+             by an agent started by hand with `ssh-broker agent`, by the shim of an open SSH session (the exe is \
+             sshd's DefaultShell), or by a run of the task {}. A run of it that began after this install waited for \
+             an earlier sshd step changes nothing and ends by itself; a sshd step that an earlier version left running may still be \
+             restarting sshd: wait for it to end as the README's Upgrading section says. Then find the processes with \
+             `tasklist /fi \"imagename eq {}\"`, end them or close the SSH sessions, and run install again",
             canonical.display(),
+            super::schtasks::INSTALL_SSHD_TASK,
             super::EXE_NAME
         )
     } else {

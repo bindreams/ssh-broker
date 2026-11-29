@@ -55,21 +55,26 @@ impl SessionSlot {
 /// if the process dies, which is what lets a waiting agent take over.
 #[derive(Debug)]
 pub struct UserLock {
-    _file: File,
+    file: File,
 }
 
 impl UserLock {
+    /// The locked file, which this handle alone may read and write where the lock covers it.
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+
     /// Take the lock if nobody holds it. `None` only when another handle holds the lock: any
     /// other failure, including a sharing violation from a handle that does not hold it (a
     /// scanner, the indexer), is an error, not proof that someone else serves.
     pub fn try_acquire(path: &Path) -> anyhow::Result<Option<UserLock>> {
-        Ok(try_lock(path, 0)?.map(|_file| UserLock { _file }))
+        Ok(try_lock(path, 0)?.map(|file| UserLock { file }))
     }
 
     /// [`UserLock::try_acquire`] on a lock file the caller opened (by handle, so as to never create
     /// it). `name` is for messages only.
     pub fn try_acquire_open(file: File, name: &Path) -> anyhow::Result<Option<UserLock>> {
-        Ok(try_lock_open(file, name, 0)?.map(|_file| UserLock { _file }))
+        Ok(try_lock_open(file, name, 0)?.map(|file| UserLock { file }))
     }
 
     /// Take the lock, waiting for it if another handle holds it. `on_wait` runs once, after the
@@ -83,12 +88,12 @@ impl UserLock {
     /// [`UserLock::acquire`] on a lock file the caller opened. `name` is for messages only.
     pub fn acquire_open(file: File, name: &Path, on_wait: impl FnOnce()) -> anyhow::Result<UserLock> {
         match lock(&file, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0) {
-            Ok(()) => return Ok(UserLock { _file: file }),
+            Ok(()) => return Ok(UserLock { file }),
             Err(e) if e.code() == HRESULT::from_win32(ERROR_LOCK_VIOLATION.0) => on_wait(),
             Err(e) => return Err(e).with_context(|| format!("lock {}", name.display())),
         }
         lock(&file, LOCKFILE_EXCLUSIVE_LOCK, 0).with_context(|| format!("lock {}", name.display()))?;
-        Ok(UserLock { _file: file })
+        Ok(UserLock { file })
     }
 }
 

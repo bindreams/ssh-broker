@@ -10,7 +10,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use anyhow::Context;
 use windows::Win32::Foundation::{FILETIME, HANDLE};
@@ -22,7 +22,6 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Services::{
     CloseServiceHandle, SC_HANDLE, SERVICE_QUERY_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOPPED,
 };
-use windows::Win32::System::Threading::GetProcessTimes;
 use windows::Win32::UI::Shell::{FOLDERID_ProgramData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::core::PCWSTR;
 
@@ -133,7 +132,10 @@ impl SshdHost for Machine {
     fn service_started(&mut self) -> anyhow::Result<Option<SystemTime>> {
         match service_process()? {
             None => Ok(None),
-            Some(process) => process_started(&process).map(Some),
+            Some(process) => process
+                .started()
+                .context("read when the process of the sshd service started")
+                .map(Some),
         }
     }
 
@@ -333,7 +335,7 @@ fn change_time(file: &std::fs::File) -> std::io::Result<SystemTime> {
     }
     .map_err(std::io::Error::from)?;
     let ticks = info.ChangeTime as u64;
-    system_time(FILETIME {
+    crate::winutil::system_time(FILETIME {
         dwLowDateTime: ticks as u32,
         dwHighDateTime: (ticks >> 32) as u32,
     })
@@ -430,29 +432,6 @@ fn service_process() -> anyhow::Result<Option<Process>> {
             return Ok(Some(process));
         }
     }
-}
-
-/// When the process held by `process` was created.
-fn process_started(process: &Process) -> anyhow::Result<SystemTime> {
-    let (mut created, mut exited, mut kernel, mut user) = (
-        FILETIME::default(),
-        FILETIME::default(),
-        FILETIME::default(),
-        FILETIME::default(),
-    );
-    // SAFETY: the handle is open with the right to query; the out-pointers are locals.
-    unsafe { GetProcessTimes(process.handle(), &mut created, &mut exited, &mut kernel, &mut user) }
-        .with_context(|| format!("read when the process of the sshd service ({}) started", process.pid))?;
-    system_time(created)
-}
-
-/// A `FILETIME` (100 ns ticks since 1601) as a `SystemTime`.
-fn system_time(filetime: FILETIME) -> anyhow::Result<SystemTime> {
-    const TICKS_AT_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
-    const TICKS_PER_SECOND: u64 = 10_000_000;
-    let ticks = (u64::from(filetime.dwHighDateTime) << 32) | u64::from(filetime.dwLowDateTime);
-    let since = ticks.checked_sub(TICKS_AT_UNIX_EPOCH).context("a time before 1970")?;
-    Ok(UNIX_EPOCH + Duration::new(since / TICKS_PER_SECOND, (since % TICKS_PER_SECOND) as u32 * 100))
 }
 
 // this machine =====

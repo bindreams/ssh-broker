@@ -103,7 +103,7 @@ fn agents_survive_a_failed_stop_in_the_sessions_the_start_is_told_to_leave_alone
 
 /// [`wait_for_earlier_sshd_step`] over a script: whether the wait finds an earlier step (and so calls
 /// `waiting`) and how it ends. The events are in the order the calls were made.
-fn wait_for_earlier(found: bool, waited: anyhow::Result<WaitOutcome>) -> (Vec<String>, anyhow::Result<()>) {
+fn wait_for_earlier(found: bool, waited: anyhow::Result<()>) -> (Vec<String>, anyhow::Result<()>) {
     let events = RefCell::new(Vec::new());
     let log = |event: &str| events.borrow_mut().push(event.to_owned());
     let result = wait_for_earlier_sshd_step(&mut |stream, line| log(&format!("say {stream:?}: {line}")), |waiting| {
@@ -119,7 +119,7 @@ fn wait_for_earlier(found: bool, waited: anyhow::Result<WaitOutcome>) -> (Vec<St
 
 #[test]
 fn an_earlier_sshd_step_is_said_once_and_waited_for() {
-    let (events, result) = wait_for_earlier(true, Ok(WaitOutcome::Ended));
+    let (events, result) = wait_for_earlier(true, Ok(()));
     result.unwrap();
     assert_eq!(
         events,
@@ -133,34 +133,17 @@ fn an_earlier_sshd_step_is_said_once_and_waited_for() {
 
 #[test]
 fn nothing_is_said_when_no_earlier_sshd_step_runs() {
-    let (events, result) = wait_for_earlier(false, Ok(WaitOutcome::Ended));
+    let (events, result) = wait_for_earlier(false, Ok(()));
     result.unwrap();
     assert_eq!(events, ["look for the sshd step", "wait for the sshd step"]);
 }
 
 #[test]
-fn an_earlier_sshd_step_never_launched_stops_install() {
-    let (_, result) = wait_for_earlier(true, Ok(WaitOutcome::NeverLaunched { count: 2 }));
-    let text = format!("{:#}", result.unwrap_err());
-    assert_eq!(
-        text,
-        format!(
-            "the Task Scheduler lists 2 instance(s) of the task ssh-broker-install-sshd that it has not started \
-             after {} s, so install went no further. End and remove the task (`schtasks /End /TN \
-             ssh-broker-install-sshd`, then `schtasks /Delete /TN ssh-broker-install-sshd /F`, elevated); if the step \
-             has started meanwhile, ending it can leave sshd stopped. Check sshd at this PC: `sc query sshd`; \
-             start it with `net start sshd` if it is stopped. Then run install again",
-            procwait::EXIT_BOUND.as_secs()
-        )
-    );
-}
-
-#[test]
 fn a_failed_wait_for_an_earlier_sshd_step_stops_install() {
-    let (_, result) = wait_for_earlier(true, Err(anyhow::anyhow!("the Task Scheduler did not answer")));
+    let (_, result) = wait_for_earlier(true, Err(anyhow::anyhow!("access denied")));
     assert_eq!(
         format!("{:#}", result.unwrap_err()),
-        "wait for an earlier install's sshd step: the Task Scheduler did not answer"
+        "wait for an earlier install's sshd step: access denied"
     );
 }
 
@@ -893,7 +876,7 @@ fn what_a_troubled_install_says() -> Said {
             })?;
             wait_for_earlier_sshd_step(say, |waiting| {
                 waiting();
-                Ok(WaitOutcome::Ended)
+                Ok(())
             })?;
             run(
                 say,

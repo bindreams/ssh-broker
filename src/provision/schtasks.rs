@@ -15,6 +15,7 @@
 //! no policy).
 
 use super::report::Check;
+use super::sshd_task::step_file::Generation;
 use crate::route::INSTALL_SSHD_VERB;
 
 pub const AGENT_TASK: &str = "ssh-broker-agent";
@@ -80,24 +81,13 @@ pub fn end_and_remove_install_sshd_task() -> String {
     format!("(`schtasks /End /TN {INSTALL_SSHD_TASK}`, then `schtasks /Delete /TN {INSTALL_SSHD_TASK} /F`, elevated)")
 }
 
-/// How a wait for a task's instances ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WaitOutcome {
-    /// The task has no instance any more: every process it ran has exited. That is about processes, not about
-    /// the Task Scheduler's listing, which may still show an instance whose process has exited.
-    Ended,
-    /// The Task Scheduler lists `count` instances that it never launched, for as long as the failure bound.
-    /// That proves nothing of what they will do.
-    NeverLaunched { count: usize },
-}
-
 /// SYSTEM.
 pub const SYSTEM_SID: &str = "S-1-5-18";
 
-/// The definition of [`INSTALL_SSHD_TASK`]: `<exe> install-sshd` as SYSTEM at the highest level, with no trigger,
-/// so it runs only when `install` starts it. A run that is asked for while another one is still running queues
-/// behind it, and a run that failed is not repeated: the report says what happened.
-pub fn install_sshd_task_xml(exe: &str) -> String {
+/// The definition of [`INSTALL_SSHD_TASK`]: `<exe> install-sshd <generation>` as SYSTEM at the highest level, with
+/// no trigger, so it runs only when `install` starts it. A run that is asked for while another one is still running
+/// queues behind it, and a run that failed is not repeated: the report says what happened.
+pub fn install_sshd_task_xml(exe: &str, generation: Generation) -> String {
     let exe = xml_escape(exe);
     let settings = settings_xml("Queue", OnFailure::Leave);
     format!(
@@ -111,7 +101,7 @@ pub fn install_sshd_task_xml(exe: &str) -> String {
 {settings}
   <Actions Context="System"><Exec>
     <Command>{exe}</Command>
-    <Arguments>{INSTALL_SSHD_VERB}</Arguments>
+    <Arguments>{INSTALL_SSHD_VERB} {generation}</Arguments>
   </Exec></Actions>
 </Task>
 "#

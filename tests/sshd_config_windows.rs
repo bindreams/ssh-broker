@@ -13,11 +13,12 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ssh_broker::acl::{copy_file_security, create_install_dir, install_dir_file_problem, install_dir_problem};
+use ssh_broker::acl::{
+    admin_only_file_problem, copy_file_security, create_install_dir, install_dir_file_problem, install_dir_problem,
+};
 use ssh_broker::provision::path_env::{self, PathPlan};
-use ssh_broker::provision::procwait::{Process, Role};
+use ssh_broker::provision::procwait::Process;
 use ssh_broker::provision::registry;
-use ssh_broker::provision::schtasks::WaitOutcome;
 use ssh_broker::provision::sshd_config::configure::{ConfigRead, SshdHost};
 use ssh_broker::provision::sshd_config::machine::{
     configure_this_machine, sshd_host_of_this_machine, sshd_reading_this_machine,
@@ -26,6 +27,7 @@ use ssh_broker::provision::sshd_config::restart::{ServiceState, StartOutcome, St
 use ssh_broker::provision::sshd_config::{
     ACCEPT_LINE, DROP_IN_NAME, INCLUDE_LINE, SshdReading, accepts, accepts_row, drop_in_text, in_force, with_line,
 };
+use ssh_broker::provision::sshd_task::step_file::StepFile;
 use ssh_broker::provision::sshd_task::{self, render};
 use ssh_broker::provision::{BASE_DIR, canonical_exe, installed_line, version};
 use ssh_broker::provision::{schtasks, taskscheduler};
@@ -175,6 +177,22 @@ fn assert_no_sshd_task_is_left() {
     );
 }
 
+/// The step file is private to SYSTEM and Administrators (a standard user who could open it could hold its lock for
+/// ever), its ticket was taken by the run, and the run recorded its process.
+fn assert_step_file_is_private_with_its_ticket_taken() {
+    let path = Path::new(BASE_DIR).join("install-sshd.step");
+    assert_eq!(admin_only_file_problem(&path).unwrap(), None, "{}", path.display());
+    let text = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let file = StepFile::parse(&path, &text).unwrap();
+    assert_eq!(file.ticket, None, "the run took its ticket");
+    assert!(file.record.is_some(), "the run recorded its process");
+}
+
+/// Where a run of the sshd step that failed keeps its error.
+fn step_error_path() -> PathBuf {
+    Path::new(BASE_DIR).join("install-sshd.err")
+}
+
 fn system_cmd() -> PathBuf {
     Path::new(&std::env::var("SystemRoot").expect("SystemRoot is set")).join(r"System32\cmd.exe")
 }
@@ -241,6 +259,22 @@ fn install_s_sshd_step_adds_the_drop_in_and_the_include_above_the_first_match_an
     let said = rendered(&report);
     assert_restarted(true, &said);
     assert_no_sshd_task_is_left();
+    assert_step_file_is_private_with_its_ticket_taken();
+    assert_eq!(
+        admin_only_file_problem(&step_error_path()).unwrap(),
+        None,
+        "install made the error file private to SYSTEM and Administrators"
+    );
+    assert!(
+        !stderr.contains("the step's error"),
+        "a run that worked keeps no error:\n{stderr}"
+    );
+    // `Install::capture` found no install directory, so the error file is the empty one this install made.
+    assert_eq!(
+        std::fs::read_to_string(step_error_path()).unwrap(),
+        "",
+        "a run that worked keeps no error"
+    );
     assert_eq!(
         std::fs::read(config_path()).unwrap(),
         with_line(stock, INCLUDE_LINE).unwrap(),
@@ -1030,7 +1064,7 @@ fn an_sshd_that_cannot_bind_any_address_is_never_said_to_serve() {
 
 /// `install` run in a job that ends with its connection, as sshd's job does: the test reads `install`'s output through
 /// the pipe and ends the job on the line that says the sshd step is the task's. `install` is then gone, and the task
-/// (a service started its process, outside the job) finishes the step: its instances end, sshd is running, plain
+/// (a service started its process, outside the job) finishes the step: its run ends, sshd is running, plain
 /// `sshd -T` shows the variable, a login that asks for the variable gets it, and the report's last line says sshd
 /// restarted. sshd is started again when the test ends, also on failure.
 #[test]
@@ -1048,8 +1082,9 @@ fn an_install_ended_after_it_handed_over_the_sshd_step_leaves_sshd_running_with_
     run_install(&kit);
     let installed = canonical_exe();
     // sshd's files as stock again, and sshd not restarted: the `install` below has a change to make and a restart
-    // to do.
+    // to do. The error file holds what no run of the `install` below wrote.
     reset();
+    std::fs::write(step_error_path(), "an earlier run's error").unwrap();
 
     let mut job = job::KillOnCloseJob::create();
     let mut command = Command::new(&installed);
@@ -1070,23 +1105,31 @@ fn an_install_ended_after_it_handed_over_the_sshd_step_leaves_sshd_running_with_
         handed_over,
         "install ended without saying that the sshd step is the task's:\n{printed:#?}"
     );
+    // The report is there only once the run has taken its ticket (`install` removed the earlier one before writing
+    // the ticket). The job is closed only after that, so the next wait cannot withdraw the ticket. An `install` that
+    // ends before the report appears did not wait for its run.
+    let waited = stand_in::file_signal::wait_for_file(
+        &sshd_task::report_path(),
+        Some(windows::Win32::Foundation::HANDLE(child.as_raw_handle())),
+        None,
+        "the report of the run of the sshd step",
+    );
+    assert_eq!(
+        waited,
+        stand_in::file_signal::FileWaited::Appeared,
+        "install ended before the run of the sshd step took its ticket:\n{printed:#?}"
+    );
     // The connection ends: every process in the session's job ends with it, `install` among them.
     job.close();
     let _ = child.wait();
 
-    // `waiting` is called when the first listing finds an instance: the task had one that had not ended when the
-    // job was closed. A step that had finished by then fails here, loudly, instead of passing for nothing.
-    let mut had_an_instance = false;
-    let waited =
-        taskscheduler::wait_for_instances(schtasks::INSTALL_SSHD_TASK, &installed, Role::InstallSshd, &mut || {
-            had_an_instance = true
-        })
-        .expect("wait for the instances of the task");
-    assert!(
-        had_an_instance,
-        "the task had no instance left when the job was closed, so the test did not show that the step outlives `install`"
+    // The wait the next `install` makes.
+    sshd_task::wait_for_earlier_sshd_run(&mut || {}).expect("wait for the run of the sshd step");
+    assert_eq!(
+        std::fs::read_to_string(step_error_path()).unwrap(),
+        "an earlier run's error",
+        "install leaves another run's error, and a run that worked writes none"
     );
-    assert_eq!(waited, WaitOutcome::Ended);
     let mut host = sshd_host_of_this_machine().expect("find the sshd service");
     assert_eq!(host.settled().expect("read the state"), ServiceState::Running);
     assert_install_configured_sshd();

@@ -3,11 +3,12 @@
 //! `install` run over SSH runs inside the session's job, which ends every process in it when the connection
 //! ends, and the sshd step restarts the very sshd that carries that connection: an `install` ended between the
 //! stop and the start would leave a machine reached only over SSH without sshd. So `install` registers the task
-//! [`schtasks::INSTALL_SSHD_TASK`], which runs the hidden verb `install-sshd` as SYSTEM, starts it, and waits for
-//! it. A service starts the task's process, outside the session's job, and it runs the step to its end
-//! whatever happens to `install`. The verb writes what the step says to a report, a line at a time, and `install`
-//! shows the warnings of the report once the task's instances have ended; the notes stay in the report, unless
-//! the report has no closing line, and then `install` shows it whole.
+//! [`schtasks::INSTALL_SSHD_TASK`], which runs the hidden verb `install-sshd <generation>` as SYSTEM, starts it, and
+//! waits for it. A service starts the task's process, outside the session's job, and it runs the step to its end
+//! whatever happens to `install`. Only the run whose generation is the ticket in the step file does the step
+//! ([`step_file`]). The verb writes what the step says to a report, a line at a time, and `install` shows the
+//! warnings of the report once the run has ended ([`wait_for_step`]); the notes stay in the report, unless the
+//! report has no closing line, and then `install` shows it whole.
 //!
 //! The report's line format lives here: [`render`] and [`Report::parse`] are inverses, and a warning's line begins
 //! with [`WARNING_PREFIX`]. [`super::sshd_config`] owns [`LineKind`] and does not depend on this module.
@@ -19,11 +20,17 @@ use anyhow::Context;
 use super::sshd_config::LineKind;
 
 mod hand_over;
+pub mod step_file;
+mod step_wait;
 #[cfg(windows)]
 mod system;
 pub use hand_over::{HANDED_OVER_PREFIX, SshdTask, hand_over, step_line};
+pub use step_wait::{
+    KeptError, WaitError, WaitOutcome, WithdrawOutcome, issue_ticket, take_turn, wait_for_earlier_step, wait_for_step,
+    withdraw_ticket,
+};
 #[cfg(windows)]
-pub use system::{hand_over_sshd_step, report_path};
+pub use system::{hand_over_sshd_step, report_path, run_sshd_step, wait_for_earlier_sshd_run};
 
 /// The last line of a report whose step ended; its absence means the step did not finish. [`render`] never
 /// produces it for a line of the step.
@@ -128,7 +135,8 @@ fn append(out: &mut impl std::io::Write, line: &str) -> std::io::Result<()> {
 /// The verb's side: empty the report at `path`, then run `step`, whose every line is appended to the report and
 /// is in the file when `say` returns. When `step` has returned and every line was written, [`REPORT_END`] is
 /// appended: a report that is missing a line never closes. Without a report to write to nothing is run: its
-/// words would be lost, and the `install` that waits for the task would find none.
+/// words would be lost, and the `install` that waits for the task finds no report once the run's process is gone
+/// ([`wait_for_step`]), which it says changed nothing.
 pub fn write_report(path: &Path, step: impl FnOnce(&mut dyn FnMut(LineKind, &str))) -> anyhow::Result<()> {
     let mut file = std::fs::File::create(path).with_context(|| format!("empty the report {}", path.display()))?;
     write_lines(&mut file, step).with_context(|| format!("write the report {}", path.display()))

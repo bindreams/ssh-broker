@@ -218,3 +218,20 @@ fn terminating_a_held_ending_process_is_not_an_error() {
         .terminate()
         .unwrap_or_else(|e| panic!("terminating a held process failed: {e:#} ({measured})"));
 }
+
+/// A recorded process that is ending is waited for until it has exited, whatever its creation time: the time given
+/// here is not its own, so a wait that read it first would find another process and not wait.
+#[test]
+fn a_recorded_process_held_in_its_exit_is_waited_for_until_it_has_exited() {
+    let held = HeldEnding::start();
+    let pid = held.pid();
+    let (running, said_running) = std::sync::mpsc::channel();
+    let waiter =
+        std::thread::spawn(move || wait_until_gone(pid, std::time::UNIX_EPOCH, &mut || running.send(()).unwrap()));
+    said_running
+        .recv()
+        .expect("the wait returned without waiting for the ending process");
+    // Only this thread, its debugger, can let it finish exiting.
+    drop(held);
+    waiter.join().unwrap().unwrap();
+}

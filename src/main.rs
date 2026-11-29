@@ -32,7 +32,7 @@ fn main() -> anyhow::Result<()> {
             std::process::exit(1)
         }),
         Route::Install => provision::install(),
-        Route::InstallSshd => provision::install_sshd(),
+        Route::InstallSshd(generation) => provision::install_sshd(generation),
         Route::Doctor => provision::doctor(),
         Route::DoctorProbe(link) => provision::doctor_probe(link),
         Route::ConsoleFallback { handle, login } => console_fallback_command(handle, login),
@@ -45,7 +45,9 @@ fn usage(verb: Verb) -> &'static str {
         Verb::Logout => "usage: ssh-broker logout",
         Verb::Elevate => ssh_broker::offer::text::elevate_usage(),
         Verb::ConsoleFallback => "usage: ssh-broker console-fallback [--login] <handle> (internal)",
-        Verb::InstallSshd => "usage: ssh-broker install-sshd (internal: the task that install starts runs it)",
+        Verb::InstallSshd => {
+            "usage: ssh-broker install-sshd <generation> (internal: the task that install starts runs it)"
+        }
         Verb::DoctorProbe => {
             "usage: ssh-broker doctor-probe [--make-junction <directory> | --follow <directory>] (internal)"
         }

@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 
 use ssh_broker::provision::path_env::Stored;
 use ssh_broker::provision::sshd_config::{ACCEPT_LINE, DROP_IN_DIR_NAME, DROP_IN_NAME, INCLUDE_LINE};
-use ssh_broker::provision::{self, procwait, registry, schtasks, taskscheduler};
+use ssh_broker::provision::{self, procwait, registry, schtasks, sshd_task, taskscheduler};
 
 use crate::desktop;
 
@@ -143,15 +143,11 @@ impl Install {
 impl Drop for Install {
     fn drop(&mut self) {
         let canonical = provision::canonical_exe();
-        // The sshd step's task, which an `install` that was ended leaves behind: it runs to its end first (it
-        // restarts sshd, and holds the exe the directory is removed with), then it is deleted. Its report is in
-        // the install directory, which goes below.
-        let _ = taskscheduler::wait_for_instances(
-            schtasks::INSTALL_SSHD_TASK,
-            &canonical,
-            procwait::Role::InstallSshd,
-            &mut || {},
-        );
+        // The sshd step's task, which an `install` that was ended leaves behind: a run under way goes to its end
+        // first (it restarts sshd, and holds the exe the directory is removed with), a ticket no run has taken is
+        // withdrawn, then the task is deleted. Its report and step file are in the install directory, which goes
+        // below.
+        let _ = sshd_task::wait_for_earlier_sshd_run(&mut || {});
         let _ = desktop::output(Command::new("schtasks").args(["/Delete", "/TN", schtasks::INSTALL_SSHD_TASK, "/F"]));
         let _ = taskscheduler::stop_instances(schtasks::AGENT_TASK, &canonical);
         let _ = desktop::output(Command::new("schtasks").args(["/Delete", "/TN", schtasks::AGENT_TASK, "/F"]));
