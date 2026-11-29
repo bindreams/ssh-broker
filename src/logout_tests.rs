@@ -114,6 +114,20 @@ fn a_crash_after_a_frame_is_not_unanswered() {
     );
 }
 
+/// The agent's reply stopped in the middle of a line: the line `logout` adds starts on a line of its own.
+#[test]
+fn the_line_after_a_reply_cut_mid_line_starts_on_its_own_line() {
+    let mut half = Vec::new();
+    write_data(&mut half, Stream::Stderr, b"50%").unwrap();
+    let (code, err, _) = logout(half);
+    assert_eq!(code, 255);
+    assert_eq!(
+        err,
+        "50%\nssh-broker: the agent closed the connection without sending an exit status; whether what it was \
+         running finished is not known\n"
+    );
+}
+
 #[test]
 fn a_connection_that_breaks_after_a_frame_exits_254_and_says_so() {
     use std::io::Read as _;

@@ -365,6 +365,19 @@ fn bytes_that_are_no_answer_say_the_command_may_or_may_not_have_run_and_exit_255
     assert_eq!(err, "said");
 }
 
+/// A request is never handed back: an agent that does leaves it unknown whether the command ran.
+#[test]
+fn a_request_handed_back_is_unreadable_with_the_cause_and_exits_255() {
+    let mut bytes = Vec::new();
+    crate::relay::write_hand_back(&mut bytes, "the reason").unwrap();
+    let (outcome, _, _, _) = elevate_split(bytes);
+    assert_eq!(
+        outcome,
+        ElevateOutcome::Unreadable("the agent handed the request back, which it never does: the reason".to_owned())
+    );
+    assert_eq!(outcome.exit_code(), 255);
+}
+
 #[test]
 fn a_connection_that_cannot_be_made_exits_126() {
     let cannot = |error: anyhow::Error| {

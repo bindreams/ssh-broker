@@ -286,8 +286,7 @@ pub fn agent_closed_without_exit_status() -> &'static str {
      is not known"
 }
 
-/// What `logout` says when the agent hands its request back, which an agent of this version never does with a
-/// request. `cause` is the agent's. No line terminator.
+/// `logout`'s line for [`handed_back_unexpectedly`]. `cause` is the agent's. No line terminator.
 pub fn request_handed_back(cause: &str) -> String {
     format!("ssh-broker: {}", handed_back_unexpectedly(cause))
 }
@@ -304,6 +303,13 @@ pub fn agent_answer_not_relayed(cause: &str) -> String {
     format!(
         "ssh-broker: the agent's answer could not be relayed ({cause}); whether what it was running finished is not known"
     )
+}
+
+/// What the shim says when the input of a session with a terminal failed on the shim's side (the console could not
+/// be read, or a key could not be sent) and ended the connection: the agent is not the cause. `cause` is the error's
+/// whole chain. No line terminator.
+pub fn session_input_failed(cause: &str) -> String {
+    format!("ssh-broker: the session's input failed ({cause}); whether what it was running finished is not known")
 }
 
 /// What a client of the agent (the shim, `logout`) says when the connection to the agent, or the protocol on it,

@@ -79,7 +79,7 @@ where
         Started::Ready(keep) => keep,
         Started::Closed(e) => return Err(e),
     };
-    let mut err = err;
+    let mut err = LineStream::new(err);
     let pumped = pump_exec(rx, out, &mut err, keep_open.forwarding(stdin));
     if let Some(cause) = pumped.handed_back() {
         anyhow::bail!("the agent handed the session back instead of running it: {cause}");
@@ -161,17 +161,16 @@ impl Pumped {
         }
     }
 
-    /// The client's exit code (see [`map_outcome`]), after a line on `stderr` for every end but the command's exit
-    /// status: the agent closed the connection ([`text::agent_closed_without_exit_status`]); the connection or the
-    /// protocol failed ([`text::agent_connection_failed`]); the sink failed ([`text::agent_answer_not_relayed`]: the
-    /// client's own output failing, or the sink refusing a frame the agent sent, such as a `Serving` or a consent frame
-    /// it does not take); or the agent handed back what only a session may be handed back
-    /// ([`text::request_handed_back`]; the clients of a session take a hand-back before they ask for a code). Errors
-    /// carry their whole chain. A line that cannot be written leaves the code as it is.
-    ///
-    /// For a connection that ended without a byte from the agent, the caller says [`text::agent_ended_unanswered`]
-    /// instead ([`Pumped::no_answer`]).
-    pub fn finish(self, stderr: &mut dyn Write) -> i32 {
+    /// The client's exit code (see [`map_outcome`]). Every end but an exit status first writes one line on `stderr`
+    /// naming the cause, [`text::agent_ended_unanswered`] and 255 for a connection the agent ended before a byte
+    /// ([`Pumped::no_answer`]); the line starts a line of its own, and one that cannot be written leaves the code as
+    /// it is. Take a session's hand-back ([`Pumped::handed_back`]) before calling this, and an unanswered connection
+    /// that is to be tried again.
+    pub fn finish<W: Write>(self, stderr: &mut LineStream<W>) -> i32 {
+        if self.no_answer() {
+            stderr.say(text::agent_ended_unanswered());
+            return 255;
+        }
         let line = match &self.outcome {
             Ok(Outcome::PeerClosed) => Some(text::agent_closed_without_exit_status().to_owned()),
             Err(e) if e.peer_gone() => Some(text::agent_connection_failed(&error_chain(e))),
@@ -180,9 +179,45 @@ impl Pumped {
             Ok(Outcome::Exited(_)) => None,
         };
         if let Some(line) = line {
-            let _ = writeln!(stderr, "{line}");
+            stderr.say(&line);
         }
         map_outcome(self.outcome)
+    }
+}
+
+/// A stream that knows whether what was written to it last ended a line, so that a line of the client's own, after
+/// the agent's output stopped in the middle of one, starts on a line of its own.
+pub struct LineStream<W> {
+    inner: W,
+    mid_line: bool,
+}
+
+impl<W: Write> LineStream<W> {
+    pub fn new(inner: W) -> LineStream<W> {
+        LineStream { inner, mid_line: false }
+    }
+
+    /// Write `line` and a line end, after a line end of its own when the stream is in the middle of a line. A
+    /// failure to write is ignored.
+    pub fn say(&mut self, line: &str) {
+        if self.mid_line {
+            let _ = writeln!(self);
+        }
+        let _ = writeln!(self, "{line}");
+    }
+}
+
+impl<W: Write> Write for LineStream<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        if let Some(&last) = buf[..n].last() {
+            self.mid_line = last != b'\n';
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -557,8 +592,8 @@ pub fn fail_open<T, K>(
 /// map to distinct nonzero codes — never 0, so a dead agent can't masquerade as success.
 ///
 /// Every [`PumpError`](crate::relay::PumpError) maps to 254 regardless of side, deliberately:
-/// from the shim's position a sink failure is its own stdout or stderr breaking, which is no
-/// more survivable than a lost agent. The distinction exists for the agent, which can keep a
+/// from the shim's position a sink failure (its own output breaking, or a frame it does not take)
+/// is no more survivable than a lost agent. The distinction exists for the agent, which can keep a
 /// session alive when only its sink failed.
 pub fn map_outcome(outcome: Result<Outcome, crate::relay::PumpError>) -> i32 {
     match outcome {
