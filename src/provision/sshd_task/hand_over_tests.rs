@@ -325,7 +325,7 @@ fn a_task_that_cannot_be_removed_is_said_after_the_warnings_of_its_report() {
 }
 
 /// A ticket no run took within the bound was withdrawn, so a run that begins later changes nothing: it is said as a
-/// step that was not set up, and the task is removed.
+/// step that was not set up, by what was seen, and the task is removed.
 #[test]
 fn a_run_withdrawn_at_the_bound_is_said_to_change_nothing_and_the_task_is_removed() {
     let log = new_log();
@@ -339,9 +339,9 @@ fn a_run_withdrawn_at_the_bound_is_said_to_change_nothing_and_the_task_is_remove
         [
             format!("Out: {STEP_LINE}"),
             format!(
-                "Err: sshd was not set up to accept SSH_BROKER_ELEVATION: the run of the task {TASK} had not begun 60 \
-                 s after the task was started and was withdrawn, so it will change nothing. Nothing of sshd's was \
-                 changed; `ssh-broker elevate` works without it."
+                "Err: sshd was not set up to accept SSH_BROKER_ELEVATION: no run of the task {TASK} took its turn \
+                 within 60 s of the task being started; its turn was withdrawn, so a run that starts later changes \
+                 nothing. Nothing of sshd's was changed; `ssh-broker elevate` works without it."
             )
         ]
     );

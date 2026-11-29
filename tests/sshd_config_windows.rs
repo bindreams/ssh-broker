@@ -183,7 +183,7 @@ fn assert_step_file_is_private_with_its_ticket_taken() {
     let path = Path::new(BASE_DIR).join("install-sshd.step");
     assert_eq!(admin_only_file_problem(&path).unwrap(), None, "{}", path.display());
     let text = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    let file = StepFile::parse(&text).unwrap();
+    let file = StepFile::parse(&path, &text).unwrap();
     assert_eq!(file.ticket, None, "the run took its ticket");
     assert!(file.record.is_some(), "the run recorded its process");
 }

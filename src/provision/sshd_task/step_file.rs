@@ -1,5 +1,5 @@
 //! provision::sshd_task::step_file — the step file: the lock of the sshd step, the ticket of the run that may do it,
-//! and the record of the last process of the step.
+//! and the record of the process of the last run that took a ticket.
 //!
 //! `install` writes a fresh ticket before it starts the task, which runs `install-sshd <generation>`; the verb that
 //! finds its generation in the ticket clears it and does the step, and any other run does nothing. Every read and
@@ -9,6 +9,7 @@
 //! the creation time in nanoseconds since 1970 (20 digits), separated by a space. A field that is not there is
 //! written as as many `-`. An empty file, as it is first made, holds neither.
 
+use std::path::Path;
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -20,6 +21,11 @@ pub const LEN: usize = TICKET_LEN + 1 + PID_LEN + 1 + STARTED_LEN;
 const TICKET_LEN: usize = 32;
 const PID_LEN: usize = 10;
 const STARTED_LEN: usize = 20;
+
+/// The PowerShell command that lists the processes of the exe with their command lines, as README's Upgrading gives
+/// it: a run of the step is the one whose command line has `install-sshd`.
+const FIND_STEP_PROCESSES: &str =
+    "`Get-CimInstance Win32_Process -Filter \"Name = 'ssh-broker.exe'\" | Select-Object ProcessId, CommandLine`";
 
 /// The generation of one run of `install`'s sshd step: the ticket `install` writes and the argument of the verb.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,7 +97,7 @@ impl StepProcess {
 pub struct StepFile {
     /// The generation that may run the step; `None` once a run took it, or `install` withdrew it.
     pub ticket: Option<Generation>,
-    /// The last process of the step that took the lock.
+    /// The process of the last run that took a ticket.
     pub record: Option<StepProcess>,
 }
 
@@ -111,13 +117,22 @@ impl StepFile {
         text
     }
 
-    /// The file's `text`: empty, or what [`render`](StepFile::render) writes. Anything else is an error naming it.
-    pub fn parse(text: &[u8]) -> anyhow::Result<StepFile> {
+    /// The `text` of the file at `path`: empty, or what [`render`](StepFile::render) writes. Anything else is an
+    /// error naming the file and the text, and saying how to remove the file without cutting a run of the step short:
+    /// every later `install` reads it first, so it would stop them all.
+    pub fn parse(path: &Path, text: &[u8]) -> anyhow::Result<StepFile> {
         if text.is_empty() {
             return Ok(StepFile::default());
         }
         let shown = String::from_utf8_lossy(text);
-        StepFile::parse_fields(&shown).with_context(|| format!("{shown:?} is not what the step file holds"))
+        StepFile::parse_fields(&shown).map_err(|cause| {
+            anyhow::anyhow!(
+                "{} holds {shown:?}, which is not what the step file holds ({cause:#}). Remove it once no \
+                 `install-sshd` process runs: {FIND_STEP_PROCESSES} in an elevated PowerShell lists none whose \
+                 command line has `install-sshd`. Then run `install` again",
+                path.display()
+            )
+        })
     }
 
     fn parse_fields(text: &str) -> anyhow::Result<StepFile> {

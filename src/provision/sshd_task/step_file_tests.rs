@@ -9,6 +9,8 @@ fn a_step() -> StepProcess {
 
 const GENERATION: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
 
+const STEP: &str = r"C:\ProgramData\ssh-broker\install-sshd.step";
+
 #[test]
 fn a_generation_is_written_as_32_lowercase_hex_digits_and_read_back() {
     for value in [0, 1, GENERATION, u128::MAX] {
@@ -63,7 +65,11 @@ fn a_step_file_is_read_back_as_it_was_written_whatever_it_holds() {
     ] {
         let text = file.render();
         assert_eq!(text.len(), LEN, "every write replaces the whole text: {text:?}");
-        assert_eq!(StepFile::parse(text.as_bytes()).unwrap(), file, "{text:?}");
+        assert_eq!(
+            StepFile::parse(Path::new(STEP), text.as_bytes()).unwrap(),
+            file,
+            "{text:?}"
+        );
     }
 }
 
@@ -86,7 +92,7 @@ fn the_text_is_the_ticket_the_pid_and_the_creation_time_in_nanoseconds_with_dash
 /// `install` makes the file empty, before any ticket.
 #[test]
 fn an_empty_file_holds_no_ticket_and_no_record() {
-    assert_eq!(StepFile::parse(b"").unwrap(), StepFile::default());
+    assert_eq!(StepFile::parse(Path::new(STEP), b"").unwrap(), StepFile::default());
 }
 
 /// Only `install` and the verb write the file, a whole text at a time: any other text is an error, never a ticket
@@ -106,12 +112,26 @@ fn a_text_that_is_not_a_step_file_is_an_error_naming_it() {
         good.replace("01795000000123456700", "1844674407370955161x"),
         good.replace("0123456789abcdef", "0123456789ABCDEF"),
     ] {
-        let err = StepFile::parse(text.as_bytes()).expect_err(&text);
+        let err = StepFile::parse(Path::new(STEP), text.as_bytes()).expect_err(&text);
         assert!(
             format!("{err:#}").contains(&format!("{text:?}")),
             "names the text: {err:#}"
         );
     }
+}
+
+/// Every later `install` reads the file first, so one that does not parse would stop them all: the error names the
+/// file and how to clear it without cutting a run of the step short.
+#[test]
+fn a_step_file_that_does_not_parse_is_named_with_how_to_remove_it_safely() {
+    let err = StepFile::parse(Path::new(STEP), b"x").unwrap_err();
+    assert_eq!(
+        format!("{err:#}"),
+        "C:\\ProgramData\\ssh-broker\\install-sshd.step holds \"x\", which is not what the step file holds (it is \
+         not 64 characters). Remove it once no `install-sshd` process runs: `Get-CimInstance Win32_Process -Filter \
+         \"Name = 'ssh-broker.exe'\" | Select-Object ProcessId, CommandLine` in an elevated PowerShell lists none \
+         whose command line has `install-sshd`. Then run `install` again"
+    );
 }
 
 #[test]

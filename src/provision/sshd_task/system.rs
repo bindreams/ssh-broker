@@ -76,7 +76,7 @@ impl HeldStepFile for LockedStepFile {
         file.seek(SeekFrom::Start(0))
             .and_then(|_| file.read_to_end(&mut text))
             .with_context(|| format!("read {}", self.path.display()))?;
-        StepFile::parse(&text).with_context(|| format!("read {}", self.path.display()))
+        StepFile::parse(&self.path, &text)
     }
 
     fn write(&mut self, step: &StepFile) -> anyhow::Result<()> {

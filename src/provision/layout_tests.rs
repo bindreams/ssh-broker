@@ -289,6 +289,18 @@ fn an_exe_in_use_is_blamed_on_every_possible_holder_and_the_message_says_how_to_
     assert!(msg.contains("started by hand"), "{msg}");
     assert!(msg.contains("SSH session"), "{msg}");
     assert!(msg.contains("a run of the task ssh-broker-install-sshd"), "{msg}");
+    // A late run of this version changes nothing; a step an earlier version left running may be restarting sshd.
+    assert!(
+        msg.contains("began after an install withdrew its turn changes nothing and ends by itself"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains(
+            "a sshd step that an earlier version left running may still be restarting sshd: wait for it to end as \
+             the README's Upgrading section says"
+        ),
+        "{msg}"
+    );
     assert!(msg.contains("tasklist"), "how to find the holders: {msg}");
     assert!(msg.contains("run install again"), "{msg}");
 }

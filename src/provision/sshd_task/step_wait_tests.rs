@@ -162,14 +162,11 @@ fn the_run_whose_generation_is_the_ticket_takes_it_and_does_the_step_holding_the
     );
 }
 
-/// A run of an earlier generation, or one that begins after `install` withdrew the ticket, changes nothing; it is
-/// recorded all the same, so a later `install` waits for its process.
+/// A run of an earlier generation, or one that begins after the taker or `install` cleared the ticket, changes
+/// nothing and writes nothing: the record stays that of the run that did the step, which a later `install` waits for.
 #[test]
-fn a_run_whose_generation_is_not_the_ticket_records_itself_and_does_nothing() {
-    for (ticket, written) in [
-        (Some(OTHER), "write ticket other, record 4242"),
-        (None, "write ticket none, record 4242"),
-    ] {
+fn a_run_whose_generation_is_not_the_ticket_leaves_the_takers_record_and_does_nothing() {
+    for ticket in [Some(OTHER), None] {
         let events = Events::default();
         take_turn(
             || Ok(Some(Held::of(&events, file(ticket, Some(earlier()))))),
@@ -178,7 +175,7 @@ fn a_run_whose_generation_is_not_the_ticket_records_itself_and_does_nothing() {
             || panic!("no step is run without the ticket"),
         )
         .unwrap();
-        assert_eq!(events.into_inner(), ["read", written, "unlock"]);
+        assert_eq!(events.into_inner(), ["read", "unlock"], "{ticket:?}");
     }
 }
 

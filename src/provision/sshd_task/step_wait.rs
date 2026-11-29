@@ -3,7 +3,8 @@
 //!
 //! Every read and write is made holding the file's lock, and the verb holds it from before it takes the ticket until
 //! its step has returned. Its process outlives that hold by its exit, and runs the installed exe until then, so a
-//! wait that holds the lock also waits for the last process the file records to be gone.
+//! wait that holds the lock also waits for the process the file records, that of the last run that took a ticket, to
+//! be gone.
 
 use std::time::{Duration, Instant};
 
@@ -11,9 +12,10 @@ use super::step_file::{Generation, HeldStepFile, StepFile, StepProcess};
 use crate::provision::schtasks::WaitOutcome;
 
 /// The verb's turn, as the run of `generation`, whose process is `me`. `lock` takes the step file's lock, waiting
-/// for it with no bound; `None`: there is no step file, and nothing is done. Holding it, the verb records itself and,
-/// if the ticket is `generation`, clears it in the same write and runs `step`; otherwise it runs nothing. The lock is
-/// let go of once `step` has returned. A record that cannot be written runs no step: `install` would not wait for it.
+/// for it with no bound; `None`: there is no step file, and nothing is done. Holding it, the verb whose ticket is
+/// `generation` clears it and records itself in one write, then runs `step`; any other run writes nothing, so the
+/// record stays that of the run that did the step. The lock is let go of once `step` has returned. A record that
+/// cannot be written runs no step: `install` would not wait for it.
 pub fn take_turn<H: HeldStepFile>(
     lock: impl FnOnce() -> anyhow::Result<Option<H>>,
     generation: Generation,
@@ -23,13 +25,11 @@ pub fn take_turn<H: HeldStepFile>(
     let Some(mut held) = lock()? else {
         return Ok(());
     };
-    let file = held.read()?;
-    let ours = file.ticket == Some(generation);
-    held.write(&StepFile {
-        ticket: if ours { None } else { file.ticket },
-        record: Some(me),
-    })?;
-    if ours {
+    if held.read()?.ticket == Some(generation) {
+        held.write(&StepFile {
+            ticket: None,
+            record: Some(me),
+        })?;
         step()?;
     }
     drop(held);

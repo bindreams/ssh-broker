@@ -47,11 +47,10 @@ pub fn step_line(report: &Path) -> String {
 /// stderr, and the task is removed; the notes of the report stay in the report.
 ///
 /// Warnings of its own (stderr): the task could not be registered, started or removed, its run ended before it
-/// created the report or had not begun under the bound and was withdrawn (then the task is removed), the report
-/// could not be read, or it lacks
-/// [`REPORT_END`](super::REPORT_END) (then the whole report follows, notes included). A wait that cannot tell the
-/// run ended leaves the task registered and says the step may still run, that the next `install` replaces the task
-/// once its run has ended, and how to end and remove it. No step line when the step could not be handed over. No
+/// created the report or no run took its turn under the bound and it was withdrawn (then the task is removed), the
+/// report could not be read, or it lacks [`REPORT_END`](super::REPORT_END) (then the whole report follows, notes
+/// included). A wait that cannot tell the run ended leaves the task registered and says the step may still run,
+/// that the next `install` replaces the task once its run has ended, and how to end and remove it. No step line when the step could not be handed over. No
 /// failure fails `install`.
 pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut Say<'_>) {
     if let Err(e) = task.register() {
@@ -85,8 +84,8 @@ pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut S
         }
         Ok(WaitOutcome::Withdrawn { bound }) => {
             warn(&not_set_up(&format!(
-                "the run of the task {INSTALL_SSHD_TASK} had not begun {} s after the task was started and was \
-                 withdrawn, so it will change nothing",
+                "no run of the task {INSTALL_SSHD_TASK} took its turn within {} s of the task being started; its turn \
+                 was withdrawn, so a run that starts later changes nothing",
                 bound.as_secs()
             )));
             remove(task, say);
