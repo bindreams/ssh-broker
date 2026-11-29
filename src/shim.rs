@@ -161,17 +161,19 @@ impl Pumped {
         }
     }
 
-    /// The client's exit code (see [`map_outcome`]), after a line on `stderr` when the connection ended without the
-    /// command's exit status: the agent closed it ([`text::agent_closed_without_exit_status`]), or it broke or was
-    /// cut mid-frame ([`text::agent_connection_broke`]). A failure of the client's own output and a hand-back get
-    /// no line. A line that cannot be written leaves the code as it is.
+    /// The client's exit code (see [`map_outcome`]), after a line on `stderr` when the connection ended without an
+    /// exit status: the agent closed it ([`text::agent_closed_without_exit_status`]), or the connection or the
+    /// protocol failed ([`text::agent_connection_failed`], with the error's whole chain). A [`PumpError::Sink`] and a
+    /// hand-back get no line; a `Sink` error is the client's own output failing or the sink refusing a frame the
+    /// agent sent (a `Serving` or a consent frame it does not take). A line that cannot be written leaves the code as
+    /// it is.
     ///
     /// For a connection that ended without a byte from the agent, the caller says [`text::agent_ended_unanswered`]
     /// instead ([`Pumped::no_answer`]).
     pub fn finish(self, stderr: &mut dyn Write) -> i32 {
         let line = match &self.outcome {
             Ok(Outcome::PeerClosed) => Some(text::agent_closed_without_exit_status().to_owned()),
-            Err(e) if e.peer_gone() => Some(text::agent_connection_broke(&e.to_string())),
+            Err(e) if e.peer_gone() => Some(text::agent_connection_failed(&error_chain(e))),
             _ => None,
         };
         if let Some(line) = line {
@@ -179,6 +181,19 @@ impl Pumped {
         }
         map_outcome(self.outcome)
     }
+}
+
+/// `e`'s message and those of its causes, joined by `: `. Every `PumpError` message already holds its source's, so
+/// the chain is taken from the source's source on.
+fn error_chain(e: &PumpError) -> String {
+    use std::error::Error as _;
+    let mut chain = e.to_string();
+    let mut cause = e.source().and_then(|source| source.source());
+    while let Some(next) = cause {
+        chain.push_str(&format!(": {next}"));
+        cause = next.source();
+    }
+    chain
 }
 
 /// Whether an I/O error kind says the peer closed or reset the connection.

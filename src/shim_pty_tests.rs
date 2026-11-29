@@ -1362,12 +1362,14 @@ fn a_close_without_a_byte_is_not_a_hand_back() {
 
 // A connection that ends after the agent answered -----
 
-const CLOSED_WITHOUT_EXIT: &str = "ssh-broker: the agent closed the connection without sending the command's exit \
-                                   status; the command may or may not have finished\n";
+const CLOSED_WITHOUT_EXIT: &str = "ssh-broker: the agent closed the connection without sending an exit status; \
+                                   whether what it was running finished is not known\n";
 
-/// The line of a connection to the agent that broke with `cause`.
-fn broke_line(cause: &str) -> String {
-    format!("ssh-broker: the connection to the agent broke ({cause}); the command may or may not have finished\n")
+/// The line of a connection to the agent that failed with `cause`.
+fn failed_line(cause: &str) -> String {
+    format!(
+        "ssh-broker: the connection to the agent failed ({cause}); whether what it was running finished is not known\n"
+    )
 }
 
 /// A command whose agent answers `Serving` and closes without the exit status exits 255 and says so: the command
@@ -1406,7 +1408,7 @@ fn a_command_whose_agent_closes_after_serving_without_an_exit_status_exits_255_a
     assert_eq!(String::from_utf8(stderr).unwrap(), CLOSED_WITHOUT_EXIT);
 }
 
-/// A command whose connection the agent resets after `Serving` exits 254 and says the connection broke, with the
+/// A command whose connection the agent resets after `Serving` exits 254 and says the connection failed, with the
 /// error. The agent closes with the shim's input unread, which resets the connection (`afunix::ConnTx::shutdown_both`).
 #[test]
 fn a_command_whose_connection_breaks_after_serving_exits_254_and_says_so() {
@@ -1444,7 +1446,7 @@ fn a_command_whose_connection_breaks_after_serving_exits_254_and_says_so() {
     let reset = std::io::Error::from_raw_os_error(10054); // WSAECONNRESET
     assert_eq!(
         String::from_utf8(stderr).unwrap(),
-        broke_line(&format!("transport read failed: {reset}"))
+        failed_line(&format!("transport read failed: {reset}"))
     );
 }
 
@@ -1463,7 +1465,7 @@ fn a_session_with_a_terminal_whose_connection_ends_after_the_answer_says_why_aft
             (
                 || Err(PumpError::Transport(std::io::ErrorKind::ConnectionReset.into())),
                 254,
-                broke_line(&format!("transport read failed: {reset}")),
+                failed_line(&format!("transport read failed: {reset}")),
             ),
         ];
         for (m, (outcome, code, line)) in ends.into_iter().enumerate() {

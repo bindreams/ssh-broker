@@ -184,8 +184,8 @@ fn exec_shim_dead_agent_is_255_not_command_failure() {
     assert_eq!(out, b"partial output");
     assert_eq!(
         String::from_utf8(err).unwrap(),
-        "ssh-broker: the agent closed the connection without sending the command's exit status; the command may or \
-         may not have finished\n"
+        "ssh-broker: the agent closed the connection without sending an exit status; whether what it was running \
+         finished is not known\n"
     );
 }
 
@@ -989,21 +989,24 @@ fn only_a_connection_that_ended_without_a_byte_from_the_agent_is_unanswered() {
 }
 
 /// A client whose connection ended after the agent had said something says why before it exits, and the code is
-/// the one it was: the connection that broke or closed without the command's exit status gets a line, the rest
-/// none.
+/// the one it was: a connection that failed or was closed without an exit status gets a line, with the whole chain
+/// of the error, the rest none.
 #[test]
 fn a_connection_that_ends_without_the_exit_status_after_the_agent_spoke_is_said_on_stderr() {
     use std::io::ErrorKind::{ConnectionReset, PermissionDenied};
     let transport = |kind| Err(PumpError::Transport(std::io::Error::from(kind)));
-    let closed = "ssh-broker: the agent closed the connection without sending the command's exit status; the command \
-                  may or may not have finished\n";
-    let broke = |cause: &str| {
-        format!("ssh-broker: the connection to the agent broke ({cause}); the command may or may not have finished\n")
+    let closed = "ssh-broker: the agent closed the connection without sending an exit status; whether what it was \
+                  running finished is not known\n";
+    let failed = |cause: &str| {
+        format!(
+            "ssh-broker: the connection to the agent failed ({cause}); whether what it was running finished is not \
+             known\n"
+        )
     };
     let reset = std::io::Error::from(ConnectionReset).to_string();
     let denied = std::io::Error::from(PermissionDenied).to_string();
     type End = Result<Outcome, PumpError>;
-    let cases: [(&str, End, bool, i32, String); 7] = [
+    let cases: [(&str, End, bool, i32, String); 9] = [
         ("exited", Ok(Outcome::Exited(3)), true, 3, String::new()),
         ("closed", Ok(Outcome::PeerClosed), true, 255, closed.to_owned()),
         (
@@ -1011,21 +1014,40 @@ fn a_connection_that_ends_without_the_exit_status_after_the_agent_spoke_is_said_
             transport(ConnectionReset),
             true,
             254,
-            broke(&format!("transport read failed: {reset}")),
+            failed(&format!("transport read failed: {reset}")),
         ),
         (
             "a transport failure before a byte",
             transport(PermissionDenied),
             false,
             254,
-            broke(&format!("transport read failed: {denied}")),
+            failed(&format!("transport read failed: {denied}")),
+        ),
+        (
+            "a transport failure with causes",
+            Err(PumpError::Transport(std::io::Error::new(
+                PermissionDenied,
+                anyhow::anyhow!("the cause").context("the context"),
+            ))),
+            true,
+            254,
+            failed("transport read failed: the context: the cause"),
         ),
         (
             "cut mid-frame",
             Err(PumpError::Protocol(anyhow::anyhow!("stream truncated"))),
             true,
             254,
-            broke("protocol error: stream truncated"),
+            failed("protocol error: stream truncated"),
+        ),
+        (
+            "a protocol error with causes",
+            Err(PumpError::Protocol(
+                anyhow::anyhow!("unknown stream tag 9").context("an undecodable DATA frame"),
+            )),
+            true,
+            254,
+            failed("protocol error: an undecodable DATA frame: unknown stream tag 9"),
         ),
         (
             "the shim's own output broke",

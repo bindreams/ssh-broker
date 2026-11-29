@@ -92,8 +92,8 @@ fn a_crash_after_a_frame_is_not_unanswered() {
     );
     assert_eq!(
         err,
-        "partial\r\nssh-broker: the agent closed the connection without sending the command's exit status; the \
-         command may or may not have finished\n"
+        "partial\r\nssh-broker: the agent closed the connection without sending an exit status; whether what it was \
+         running finished is not known\n"
     );
 }
 
@@ -115,8 +115,8 @@ fn a_connection_that_breaks_after_a_frame_exits_254_and_says_so() {
     assert_eq!(
         String::from_utf8(err).unwrap(),
         format!(
-            "partial\r\nssh-broker: the connection to the agent broke (transport read failed: {reset}); the command \
-             may or may not have finished\n"
+            "partial\r\nssh-broker: the connection to the agent failed (transport read failed: {reset}); whether what \
+             it was running finished is not known\n"
         )
     );
 }
