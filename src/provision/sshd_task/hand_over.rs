@@ -15,7 +15,7 @@ pub trait SshdTask {
     fn register(&mut self) -> anyhow::Result<()>;
     /// Start the task and return without waiting for it.
     fn run(&mut self) -> anyhow::Result<()>;
-    /// Wait, with no bound, for the processes of the task's instances to exit.
+    /// Wait for the run that [`run`](SshdTask::run) started to end (see [`wait_for_step`](super::wait_for_step)).
     fn wait(&mut self) -> anyhow::Result<WaitOutcome>;
     /// The report the verb wrote.
     fn report(&mut self) -> anyhow::Result<String>;
@@ -43,12 +43,12 @@ pub fn step_line(report: &Path) -> String {
 /// exe, `report` the file the task writes.
 ///
 /// The step line (stdout) is said right after the task is started and before the wait, so an `install` ended from
-/// there on leaves the step to the task. When the instances have ended, each warning of the report is said on
+/// there on leaves the step to the task. When the run has ended, each warning of the report is said on
 /// stderr, and the task is removed; the notes of the report stay in the report.
 ///
 /// Warnings of its own (stderr): the task could not be registered, started or removed, the report could not be
 /// read, or it lacks [`REPORT_END`](super::REPORT_END) (then the whole report follows, notes included). A wait
-/// that cannot tell the instances ended leaves the task registered and says the step may still run. No step line
+/// that cannot tell the run ended leaves the task registered and says the step may still run. No step line
 /// when the step could not be handed over. No failure fails `install`.
 pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut Say<'_>) {
     if let Err(e) = task.register() {
@@ -65,12 +65,14 @@ pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut S
 
     match task.wait() {
         Ok(WaitOutcome::Ended) => {}
-        Ok(WaitOutcome::NeverLaunched { .. }) => {
+        Ok(WaitOutcome::NeverLaunched { bound }) => {
             warn(&format!(
-                "the Task Scheduler lists an instance of the task {INSTALL_SSHD_TASK} that it has not started; it \
-                 may still run, and nothing is known of what it does. Its report is {}. End and remove the task {} \
-                 when it is not wanted; if the step has started meanwhile, ending it can leave sshd stopped. \
+                "{} s after the task {INSTALL_SSHD_TASK} was started there was still no report at {} and no process \
+                 of the step; the task may still start the step and do it, and nothing is known of what it does. \
+                 Until the task is removed, the next install stops at its wait for this run. End and remove the task \
+                 {} when it is not wanted; if the step has started meanwhile, ending it can leave sshd stopped. \
                  {CHECK_SSHD}",
+                bound.as_secs(),
                 report.display(),
                 end_and_remove_install_sshd_task()
             ));
@@ -107,11 +109,11 @@ pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut S
                 }
             }
         }
+        // The wait ended on a report that was there.
         Err(e) => warn(&format!(
-            "the report of the task {INSTALL_SSHD_TASK} could not be read in {} ({e:#}); if it is not there, the \
-             task did not start or could not create it. Whether sshd accepts SSH_BROKER_ELEVATION and is running is \
-             not known: `{} doctor`, run elevated by an administrator, says whether sshd accepts it, and `sc query \
-             sshd` shows whether sshd runs",
+            "the report of the task {INSTALL_SSHD_TASK}, {}, was there and could not be read ({e:#}). Whether sshd \
+             accepts SSH_BROKER_ELEVATION and is running is not known: `{} doctor`, run elevated by an \
+             administrator, says whether sshd accepts it, and `sc query sshd` shows whether sshd runs",
             report.display(),
             exe.display()
         )),
@@ -132,8 +134,9 @@ fn remove(task: &mut dyn SshdTask, say: &mut Say<'_>) {
         say(
             Stream::Err,
             &format!(
-                "the task {INSTALL_SSHD_TASK} could not be removed ({e:#}); it has no trigger, runs nothing by itself, \
-                 and the next install replaces it"
+                "the task {INSTALL_SSHD_TASK} could not be removed ({e:#}); it has no trigger and runs nothing by \
+                 itself. While it is registered and its report is not there, the next install stops at its wait for \
+                 it: remove it with `schtasks /Delete /TN {INSTALL_SSHD_TASK} /F`, elevated"
             ),
         );
     }

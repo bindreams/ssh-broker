@@ -6,7 +6,7 @@
 //! [`schtasks::INSTALL_SSHD_TASK`], which runs the hidden verb `install-sshd` as SYSTEM, starts it, and waits for
 //! it. A service starts the task's process, outside the session's job, and it runs the step to its end
 //! whatever happens to `install`. The verb writes what the step says to a report, a line at a time, and `install`
-//! shows the warnings of the report once the task's instances have ended; the notes stay in the report, unless
+//! shows the warnings of the report once the run has ended ([`wait_for_step`]); the notes stay in the report, unless
 //! the report has no closing line, and then `install` shows it whole.
 //!
 //! The report's line format lives here: [`render`] and [`Report::parse`] are inverses, and a warning's line begins
@@ -19,11 +19,13 @@ use anyhow::Context;
 use super::sshd_config::LineKind;
 
 mod hand_over;
+mod step_wait;
 #[cfg(windows)]
 mod system;
 pub use hand_over::{HANDED_OVER_PREFIX, SshdTask, hand_over, step_line};
+pub use step_wait::wait_for_step;
 #[cfg(windows)]
-pub use system::{hand_over_sshd_step, report_path};
+pub use system::{hand_over_sshd_step, report_path, wait_for_registered_sshd_step};
 
 /// The last line of a report whose step ended; its absence means the step did not finish. [`render`] never
 /// produces it for a line of the step.

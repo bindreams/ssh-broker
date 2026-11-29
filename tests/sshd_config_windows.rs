@@ -15,7 +15,7 @@ use std::process::Command;
 
 use ssh_broker::acl::{copy_file_security, create_install_dir, install_dir_file_problem, install_dir_problem};
 use ssh_broker::provision::path_env::{self, PathPlan};
-use ssh_broker::provision::procwait::{Process, Role};
+use ssh_broker::provision::procwait::Process;
 use ssh_broker::provision::registry;
 use ssh_broker::provision::schtasks::WaitOutcome;
 use ssh_broker::provision::sshd_config::configure::{ConfigRead, SshdHost};
@@ -1074,17 +1074,16 @@ fn an_install_ended_after_it_handed_over_the_sshd_step_leaves_sshd_running_with_
     job.close();
     let _ = child.wait();
 
-    // `waiting` is called when the first listing finds an instance: the task had one that had not ended when the
-    // job was closed. A step that had finished by then fails here, loudly, instead of passing for nothing.
-    let mut had_an_instance = false;
-    let waited =
-        taskscheduler::wait_for_instances(schtasks::INSTALL_SSHD_TASK, &installed, Role::InstallSshd, &mut || {
-            had_an_instance = true
-        })
-        .expect("wait for the instances of the task");
+    // The wait the next `install` makes. `waiting` is called when its first look finds the run not ended: a run of
+    // the step was still pending when the job was closed. A step that had finished by then fails here, loudly,
+    // instead of passing for nothing.
+    let mut step_was_pending = false;
+    let waited = sshd_task::wait_for_registered_sshd_step(&mut || step_was_pending = true)
+        .expect("wait for the run of the sshd step");
     assert!(
-        had_an_instance,
-        "the task had no instance left when the job was closed, so the test did not show that the step outlives `install`"
+        step_was_pending,
+        "no run of the sshd step was pending when the job was closed, so the test did not show that the step outlives \
+         `install`"
     );
     assert_eq!(waited, WaitOutcome::Ended);
     let mut host = sshd_host_of_this_machine().expect("find the sshd service");

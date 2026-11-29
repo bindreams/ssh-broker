@@ -248,14 +248,11 @@ mod imp {
                 })?;
                 // An earlier `install`'s sshd step is the rest of its run, and outlives its process: it is waited
                 // for before this run touches anything.
-                flow::wait_for_earlier_sshd_step(say, |waiting| {
-                    taskscheduler::wait_for_instances(
-                        schtasks::INSTALL_SSHD_TASK,
-                        &layout.canonical_exe(),
-                        procwait::Role::InstallSshd,
-                        waiting,
-                    )
-                })?;
+                flow::wait_for_earlier_sshd_step(
+                    say,
+                    &layout.install_sshd_report_path(),
+                    sshd_task::wait_for_registered_sshd_step,
+                )?;
                 let exe = flow::run(
                     say,
                     || {
@@ -411,7 +408,7 @@ mod imp {
             taskscheduler::session_tasks,
             |name| taskscheduler::set_enabled(name, false),
             |name| taskscheduler::stop_instances(name, image),
-            || procwait::background_agents(image),
+            || procwait::processes_in_role(image, procwait::Role::BackgroundAgent),
             |agent| agent.terminate(),
             |agents| procwait::wait_all_exited(&agents, procwait::EXIT_BOUND),
         )

@@ -274,6 +274,12 @@ fn a_task_that_cannot_be_started_is_said_so_and_removed_and_says_no_step_line() 
     assert_eq!(calls(&log), ["register", "run", "remove"]);
 }
 
+/// What is said of a task that could not be removed, which may have left no report: the next install would stop at
+/// its wait for it.
+const NOT_REMOVED: &str = "Err: the task ssh-broker-install-sshd could not be removed (access denied); it has no \
+     trigger and runs nothing by itself. While it is registered and its report is not there, the next install stops \
+     at its wait for it: remove it with `schtasks /Delete /TN ssh-broker-install-sshd /F`, elevated";
+
 #[test]
 fn a_task_that_cannot_be_started_and_cannot_be_removed_says_both() {
     let log = new_log();
@@ -283,26 +289,23 @@ fn a_task_that_cannot_be_started_and_cannot_be_removed_says_both() {
     let log = run(&mut fake);
     let said = said(&log);
     assert_eq!(said.len(), 2, "{said:#?}");
-    assert_eq!(
-        said[1],
-        "Err: the task ssh-broker-install-sshd could not be removed (access denied); it has no trigger, runs \
-         nothing by itself, and the next install replaces it"
-    );
+    assert_eq!(said[1], NOT_REMOVED);
 }
 
+/// The wait ends only on a report that is there, so a report that cannot be read is said to have been there, and
+/// nothing is claimed of whether the task started.
 #[test]
-fn a_missing_report_is_said_and_the_task_is_still_removed() {
+fn a_report_that_cannot_be_read_is_said_and_the_task_is_still_removed() {
     let log = new_log();
     let mut fake = FakeSshdTask::new(&log);
-    fake.report = Err("the system cannot find the file specified");
+    fake.report = Err("access denied");
     let log = run(&mut fake);
     assert_eq!(
         said(&log).last().unwrap(),
         &format!(
-            "Err: the report of the task ssh-broker-install-sshd could not be read in {REPORT} (the system cannot \
-             find the file specified); if it is not there, the task did not start or could not create it. Whether \
-             sshd accepts SSH_BROKER_ELEVATION and is running is not known: `{EXE} doctor`, run elevated by an \
-             administrator, says whether sshd accepts it, and `sc query sshd` shows whether sshd runs"
+            "Err: the report of the task ssh-broker-install-sshd, {REPORT}, was there and could not be read (access \
+             denied). Whether sshd accepts SSH_BROKER_ELEVATION and is running is not known: `{EXE} doctor`, run \
+             elevated by an administrator, says whether sshd accepts it, and `sc query sshd` shows whether sshd runs"
         )
     );
     assert_eq!(calls(&log), ["register", "run", "wait", "report", "remove"]);
@@ -321,24 +324,25 @@ fn a_task_that_cannot_be_removed_is_said_after_the_warnings_of_its_report() {
         "Err: a warning",
         "the report's last warning stays the line before"
     );
-    assert_eq!(
-        said.last().unwrap(),
-        "Err: the task ssh-broker-install-sshd could not be removed (access denied); it has no trigger, runs \
-         nothing by itself, and the next install replaces it"
-    );
+    assert_eq!(said.last().unwrap(), NOT_REMOVED);
 }
 
+/// The expiry says what was seen for as long as the bound, and claims nothing of the task: it may still start the
+/// step. While it is registered with no report, the next install stops, so the warning says how to remove it.
 #[test]
-fn an_instance_that_was_listed_and_never_launched_is_taken_as_proof_of_nothing() {
+fn a_step_with_no_report_and_no_process_for_the_bound_is_taken_as_proof_of_nothing() {
     let log = new_log();
     let mut fake = FakeSshdTask::new(&log);
-    fake.wait = Ok(WaitOutcome::NeverLaunched { count: 1 });
+    fake.wait = Ok(WaitOutcome::NeverLaunched {
+        bound: std::time::Duration::from_secs(60),
+    });
     let log = run(&mut fake);
     assert_eq!(
         said(&log).last().unwrap(),
         &format!(
-            "Err: the Task Scheduler lists an instance of the task {TASK} that it has not started; it may still \
-             run, and nothing is known of what it does. Its report is {REPORT}. End and remove the task (`schtasks \
+            "Err: 60 s after the task {TASK} was started there was still no report at {REPORT} and no process of \
+             the step; the task may still start the step and do it, and nothing is known of what it does. Until the \
+             task is removed, the next install stops at its wait for this run. End and remove the task (`schtasks \
              /End /TN {TASK}`, then `schtasks /Delete /TN {TASK} /F`, elevated) when it is not wanted; if the step \
              has started meanwhile, ending it can leave sshd stopped. Check sshd at this PC: `sc query sshd`; start \
              it with `net start sshd` if it is stopped."

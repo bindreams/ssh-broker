@@ -452,7 +452,7 @@ fn an_agent_that_has_ended_is_not_found_while_a_handle_keeps_it_listed() {
 #[test]
 fn a_process_that_has_ended_but_is_still_held_is_nothing_to_wait_for_not_an_error() {
     // The snapshot can name a process that ends before it is opened: its image can no longer be
-    // read, and `background_agents` would fail the whole `install` on it.
+    // read, and `processes_in_role` would fail the whole `install` on it.
     let copy = NamedCopy::new("held-ended");
     let mut agent = copy.spawn(&["agent", "--background"]);
     let held = user_agents(&copy.exe(), &Sid::current_user().unwrap(), own_level()).unwrap();
@@ -570,26 +570,6 @@ fn the_command_line_of_a_running_process_is_readable() {
         .expect("the child runs cmd.exe");
     let line = command_line_of(&process).unwrap();
     assert!(line.contains("set /p unused="), "{line}");
-    drop(child.stdin.take());
-    child.wait().unwrap();
-}
-
-/// The pid of the process [`open_if_image_in_role`] holds for `child`, if it does.
-fn opened_in_role(child: &Child, role: Role) -> Option<u32> {
-    open_if_image_in_role(child.id(), &cmd_exe(), role)
-        .unwrap()
-        .map(|process| process.pid)
-}
-
-#[test]
-fn a_process_of_the_image_is_opened_only_for_the_role_its_command_line_says() {
-    let mut child = child_until_stdin_closes();
-    assert_eq!(opened_in_role(&child, Role::Shim), Some(child.id()));
-    assert_eq!(
-        opened_in_role(&child, Role::InstallSshd),
-        None,
-        "a process that runs the image in another role is not the task's"
-    );
     drop(child.stdin.take());
     child.wait().unwrap();
 }
@@ -834,61 +814,6 @@ fn a_process_running_the_install_sshd_verb_is_no_agent_of_the_user() {
     assert_eq!(scanned(&[task, made(20)]).unwrap(), [20]);
 }
 
-// the role of a process the task started, over processes the test makes up -----
-
-/// The pid of `process` if it is taken for a process in `role`.
-fn taken_for(process: Made, role: Role) -> anyhow::Result<Option<u32>> {
-    in_role(process, role).map(|taken| taken.map(|process| process.pid))
-}
-
-const TASK_LINE: &str = r"C:\x\ssh-broker.exe install-sshd";
-
-#[test]
-fn a_process_is_taken_for_the_role_its_command_line_says_and_for_no_other() {
-    let task = Made {
-        command_line: Ok(TASK_LINE),
-        ..made(10)
-    };
-    assert_eq!(taken_for(task.clone(), Role::InstallSshd).unwrap(), Some(10));
-    assert_eq!(taken_for(task, Role::Shim).unwrap(), None);
-    for line in [r"C:\x\ssh-broker.exe", r"C:\x\ssh-broker.exe agent"] {
-        let other = Made {
-            command_line: Ok(line),
-            ..made(11)
-        };
-        assert_eq!(taken_for(other, Role::InstallSshd).unwrap(), None, "{line}");
-    }
-}
-
-#[test]
-fn a_role_that_cannot_be_read_of_a_process_that_has_exited_is_gone() {
-    let gone = Made {
-        exited: true,
-        command_line: Err(Fail::Denied),
-        ..made(10)
-    };
-    assert_eq!(taken_for(gone, Role::InstallSshd).unwrap(), None);
-}
-
-#[test]
-fn a_role_that_cannot_be_read_of_a_process_that_is_ending_is_waited_for_with_it() {
-    let ending = Made {
-        command_line: Err(Fail::Ending),
-        ..made(10)
-    };
-    assert_eq!(taken_for(ending, Role::InstallSshd).unwrap(), Some(10));
-}
-
-#[test]
-fn a_role_that_cannot_be_read_of_a_live_process_is_an_error_naming_it() {
-    let live = Made {
-        command_line: Err(Fail::Denied),
-        ..made(4244)
-    };
-    let text = format!("{:#}", taken_for(live, Role::InstallSshd).unwrap_err());
-    assert!(text.contains("4244") && text.contains("Access is denied"), "{text}");
-}
-
 #[test]
 fn a_process_of_the_user_whose_command_line_is_refused_for_no_known_reason_fails_the_scan_naming_it() {
     let unreadable = Made {
@@ -994,9 +919,14 @@ type Scanned = (Vec<u32>, Vec<(u32, bool)>);
 /// The pids the scan for background agents returns, and what it was told to do with an ending process
 /// when it opened each one. `ending` holds the pids whose image is unreadable because they are ending.
 fn background_scanned(names: &[(u32, &str)], processes: &[Made], ending: &[u32]) -> anyhow::Result<Scanned> {
+    scanned_in_role(Role::BackgroundAgent, names, processes, ending)
+}
+
+/// [`background_scanned`] for the processes in `role`.
+fn scanned_in_role(role: Role, names: &[(u32, &str)], processes: &[Made], ending: &[u32]) -> anyhow::Result<Scanned> {
     let names: Vec<(u32, String)> = names.iter().map(|(pid, name)| (*pid, (*name).to_owned())).collect();
     let asked = std::cell::RefCell::new(Vec::new());
-    let found = scan_background_agents(&names, 1, OURS, &|pid, if_ending| {
+    let found = scan_in_role(&names, 1, OURS, role, &|pid, if_ending| {
         asked.borrow_mut().push((pid, if_ending == IfEnding::TakeForRunning));
         if ending.contains(&pid) && if_ending == IfEnding::Skip {
             return Ok(None);
@@ -1014,6 +944,29 @@ fn the_scan_for_background_agents_finds_background_agents_and_not_other_roles() 
     };
     let (found, _) = background_scanned(&[(10, OURS), (20, OURS)], &[made(10), desktop], &[]).unwrap();
     assert_eq!(found, [10]);
+}
+
+/// `install` waits for the sshd step by its processes: the verb `install-sshd`, never an agent of the same exe.
+#[test]
+fn the_scan_for_the_sshd_step_finds_the_processes_of_its_verb_and_not_the_agents() {
+    let step = Made {
+        command_line: Ok(r"C:\x\ssh-broker.exe install-sshd"),
+        ..made(20)
+    };
+    let (found, _) = scanned_in_role(Role::InstallSshd, &[(10, OURS), (20, OURS)], &[made(10), step], &[]).unwrap();
+    assert_eq!(found, [20]);
+}
+
+/// The step's process exits once it has finished: a role that can no longer be read is no process to wait for.
+#[test]
+fn a_process_with_our_name_that_has_exited_while_it_was_read_is_not_found() {
+    let gone = Made {
+        exited: true,
+        command_line: Err(Fail::Denied),
+        ..made(10)
+    };
+    let (found, _) = scanned_in_role(Role::InstallSshd, &[(10, OURS)], &[gone], &[]).unwrap();
+    assert!(found.is_empty(), "{found:?}");
 }
 
 #[test]

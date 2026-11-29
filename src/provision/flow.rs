@@ -1,10 +1,12 @@
 //! The shape of `install`: set up, then bring agents back. Held apart from the Windows calls so
 //! the failure paths can be tested with stand-ins.
 
+use std::path::Path;
+
 use anyhow::Context;
 
 use super::path_env;
-use super::procwait::{self, StillRunning, Survivor};
+use super::procwait::{StillRunning, Survivor};
 use super::schtasks::{INSTALL_SSHD_TASK, WaitOutcome, end_and_remove_install_sshd_task};
 use super::sessions::Targets;
 use super::sshd_config::CHECK_SSHD;
@@ -46,25 +48,29 @@ pub fn wait_for_lock<L>(
 /// The wait, at the start of `install` and right after its lock, for the sshd step of an earlier `install`.
 ///
 /// The lock makes one `install` run at a time for its whole run, and an earlier `install` that was ended after its
-/// hand-over has the sshd step as the rest of that run: its task's instance outlives its process, running the
+/// hand-over has the sshd step as the rest of that run: its task's run outlives its process, running the
 /// installed exe, and ending it between its stop of sshd and its start would leave sshd stopped. So it is waited
 /// for, with no bound once it has launched, before this run stops, replaces or reads anything it works on.
 /// `wait` is given the function that says the wait has begun, and calls it when it finds an earlier step; it
-/// returns when the instances have ended. An instance the Task Scheduler never launched stops `install`, as a
-/// task that never clears does in `stop_instances`: nothing goes on beside an instance that may still start.
+/// returns when the run has ended. A run that shows neither its report (at `report`) nor a process of the step for
+/// the failure bound stops `install`, as a task that never clears does in `stop_instances`: nothing goes on beside
+/// a step that may still start.
 pub fn wait_for_earlier_sshd_step(
     say: &mut Say<'_>,
+    report: &Path,
     wait: impl FnOnce(&mut dyn FnMut()) -> anyhow::Result<WaitOutcome>,
 ) -> anyhow::Result<()> {
     let outcome = wait(&mut || say(Stream::Out, "Waiting for an earlier sshd step to finish..."))
         .context("wait for an earlier install's sshd step")?;
     match outcome {
         WaitOutcome::Ended => Ok(()),
-        WaitOutcome::NeverLaunched { count } => anyhow::bail!(
-            "the Task Scheduler lists {count} instance(s) of the task {INSTALL_SSHD_TASK} that it has not started \
-             after {} s, so install went no further. End and remove the task {}; if the step has started meanwhile, \
-             ending it can leave sshd stopped. {CHECK_SSHD} Then run install again",
-            procwait::EXIT_BOUND.as_secs(),
+        WaitOutcome::NeverLaunched { bound } => anyhow::bail!(
+            "the task {INSTALL_SSHD_TASK} is registered, and for {} s there was no report at {} and no process of \
+             the step, so install went no further. The task may still start the step and do it. End and remove the \
+             task {} when it is not wanted; if the step has started meanwhile, ending it can leave sshd stopped. \
+             {CHECK_SSHD} Then run install again",
+            bound.as_secs(),
+            report.display(),
             end_and_remove_install_sshd_task()
         ),
     }

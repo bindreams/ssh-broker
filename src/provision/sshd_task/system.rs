@@ -1,13 +1,14 @@
-//! provision::sshd_task::system — the Task Scheduler and the report file behind [`SshdTask`].
+//! provision::sshd_task::system — the Task Scheduler, the report file and the step's processes behind [`SshdTask`].
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::Context;
 
-use super::{SshdTask, hand_over};
+use super::{SshdTask, hand_over, wait_for_step};
 use crate::provision::Say;
 use crate::provision::layout::Layout;
-use crate::provision::procwait::Role;
+use crate::provision::procwait::{self, Process, Role};
 use crate::provision::schtasks::{INSTALL_SSHD_TASK, WaitOutcome, install_sshd_task_xml};
 use crate::provision::taskscheduler;
 
@@ -28,7 +29,7 @@ struct SystemTask<'a> {
 
 impl SshdTask for SystemTask<'_> {
     fn register(&mut self) -> anyhow::Result<()> {
-        // What an earlier run reported is not this run's: a task that never ran must find no report.
+        // What an earlier run reported is not this run's: the report is the proof that this run launched.
         match std::fs::remove_file(self.report) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(e)
@@ -45,7 +46,7 @@ impl SshdTask for SystemTask<'_> {
     }
 
     fn wait(&mut self) -> anyhow::Result<WaitOutcome> {
-        taskscheduler::wait_for_instances(INSTALL_SSHD_TASK, self.exe, Role::InstallSshd, &mut || {})
+        wait_for_sshd_step(self.exe, self.report, &mut || {})
     }
 
     fn report(&mut self) -> anyhow::Result<String> {
@@ -63,4 +64,33 @@ impl SshdTask for SystemTask<'_> {
 pub fn hand_over_sshd_step(layout: &Layout, exe: &Path, say: &mut Say<'_>) {
     let report = layout.install_sshd_report_path();
     hand_over(&mut SystemTask { exe, report: &report }, &report, exe, say);
+}
+
+/// Wait for the run of the sshd step that the task was last started for: [`wait_for_step`] over the report at
+/// `report` and the processes of `exe` in the role [`Role::InstallSshd`], under the bound
+/// [`procwait::EXIT_BOUND`]. `waiting` is called once, on the first look that finds the run not ended.
+fn wait_for_sshd_step(exe: &Path, report: &Path, waiting: &mut dyn FnMut()) -> anyhow::Result<WaitOutcome> {
+    wait_for_step(
+        procwait::EXIT_BOUND,
+        || {
+            report
+                .try_exists()
+                .with_context(|| format!("tell whether the report {} is there", report.display()))
+        },
+        || procwait::processes_in_role(exe, Role::InstallSshd),
+        |processes| processes.iter().try_for_each(Process::wait_for_exit),
+        || std::thread::sleep(Duration::from_millis(procwait::BETWEEN_LOOKS.into())), // sleep-ok: the pause between two looks; its expiry proves nothing
+        waiting,
+    )
+}
+
+/// Wait for a run of the sshd step that an earlier `install` started, from the installed exe, with the production
+/// report: [`wait_for_sshd_step`] while the task is registered. A task that is not registered has no run to wait
+/// for: the `install` that registered it removed it once its run had ended.
+pub fn wait_for_registered_sshd_step(waiting: &mut dyn FnMut()) -> anyhow::Result<WaitOutcome> {
+    if taskscheduler::task_xml(INSTALL_SSHD_TASK)?.is_none() {
+        return Ok(WaitOutcome::Ended);
+    }
+    let layout = Layout::production();
+    wait_for_sshd_step(&layout.canonical_exe(), &layout.install_sshd_report_path(), waiting)
 }

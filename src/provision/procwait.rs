@@ -34,9 +34,11 @@ use crate::route::INSTALL_SSHD_VERB;
 use crate::socket_loc::Integrity;
 use crate::winutil::{FileId, OwnedHandle};
 
-/// How long a stopped agent may take to exit before the stop is reported as failed. The exit is
-/// the kernel's to finish and nothing here can hurry it, so this only bounds a process that never
-/// ends (a wedged driver), and says which one.
+/// The failure bound of two external events that may never come. A stopped agent's exit: it is the kernel's to
+/// finish and nothing here can hurry it, so this bounds a process that never ends (a wedged driver), and the stop
+/// is reported as failed, naming it. A task's launch of the sshd step: the Task Scheduler starts it when it does,
+/// and the wait that has seen neither the step's report nor its process for this long says so, and that the step
+/// may still start. Neither expiry proves anything about the state.
 pub const EXIT_BOUND: Duration = Duration::from_secs(60);
 
 /// An open handle on a process, which stays the same process even if its PID is reused.
@@ -335,33 +337,35 @@ pub fn command_line_of(process: &Process) -> anyhow::Result<String> {
     Ok(String::from_utf16_lossy(text))
 }
 
-/// Every background agent running `image` right now, other than this process, each held by a
+/// Every process in `role` running `image` right now, other than this process, each held by a
 /// handle. The image of a process is compared by file identity; its role by its command line.
 ///
 /// A process the snapshot names `ssh-broker.exe` that cannot be identified or whose command line
-/// cannot be read is an error: it might be a background agent. One of that name that is ending is
+/// cannot be read is an error: it might be in `role`. One of that name that is ending is
 /// taken for one: it holds the exe until it is gone. A process of any other name that is ending is
 /// skipped, whatever it runs: nothing known about it says it holds the exe, and `install` would wait for
 /// it. Any other process whose image cannot be read (protected system processes, for one) cannot be
 /// the installed exe and is skipped.
-pub fn background_agents(image: &Path) -> anyhow::Result<Vec<Process>> {
-    scan_background_agents(
+pub fn processes_in_role(image: &Path, role: Role) -> anyhow::Result<Vec<Process>> {
+    scan_in_role(
         &process_names()?,
         std::process::id(),
         super::EXE_NAME,
+        role,
         &|pid, if_ending| open_if_image_by(pid, image, &file_id, &image_of, if_ending),
     )
 }
 
-/// [`background_agents`] over the processes `names` lists, each opened by `open` (told what to make of
+/// [`processes_in_role`] over the processes `names` lists, each opened by `open` (told what to make of
 /// a process that is ending), so a test can make up processes. `ours` is the installed exe's name.
-fn scan_background_agents<P: Inspect>(
+fn scan_in_role<P: Inspect>(
     names: &[(u32, String)],
     own: u32,
     ours: &str,
+    role: Role,
     open: &dyn Fn(u32, IfEnding) -> anyhow::Result<Option<P>>,
 ) -> anyhow::Result<Vec<P>> {
-    let mut agents = Vec::new();
+    let mut found = Vec::new();
     for (pid, name) in names {
         if *pid == own {
             continue;
@@ -380,21 +384,21 @@ fn scan_background_agents<P: Inspect>(
         };
         match process.command_line() {
             Ok(line) => {
-                if role_of(&line) == Role::BackgroundAgent {
-                    agents.push(process);
+                if role_of(&line) == role {
+                    found.push(process);
                 }
             }
             Err(e) => match unreadable(&e, process.has_exited()) {
                 Unreadable::Exited => {}
-                // Its role cannot be read while it ends. By our name it may be an agent and holds the
+                // Its role cannot be read while it ends. By our name it may be in the role and holds the
                 // exe until it is gone, so it is taken for one, to be waited for.
-                Unreadable::Ending if ours_by_name => agents.push(process),
+                Unreadable::Ending if ours_by_name => found.push(process),
                 Unreadable::Ending => {}
                 Unreadable::Failed => return Err(e),
             },
         }
     }
-    Ok(agents)
+    Ok(found)
 }
 
 /// The process ids of the machine with the name of each one's image.
@@ -444,31 +448,6 @@ pub(crate) fn file_id(path: &Path) -> std::io::Result<FileId> {
 /// an error: it might be the agent. Holding the handle is what keeps the identity from here on.
 pub fn open_if_image(pid: u32, image: &Path) -> anyhow::Result<Option<Process>> {
     open_if_image_by(pid, image, &file_id, &image_of, IfEnding::TakeForRunning)
-}
-
-/// [`open_if_image`], and the process must be running `role` (read from its command line, on the opened handle:
-/// the same exe is the shim and the agent too, and a pid the engine still lists can be one of theirs).
-///
-/// `None` as for [`open_if_image`], and for a process of the image in another role. A role that cannot be read
-/// of a process that has exited is `None`; of one that is ending, it is waited for with the process, as an
-/// ending process whose image cannot be read is; of any other it is an error.
-pub fn open_if_image_in_role(pid: u32, image: &Path, role: Role) -> anyhow::Result<Option<Process>> {
-    match open_if_image(pid, image)? {
-        Some(process) => in_role(process, role),
-        None => Ok(None),
-    }
-}
-
-/// `process`, if its command line says `role`: see [`open_if_image_in_role`].
-fn in_role<P: Inspect>(process: P, role: Role) -> anyhow::Result<Option<P>> {
-    match process.command_line() {
-        Ok(line) => Ok((role_of(&line) == role).then_some(process)),
-        Err(e) => match unreadable(&e, process.has_exited()) {
-            Unreadable::Exited => Ok(None),
-            Unreadable::Ending => Ok(Some(process)),
-            Unreadable::Failed => Err(e),
-        },
-    }
 }
 
 /// What to make of a process whose image cannot be read because it is ending.

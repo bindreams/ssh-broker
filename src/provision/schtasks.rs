@@ -80,15 +80,14 @@ pub fn end_and_remove_install_sshd_task() -> String {
     format!("(`schtasks /End /TN {INSTALL_SSHD_TASK}`, then `schtasks /Delete /TN {INSTALL_SSHD_TASK} /F`, elevated)")
 }
 
-/// How a wait for a task's instances ended.
+/// How a wait for a run of the sshd step ended (see `sshd_task::wait_for_step`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitOutcome {
-    /// The task has no instance any more: every process it ran has exited. That is about processes, not about
-    /// the Task Scheduler's listing, which may still show an instance whose process has exited.
+    /// The run has ended: its report is there and no process of the step is live.
     Ended,
-    /// The Task Scheduler lists `count` instances that it never launched, for as long as the failure bound.
-    /// That proves nothing of what they will do.
-    NeverLaunched { count: usize },
+    /// For as long as the failure bound `bound` there was neither a report nor a process of the step. That proves
+    /// nothing of what the task does afterwards: it may still start the step.
+    NeverLaunched { bound: std::time::Duration },
 }
 
 /// SYSTEM.
