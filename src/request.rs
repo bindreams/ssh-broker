@@ -3,6 +3,7 @@
 
 use std::io::{Read, Write};
 
+use crate::offer::text;
 use crate::protocol::{FrameKind, FrameReader, Stream, write_frame};
 use crate::relay::{FrameSink, Outcome};
 use crate::shim::{PROTOCOL_VIOLATION_CODE, closed_twice_message, map_outcome, peer_gone, pump_heard};
@@ -78,10 +79,12 @@ pub fn ask_with<R: Read, W: Write>(
     }
     let pumped = pump_heard(rx, &mut FrameReader::new(), &mut ReplySink { out, err });
     if pumped.no_answer() {
-        Asked::Unanswered
-    } else {
-        Asked::Code(pumped.finish(err))
+        return Asked::Unanswered;
     }
+    if let Some(cause) = pumped.handed_back() {
+        let _ = writeln!(err, "{}", text::request_handed_back(cause));
+    }
+    Asked::Code(pumped.finish(err))
 }
 
 /// Connect with `connect`, run `ask` on the connection, and hand its exit code to `exit` **while the

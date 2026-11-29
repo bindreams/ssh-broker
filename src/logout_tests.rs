@@ -55,6 +55,19 @@ fn a_reply_that_begins_with_the_answer_serving_is_a_failure() {
     assert_eq!(err, "");
 }
 
+/// A logout is never handed back: an agent that does fails it with 254, and the line says so and why.
+#[test]
+fn a_reply_that_hands_the_request_back_is_254_and_says_why() {
+    let mut server_says = Vec::new();
+    write_frame(&mut server_says, FrameKind::HandBack, b"the reason").unwrap();
+    let (code, err, _) = logout(server_says);
+    assert_eq!(code, 254);
+    assert_eq!(
+        err,
+        "ssh-broker: the agent handed the request back, which it never does: the reason\n"
+    );
+}
+
 /// A connection whose read fails as told.
 struct Failing(std::io::ErrorKind);
 

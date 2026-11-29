@@ -286,6 +286,12 @@ pub fn agent_closed_without_exit_status() -> &'static str {
      is not known"
 }
 
+/// What `logout` says when the agent hands its request back, which an agent of this version never does with a
+/// request. `cause` is the agent's. No line terminator.
+pub fn request_handed_back(cause: &str) -> String {
+    format!("ssh-broker: the agent handed the request back, which it never does: {cause}")
+}
+
 /// What a client of the agent (the shim, `logout`) says when the connection to the agent, or the protocol on it,
 /// failed before an exit status came; `cause` is the error. No line terminator.
 pub fn agent_connection_failed(cause: &str) -> String {
