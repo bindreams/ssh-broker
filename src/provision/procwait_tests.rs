@@ -87,6 +87,48 @@ fn a_wait_with_no_bound_returns_when_the_process_has_exited() {
     );
 }
 
+// a recorded process -----
+
+#[test]
+fn a_recorded_process_that_runs_is_said_to_run_and_waited_for_until_it_has_exited() {
+    let mut child = child_until_stdin_closes();
+    let started = Process::open(child.id()).unwrap().unwrap().started().unwrap();
+    // The child exits only once `running` has closed its stdin: a wait that did not call it would never return.
+    let mut stdin = child.stdin.take();
+    wait_until_gone(child.id(), started, &mut || drop(stdin.take())).unwrap();
+    assert!(
+        child.try_wait().unwrap().is_some(),
+        "the process had exited when the wait returned"
+    );
+}
+
+/// The pid of a process that has exited can be given to another; the creation time tells them apart.
+#[test]
+fn a_recorded_pid_that_names_a_process_created_at_another_time_is_gone_at_once() {
+    let mut child = child_until_stdin_closes();
+    let started = Process::open(child.id()).unwrap().unwrap().started().unwrap();
+    for other in [started + Duration::from_nanos(100), started - Duration::from_nanos(100)] {
+        wait_until_gone(child.id(), other, &mut || panic!("another process is not waited for")).unwrap();
+    }
+    assert!(child.try_wait().unwrap().is_none(), "the child still runs");
+    end(child);
+}
+
+#[test]
+fn a_recorded_pid_that_names_no_process_is_gone_at_once() {
+    wait_until_gone(u32::MAX - 1, std::time::UNIX_EPOCH, &mut || panic!("nothing runs")).unwrap();
+}
+
+#[test]
+fn a_recorded_process_that_has_exited_and_is_still_held_is_gone_and_not_said_to_run() {
+    let mut child = child_exiting_with(0);
+    let process = Process::open(child.id()).unwrap().unwrap();
+    process.wait_for_exit().unwrap();
+    let started = process.started().unwrap();
+    wait_until_gone(child.id(), started, &mut || panic!("an exited process does not run")).unwrap();
+    child.wait().unwrap();
+}
+
 /// A `cmd.exe` that exits with `code` at once.
 fn child_exiting_with(code: u32) -> Child {
     Command::new(cmd_exe())
@@ -600,6 +642,8 @@ struct Made {
     /// The kernel says it is ending while every read of it still succeeds (a process held in its exit).
     ending: bool,
     command_line: Result<&'static str, Fail>,
+    /// When it was created.
+    started: Result<std::time::SystemTime, Fail>,
 }
 
 const ME: &str = "S-1-5-21-1-2-3-1001";
@@ -613,6 +657,7 @@ fn made(pid: u32) -> Made {
         exited: false,
         ending: false,
         command_line: Ok(r"C:\x\ssh-broker.exe agent --background"),
+        started: Ok(std::time::UNIX_EPOCH),
     }
 }
 
@@ -634,6 +679,13 @@ impl Inspect for Made {
     }
     fn command_line(&self) -> anyhow::Result<String> {
         self.command_line.map(str::to_owned).map_err(|f| f.error(self.pid))
+    }
+    fn started(&self) -> anyhow::Result<std::time::SystemTime> {
+        self.started.map_err(|f| f.error(self.pid))
+    }
+    /// Returns at once: whether it was waited for is told by the `running` its caller is handed.
+    fn wait_for_exit(&self) -> anyhow::Result<()> {
+        Ok(())
     }
 }
 
@@ -756,6 +808,12 @@ impl Inspect for ExitsWhenAsked {
     fn command_line(&self) -> anyhow::Result<String> {
         self.asked.set(true);
         self.made.command_line()
+    }
+    fn started(&self) -> anyhow::Result<std::time::SystemTime> {
+        self.made.started()
+    }
+    fn wait_for_exit(&self) -> anyhow::Result<()> {
+        self.made.wait_for_exit()
     }
 }
 
@@ -888,6 +946,108 @@ fn a_process_that_cannot_be_opened_is_none_of_the_users() {
     )
     .unwrap();
     assert!(found.is_empty());
+}
+
+// a recorded process, over processes the test makes up -----
+
+/// Whether [`wait_until_gone_by`] waited for the process `open` gives for the pid 7, created at the epoch.
+fn waited_for<P: Inspect>(open: &dyn Fn(u32) -> anyhow::Result<Option<P>>) -> anyhow::Result<bool> {
+    let mut running = false;
+    wait_until_gone_by(7, std::time::UNIX_EPOCH, open, &mut || running = true)?;
+    Ok(running)
+}
+
+/// The step runs as SYSTEM, whose processes an elevated administrator may open to wait on: a pid this process may
+/// not open names another process.
+#[test]
+fn a_recorded_pid_whose_process_may_not_be_opened_is_not_the_step_and_is_gone() {
+    assert!(!waited_for::<Made>(&|pid| Err(Fail::Denied.error(pid))).unwrap());
+}
+
+#[test]
+fn a_recorded_pid_that_cannot_be_opened_for_another_reason_is_an_error() {
+    let open = |pid| {
+        Err::<Option<Made>, _>(anyhow::anyhow!("the handle table is full").context(format!("open process {pid}")))
+    };
+    assert!(waited_for(&open).is_err());
+}
+
+/// A process that has begun to end may refuse to say when it was created; it is waited for all the same, since it
+/// may be the step and holds the exe until it is gone.
+#[test]
+fn a_recorded_pid_whose_process_is_ending_is_waited_for_though_its_creation_time_is_refused() {
+    let ending = Made {
+        ending: true,
+        started: Err(Fail::Ending),
+        ..made(7)
+    };
+    assert!(waited_for(&|_| Ok(Some(ending.clone()))).unwrap());
+}
+
+/// A process that begins to end between the look at whether it ends and the read of its creation time.
+struct EndsWhenAsked {
+    made: Made,
+    asked: std::cell::Cell<bool>,
+}
+
+impl Inspect for EndsWhenAsked {
+    fn owner(&self) -> anyhow::Result<String> {
+        self.made.owner()
+    }
+    fn integrity(&self) -> anyhow::Result<Integrity> {
+        self.made.integrity()
+    }
+    fn runs_image(&self, wanted: &FileId) -> anyhow::Result<bool> {
+        self.made.runs_image(wanted)
+    }
+    fn has_exited(&self) -> bool {
+        false
+    }
+    fn is_ending(&self) -> bool {
+        self.asked.get()
+    }
+    fn command_line(&self) -> anyhow::Result<String> {
+        self.made.command_line()
+    }
+    fn started(&self) -> anyhow::Result<std::time::SystemTime> {
+        self.asked.set(true);
+        Err(Fail::Ending.error(self.made.pid))
+    }
+    fn wait_for_exit(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_recorded_process_that_begins_to_end_as_its_creation_time_is_read_is_waited_for() {
+    let open = |pid| {
+        Ok(Some(EndsWhenAsked {
+            made: made(pid),
+            asked: std::cell::Cell::new(false),
+        }))
+    };
+    assert!(waited_for(&open).unwrap());
+}
+
+/// A creation time refused with nothing to say the process is going away is a failure: it might be the step.
+#[test]
+fn a_recorded_process_whose_creation_time_is_refused_for_no_known_reason_is_an_error() {
+    let refused = Made {
+        started: Err(Fail::Denied),
+        ..made(7)
+    };
+    assert!(waited_for(&|_| Ok(Some(refused.clone()))).is_err());
+}
+
+#[test]
+fn a_recorded_process_that_has_exited_is_gone_whatever_it_refuses() {
+    let exited = Made {
+        exited: true,
+        ending: true,
+        started: Err(Fail::Denied),
+        ..made(7)
+    };
+    assert!(!waited_for(&|_| Ok(Some(exited.clone()))).unwrap());
 }
 
 // the scan for background agents, over processes the test makes up -----

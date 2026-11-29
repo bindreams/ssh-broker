@@ -15,6 +15,7 @@
 //! no policy).
 
 use super::report::Check;
+use super::sshd_task::step_file::Generation;
 use crate::route::INSTALL_SSHD_VERB;
 
 pub const AGENT_TASK: &str = "ssh-broker-agent";
@@ -80,43 +81,26 @@ pub fn end_and_remove_install_sshd_task() -> String {
     format!("(`schtasks /End /TN {INSTALL_SSHD_TASK}`, then `schtasks /Delete /TN {INSTALL_SSHD_TASK} /F`, elevated)")
 }
 
-/// What the Task Scheduler says of a registered task's runs: its `State`, and the `LastTaskResult` once no run is
-/// queued or running.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RunState {
-    /// A run was asked for and the service has not started it.
-    Queued,
-    /// A run has started and its process has not exited.
-    Running,
-    /// No run is queued or running; `last_result` is the exit code of the last one, or the service's code for why
-    /// it did not start (`0x80070002`: its exe is missing).
-    Ready { last_result: u32 },
-    /// The task is disabled, which says nothing of a run.
-    Disabled,
-    /// The service does not know.
-    Unknown,
-}
-
-/// How a wait for a run of the sshd step ended (see `sshd_task::wait_for_step`).
+/// How `install`'s wait for its run of the sshd step ended (see `sshd_task::wait_for_step`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitOutcome {
-    /// The run has ended: the task reads ready and the report is there, or the task is not registered.
+    /// A run took the ticket, its process is gone, and the report is there.
     Ended,
-    /// The task reads ready and there is no report: the run ended before it created the report, and the step runs
-    /// only once the report is there, so nothing of sshd's was changed. `last_result` is the task's last result.
-    EndedWithoutReport { last_result: u32 },
-    /// For as long as the failure bound `bound` the task read queued. That proves nothing of what the task does
-    /// afterwards: it may still start the step.
-    StillQueued { bound: std::time::Duration },
+    /// A run took the ticket and its process is gone, and there is no report: it ended before it created the
+    /// report, and the step runs only once the report is there, so nothing of sshd's was changed.
+    EndedWithoutReport,
+    /// No run had taken the ticket `bound` after the task was started, and it was withdrawn: a run that begins
+    /// later changes nothing.
+    Withdrawn { bound: std::time::Duration },
 }
 
 /// SYSTEM.
 pub const SYSTEM_SID: &str = "S-1-5-18";
 
-/// The definition of [`INSTALL_SSHD_TASK`]: `<exe> install-sshd` as SYSTEM at the highest level, with no trigger,
-/// so it runs only when `install` starts it. A run that is asked for while another one is still running queues
-/// behind it, and a run that failed is not repeated: the report says what happened.
-pub fn install_sshd_task_xml(exe: &str) -> String {
+/// The definition of [`INSTALL_SSHD_TASK`]: `<exe> install-sshd <generation>` as SYSTEM at the highest level, with
+/// no trigger, so it runs only when `install` starts it. A run that is asked for while another one is still running
+/// queues behind it, and a run that failed is not repeated: the report says what happened.
+pub fn install_sshd_task_xml(exe: &str, generation: Generation) -> String {
     let exe = xml_escape(exe);
     let settings = settings_xml("Queue", OnFailure::Leave);
     format!(
@@ -130,7 +114,7 @@ pub fn install_sshd_task_xml(exe: &str) -> String {
 {settings}
   <Actions Context="System"><Exec>
     <Command>{exe}</Command>
-    <Arguments>{INSTALL_SSHD_VERB}</Arguments>
+    <Arguments>{INSTALL_SSHD_VERB} {generation}</Arguments>
   </Exec></Actions>
 </Task>
 "#

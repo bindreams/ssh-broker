@@ -1,4 +1,5 @@
-//! provision::procwait — wait for the agent processes of a stopped task to be gone.
+//! provision::procwait — wait for processes to be gone: the agents of a stopped task, and the last process of the
+//! sshd step ([`wait_until_gone`]).
 //!
 //! `IRegisteredTask::Stop` ends a process with `TerminateProcess`, which returns before the
 //! process is gone: its image stays mapped and its handles stay open until teardown ends. Anything
@@ -35,9 +36,9 @@ use crate::winutil::{FileId, OwnedHandle};
 
 /// The failure bound of two external events that may never come. A stopped agent's exit: it is the kernel's to
 /// finish and nothing here can hurry it, so this bounds a process that never ends (a wedged driver), and the stop
-/// is reported as failed, naming it. A task's launch of the sshd step: the Task Scheduler starts a queued run when
-/// it does, and the wait that has read the task queued for this long says so, and that the step may still start.
-/// Neither expiry proves anything about the state.
+/// is reported as failed, naming it. A task's launch of the sshd step: the Task Scheduler starts the run when it
+/// does, and the wait that has found its ticket untaken for this long withdraws it, so that a run that begins later
+/// changes nothing. Neither expiry proves anything about the state.
 pub const EXIT_BOUND: Duration = Duration::from_secs(60);
 
 /// An open handle on a process, which stays the same process even if its PID is reused.
@@ -576,7 +577,7 @@ pub fn user_agents(image: &Path, user: &Sid, integrity: Integrity) -> anyhow::Re
     )
 }
 
-/// What the scan for a user's agents asks of a process it has opened.
+/// What the scan for a user's agents, and the wait for a recorded process, ask of a process they have opened.
 trait Inspect {
     /// The SID of the process's owner, in SDDL form.
     fn owner(&self) -> anyhow::Result<String>;
@@ -588,6 +589,10 @@ trait Inspect {
     /// Whether the kernel says the process is ending, whether or not its reads still succeed.
     fn is_ending(&self) -> bool;
     fn command_line(&self) -> anyhow::Result<String>;
+    /// When the process was created.
+    fn started(&self) -> anyhow::Result<SystemTime>;
+    /// Wait, with no bound, until the process has exited.
+    fn wait_for_exit(&self) -> anyhow::Result<()>;
 }
 
 impl Inspect for Process {
@@ -619,6 +624,58 @@ impl Inspect for Process {
     fn command_line(&self) -> anyhow::Result<String> {
         command_line_of(self)
     }
+
+    fn started(&self) -> anyhow::Result<SystemTime> {
+        Process::started(self)
+    }
+
+    fn wait_for_exit(&self) -> anyhow::Result<()> {
+        Process::wait_for_exit(self)
+    }
+}
+
+/// Return once the process that has `pid` and was created at `started` is gone, with no bound. `running` is called
+/// before the process is waited for.
+///
+/// Gone at once: no process has `pid`, the one that has it may not be opened by this one (it is not the process
+/// that was recorded: an elevated administrator may open a process of SYSTEM to wait on it), it has exited, or it was
+/// created at another time (the pid was given to another process). Waited for: a process that is ending, whose
+/// creation time it may refuse, and one created at `started`. A creation time refused for any other reason is an
+/// error: it might be the process.
+pub fn wait_until_gone(pid: u32, started: SystemTime, running: &mut dyn FnMut()) -> anyhow::Result<()> {
+    wait_until_gone_by(pid, started, &Process::open, running)
+}
+
+/// [`wait_until_gone`] with the open of a process as a parameter, so a test can make up processes.
+fn wait_until_gone_by<P: Inspect>(
+    pid: u32,
+    started: SystemTime,
+    open: &dyn Fn(u32) -> anyhow::Result<Option<P>>,
+    running: &mut dyn FnMut(),
+) -> anyhow::Result<()> {
+    let process = match open(pid) {
+        Ok(Some(process)) => process,
+        Ok(None) => return Ok(()),
+        Err(e) if is_denied(&e) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    // Exited, then ending, then the creation time: an ending process may refuse to say when it was created.
+    if process.has_exited() {
+        return Ok(());
+    }
+    let waited = process.is_ending()
+        || match process.started() {
+            Ok(created) => created == started,
+            Err(_) if process.has_exited() => false,
+            // It began to end as it was asked.
+            Err(_) if process.is_ending() => true,
+            Err(e) => return Err(e),
+        };
+    if waited {
+        running();
+        process.wait_for_exit()?;
+    }
+    Ok(())
 }
 
 /// [`user_agents`] over the processes `names` lists, each opened by `open` (`None`: not to be

@@ -1,211 +1,460 @@
-//! Host tests for the wait for a run of the sshd step, over a script of what the Task Scheduler says of the task
-//! at each look and whether the report is there. The real task is reached by `tests/sshd_config_windows.rs`, which
-//! CI runs.
+//! Host tests for both sides of the step file, over a stand-in for one hold of its lock that answers each read with
+//! what the test states and logs every call and the release. The real file, lock and task are reached by
+//! `tests/sshd_config_windows.rs`, which CI runs; the wait for a recorded process is `procwait_tests`.
 use super::*;
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::time::UNIX_EPOCH;
 
 /// Longer than any test takes: a bound that does not expire.
 const NO_BOUND: Duration = Duration::from_secs(3600);
 
-/// `LastTaskResult` of a run whose action's exe is missing (`ERROR_FILE_NOT_FOUND`).
-const EXE_MISSING: u32 = 0x8007_0002;
+const OURS: Generation = Generation::from_u128(0xaa);
+const OTHER: Generation = Generation::from_u128(0xbb);
 
-/// What the task reads at each look (`None`: not registered), and whether the report is there when it is read.
-struct Script {
-    looks: Vec<Option<RunState>>,
-    report: bool,
+fn process(pid: u32) -> StepProcess {
+    StepProcess::new(pid, UNIX_EPOCH).unwrap()
 }
 
-/// The wait over `script`. A look past the script fails the test, and so does a script not read to its end. The
-/// events are the calls, in order.
-fn run_wait(bound: Duration, script: Script, events: &RefCell<Vec<String>>) -> anyhow::Result<WaitOutcome> {
-    let log = |e: &str| events.borrow_mut().push(e.to_owned());
-    let looks = RefCell::new(VecDeque::from(script.looks));
+/// The verb's own process.
+fn me() -> StepProcess {
+    process(4242)
+}
+
+/// The process an earlier run recorded.
+fn earlier() -> StepProcess {
+    process(1111)
+}
+
+fn file(ticket: Option<Generation>, record: Option<StepProcess>) -> StepFile {
+    StepFile { ticket, record }
+}
+
+/// What a write wrote, for the log.
+fn describe(file: &StepFile) -> String {
+    let ticket = match file.ticket {
+        Some(g) if g == OURS => "ours",
+        Some(g) if g == OTHER => "other",
+        Some(_) => "unknown",
+        None => "none",
+    };
+    let record = file.record.map_or("none".to_owned(), |p| p.pid().to_string());
+    format!("write ticket {ticket}, record {record}")
+}
+
+type Events = RefCell<Vec<String>>;
+
+fn log(events: &Events, event: &str) {
+    events.borrow_mut().push(event.to_owned());
+}
+
+/// One hold of the lock: its read answers `content`, its write answers `write`; both are logged, and so is the
+/// release.
+struct Held<'a> {
+    events: &'a Events,
+    content: StepFile,
+    write: Result<(), &'static str>,
+}
+
+impl<'a> Held<'a> {
+    fn of(events: &'a Events, content: StepFile) -> Held<'a> {
+        Held {
+            events,
+            content,
+            write: Ok(()),
+        }
+    }
+}
+
+impl HeldStepFile for Held<'_> {
+    fn read(&mut self) -> anyhow::Result<StepFile> {
+        log(self.events, "read");
+        Ok(self.content)
+    }
+
+    fn write(&mut self, file: &StepFile) -> anyhow::Result<()> {
+        log(self.events, &describe(file));
+        self.write.map_err(|cause| anyhow::anyhow!("{cause}"))
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        log(self.events, "unlock");
+    }
+}
+
+/// One look of a wait: whether another holds the lock when it is asked for (the verb, while it runs), and what the
+/// file holds once it is taken.
+struct Look {
+    held: bool,
+    content: StepFile,
+}
+
+/// The lock over `looks`, one per call; a call past them fails the test, and so does a look not taken.
+struct Script<'a> {
+    events: &'a Events,
+    looks: RefCell<VecDeque<Look>>,
+}
+
+impl<'a> Script<'a> {
+    fn new(events: &'a Events, looks: Vec<Look>) -> Script<'a> {
+        Script {
+            events,
+            looks: RefCell::new(looks.into()),
+        }
+    }
+
+    fn lock(&self, on_wait: &mut dyn FnMut()) -> anyhow::Result<Held<'a>> {
+        let look = self
+            .looks
+            .borrow_mut()
+            .pop_front()
+            .expect("the wait looked past the script");
+        if look.held {
+            log(self.events, "lock held");
+            on_wait();
+        }
+        log(self.events, "lock");
+        Ok(Held::of(self.events, look.content))
+    }
+
+    fn assert_read_to_its_end(&self) {
+        assert!(self.looks.borrow().is_empty(), "the script was not read to its end");
+    }
+}
+
+/// The wait for a recorded process: logs it, and says it runs when `running` holds the process's pid.
+fn gone<'a>(
+    events: &'a Events,
+    running: &'a [u32],
+) -> impl FnMut(&StepProcess, &mut dyn FnMut()) -> anyhow::Result<()> {
+    move |process, on_running| {
+        log(events, &format!("gone? {}", process.pid()));
+        if running.contains(&process.pid()) {
+            on_running();
+            log(events, &format!("waited for {}", process.pid()));
+        }
+        Ok(())
+    }
+}
+
+// the verb's turn =====
+
+/// The verb that finds its own generation clears the ticket and records itself in one write, before the step, and
+/// lets go of the lock only once the step has returned: a wait that takes the lock finds the step over.
+#[test]
+fn the_run_whose_generation_is_the_ticket_takes_it_and_does_the_step_holding_the_lock() {
+    let events = Events::default();
+    take_turn(
+        || Ok(Some(Held::of(&events, file(Some(OURS), Some(earlier()))))),
+        OURS,
+        me(),
+        || {
+            log(&events, "step");
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        events.into_inner(),
+        ["read", "write ticket none, record 4242", "step", "unlock"]
+    );
+}
+
+/// A run of an earlier generation, or one that begins after `install` withdrew the ticket, changes nothing; it is
+/// recorded all the same, so a later `install` waits for its process.
+#[test]
+fn a_run_whose_generation_is_not_the_ticket_records_itself_and_does_nothing() {
+    for (ticket, written) in [
+        (Some(OTHER), "write ticket other, record 4242"),
+        (None, "write ticket none, record 4242"),
+    ] {
+        let events = Events::default();
+        take_turn(
+            || Ok(Some(Held::of(&events, file(ticket, Some(earlier()))))),
+            OURS,
+            me(),
+            || panic!("no step is run without the ticket"),
+        )
+        .unwrap();
+        assert_eq!(events.into_inner(), ["read", written, "unlock"]);
+    }
+}
+
+#[test]
+fn with_no_step_file_the_verb_does_nothing() {
+    take_turn::<Held>(|| Ok(None), OURS, me(), || panic!("no step is run without the file")).unwrap();
+}
+
+/// The step runs only once the run is recorded: otherwise `install` would not wait for its process.
+#[test]
+fn a_run_that_cannot_record_itself_does_no_step() {
+    let events = Events::default();
+    let result = take_turn(
+        || {
+            Ok(Some(Held {
+                write: Err("disk full"),
+                ..Held::of(&events, file(Some(OURS), None))
+            }))
+        },
+        OURS,
+        me(),
+        || panic!("no step is run without the record"),
+    );
+    assert!(result.is_err());
+}
+
+// install's ticket =====
+
+#[test]
+fn install_s_ticket_replaces_any_other_and_keeps_the_record() {
+    let events = Events::default();
+    issue_ticket(Held::of(&events, file(Some(OTHER), Some(earlier()))), OURS).unwrap();
+    assert_eq!(
+        events.into_inner(),
+        ["read", "write ticket ours, record 1111", "unlock"]
+    );
+}
+
+// install's own wait =====
+
+fn own_wait(
+    bound: Duration,
+    looks: Vec<Look>,
+    running: &[u32],
+    report: bool,
+    events: &Events,
+) -> anyhow::Result<WaitOutcome> {
+    let script = Script::new(events, looks);
     let outcome = wait_for_step(
         bound,
+        |on_wait| script.lock(on_wait),
+        gone(events, running),
         || {
-            let look = looks.borrow_mut().pop_front().expect("the wait looked past the script");
-            log(match look {
-                None => "not registered",
-                Some(RunState::Queued) => "queued",
-                Some(RunState::Running) => "running",
-                Some(RunState::Ready { .. }) => "ready",
-                Some(RunState::Disabled) => "disabled",
-                Some(RunState::Unknown) => "unknown",
-            });
-            Ok(look)
+            log(events, if report { "report present" } else { "report absent" });
+            Ok(report)
         },
-        || {
-            log(if script.report {
-                "report present"
-            } else {
-                "report absent"
-            });
-            Ok(script.report)
-        },
-        || log("pause"),
-        &mut || log("waiting"),
+        || log(events, "pause"),
     );
-    assert!(
-        looks.borrow().is_empty(),
-        "the script was not read to its end: {:?}",
-        looks.borrow()
-    );
+    script.assert_read_to_its_end();
     outcome
 }
 
+/// The ticket is still there until the verb takes it; the lock is let go of before each pause, so the verb can
+/// take it. Once the verb holds it, the wait waits for it, then for its process, and reads the report.
 #[test]
-fn a_running_run_has_ended_once_the_task_reads_ready_and_its_report_is_read_after() {
-    let events = RefCell::new(Vec::new());
-    let script = Script {
-        looks: vec![Some(RunState::Running), Some(RunState::Ready { last_result: 0 })],
-        report: true,
-    };
-    assert_eq!(run_wait(NO_BOUND, script, &events).unwrap(), WaitOutcome::Ended);
+fn a_run_that_takes_the_ticket_is_waited_for_until_its_process_is_gone_and_its_report_read() {
+    let events = Events::default();
+    let looks = vec![
+        Look {
+            held: false,
+            content: file(Some(OURS), Some(earlier())),
+        },
+        Look {
+            held: true,
+            content: file(None, Some(me())),
+        },
+    ];
     assert_eq!(
-        events.into_inner(),
-        ["running", "waiting", "pause", "ready", "report present"]
+        own_wait(NO_BOUND, looks, &[4242], true, &events).unwrap(),
+        WaitOutcome::Ended
     );
-}
-
-/// The Task Scheduler marks the run running before `Run` returns, and ready only after its process has exited:
-/// a task that reads ready with no report right after `Run` (its exe is missing) has ended without it, at once.
-#[test]
-fn a_task_that_reads_ready_with_no_report_right_after_run_has_ended_without_it_at_once() {
-    let events = RefCell::new(Vec::new());
-    let script = Script {
-        looks: vec![Some(RunState::Ready {
-            last_result: EXE_MISSING,
-        })],
-        report: false,
-    };
-    assert_eq!(
-        run_wait(Duration::ZERO, script, &events).unwrap(),
-        WaitOutcome::EndedWithoutReport {
-            last_result: EXE_MISSING
-        }
-    );
-    assert_eq!(events.into_inner(), ["ready", "report absent"]);
-}
-
-#[test]
-fn a_task_that_reads_ready_with_its_report_there_has_ended_and_nothing_is_waited_for() {
-    let events = RefCell::new(Vec::new());
-    let script = Script {
-        looks: vec![Some(RunState::Ready { last_result: 0 })],
-        report: true,
-    };
-    assert_eq!(run_wait(Duration::ZERO, script, &events).unwrap(), WaitOutcome::Ended);
-    assert_eq!(events.into_inner(), ["ready", "report present"]);
-}
-
-/// The `install` that registered the task removes it only once its run has ended.
-#[test]
-fn a_task_that_is_not_registered_has_no_run_to_wait_for() {
-    let events = RefCell::new(Vec::new());
-    let script = Script {
-        looks: vec![None],
-        report: false,
-    };
-    assert_eq!(run_wait(Duration::ZERO, script, &events).unwrap(), WaitOutcome::Ended);
-    assert_eq!(events.into_inner(), ["not registered"]);
-}
-
-#[test]
-fn a_task_that_reads_queued_for_the_whole_bound_is_still_queued_and_not_an_end() {
-    // With a zero bound the first queued look is past it. The expiry is the failure bound of an external event
-    // that may never come, and says nothing of what the task does afterwards.
-    let events = RefCell::new(Vec::new());
-    let script = Script {
-        looks: vec![Some(RunState::Queued)],
-        report: true,
-    };
-    assert_eq!(
-        run_wait(Duration::ZERO, script, &events).unwrap(),
-        WaitOutcome::StillQueued { bound: Duration::ZERO }
-    );
-    assert_eq!(
-        events.into_inner(),
-        ["queued", "waiting"],
-        "the report is not read while a run is queued"
-    );
-}
-
-#[test]
-fn a_queued_run_that_starts_is_waited_for_until_the_task_reads_ready() {
-    let events = RefCell::new(Vec::new());
-    let script = Script {
-        looks: vec![
-            Some(RunState::Queued),
-            Some(RunState::Running),
-            Some(RunState::Ready { last_result: 0 }),
-        ],
-        report: true,
-    };
-    assert_eq!(run_wait(NO_BOUND, script, &events).unwrap(), WaitOutcome::Ended);
     assert_eq!(
         events.into_inner(),
         [
-            "queued",
-            "waiting",
+            "lock",
+            "read",
+            "gone? 1111",
+            "unlock",
             "pause",
-            "running",
-            "pause",
-            "ready",
-            "report present"
+            "lock held",
+            "lock",
+            "read",
+            "gone? 4242",
+            "waited for 4242",
+            "report present",
+            "unlock",
         ]
     );
 }
 
 #[test]
-fn a_running_run_is_looked_at_again_with_no_bound_and_no_count_of_looks() {
-    // The bound is for a run that is never started, not for one that runs: a zero bound does not cut the wait.
-    let events = RefCell::new(Vec::new());
-    let mut looks = vec![Some(RunState::Running); 1000];
-    looks.push(Some(RunState::Ready { last_result: 0 }));
-    let script = Script { looks, report: true };
-    assert_eq!(run_wait(Duration::ZERO, script, &events).unwrap(), WaitOutcome::Ended);
-    let events = events.into_inner();
-    assert_eq!(events.iter().filter(|e| *e == "pause").count(), 1000);
-    assert_eq!(events.iter().filter(|e| *e == "waiting").count(), 1, "said once");
+fn a_run_that_took_the_ticket_and_left_no_report_ended_without_it() {
+    let events = Events::default();
+    let looks = vec![Look {
+        held: false,
+        content: file(None, Some(me())),
+    }];
+    assert_eq!(
+        own_wait(Duration::ZERO, looks, &[], false, &events).unwrap(),
+        WaitOutcome::EndedWithoutReport
+    );
 }
 
-/// A disabled task, or one whose state the service does not know, does not say whether a run of it has ended.
+/// The bound is the failure bound of the task's launch: once it has passed, the ticket is withdrawn under the lock,
+/// so a run that begins later changes nothing. The record stays, and the report is not read.
 #[test]
-fn a_task_that_reads_disabled_or_unknown_is_an_error_and_never_an_end() {
-    for state in [RunState::Disabled, RunState::Unknown] {
-        let events = RefCell::new(Vec::new());
-        let script = Script {
-            looks: vec![Some(state)],
-            report: true,
+fn a_ticket_no_run_has_taken_for_the_bound_is_withdrawn() {
+    let events = Events::default();
+    let looks = vec![Look {
+        held: false,
+        content: file(Some(OURS), Some(earlier())),
+    }];
+    assert_eq!(
+        own_wait(Duration::ZERO, looks, &[], true, &events).unwrap(),
+        WaitOutcome::Withdrawn { bound: Duration::ZERO }
+    );
+    assert_eq!(
+        events.into_inner(),
+        ["lock", "read", "gone? 1111", "write ticket none, record 1111", "unlock"]
+    );
+}
+
+/// The bound is for a run that never takes the ticket, not for one that holds the lock or has taken it: a zero
+/// bound does not cut the wait for a run that is under way.
+#[test]
+fn a_run_under_way_is_waited_for_whatever_the_bound() {
+    let events = Events::default();
+    let looks = vec![Look {
+        held: true,
+        content: file(None, Some(me())),
+    }];
+    assert_eq!(
+        own_wait(Duration::ZERO, looks, &[4242], true, &events).unwrap(),
+        WaitOutcome::Ended
+    );
+}
+
+#[test]
+fn an_untaken_ticket_is_looked_at_again_with_no_count_of_looks() {
+    let events = Events::default();
+    let mut looks: Vec<Look> = (0..1000)
+        .map(|_| Look {
+            held: false,
+            content: file(Some(OURS), None),
+        })
+        .collect();
+    looks.push(Look {
+        held: false,
+        content: file(None, None),
+    });
+    assert_eq!(
+        own_wait(NO_BOUND, looks, &[], true, &events).unwrap(),
+        WaitOutcome::Ended
+    );
+    let events = events.into_inner();
+    assert_eq!(events.iter().filter(|e| *e == "pause").count(), 1000);
+    assert!(
+        events.windows(2).all(|pair| pair[1] != "pause" || pair[0] == "unlock"),
+        "the lock is let go of before each pause: {events:?}"
+    );
+}
+
+#[test]
+fn a_lock_that_cannot_be_taken_is_an_error_and_never_an_end() {
+    let result = wait_for_step::<Held>(
+        NO_BOUND,
+        |_| anyhow::bail!("access denied"),
+        |_, _| panic!("no process is waited for without the file"),
+        || panic!("no report is read without the file"),
+        || panic!("nothing is paused for"),
+    );
+    assert!(result.is_err());
+}
+
+#[test]
+fn a_recorded_process_whose_wait_fails_is_an_error_and_the_ticket_is_not_decided() {
+    let events = Events::default();
+    let result = wait_for_step(
+        Duration::ZERO,
+        |_| Ok(Held::of(&events, file(Some(OURS), Some(earlier())))),
+        |_, _| anyhow::bail!("access denied"),
+        || panic!("no report is read"),
+        || panic!("nothing is paused for"),
+    );
+    assert!(result.is_err());
+    assert_eq!(events.into_inner(), ["read", "unlock"], "nothing is written");
+}
+
+// the wait for an earlier install's run =====
+
+fn earlier_wait(look: Look, running: &[u32], events: &Events) -> anyhow::Result<()> {
+    let script = Script::new(events, vec![look]);
+    let result = wait_for_earlier_step(|on_wait| script.lock(on_wait), gone(events, running), &mut || {
+        log(events, "waiting")
+    });
+    script.assert_read_to_its_end();
+    result
+}
+
+/// A run that holds the lock is waited for, then its process; the wait is said once. A ticket is withdrawn, so a
+/// run that begins after this wait changes nothing.
+#[test]
+fn an_earlier_run_under_way_is_said_once_and_waited_for_and_a_ticket_is_withdrawn() {
+    let events = Events::default();
+    let look = Look {
+        held: true,
+        content: file(Some(OTHER), Some(earlier())),
+    };
+    earlier_wait(look, &[1111], &events).unwrap();
+    assert_eq!(
+        events.into_inner(),
+        [
+            "lock held",
+            "waiting",
+            "lock",
+            "read",
+            "gone? 1111",
+            "waited for 1111",
+            "write ticket none, record 1111",
+            "unlock",
+        ]
+    );
+}
+
+/// The process of the last run outlives its hold of the lock by its exit, and runs the installed exe until then.
+#[test]
+fn the_process_of_the_last_run_is_waited_for_after_it_let_go_of_the_lock() {
+    let events = Events::default();
+    let look = Look {
+        held: false,
+        content: file(None, Some(earlier())),
+    };
+    earlier_wait(look, &[1111], &events).unwrap();
+    assert_eq!(
+        events.into_inner(),
+        ["lock", "read", "gone? 1111", "waiting", "waited for 1111", "unlock"]
+    );
+}
+
+#[test]
+fn with_no_run_left_nothing_is_said_or_written() {
+    for record in [None, Some(earlier())] {
+        let events = Events::default();
+        let look = Look {
+            held: false,
+            content: file(None, record),
         };
-        let err = run_wait(NO_BOUND, script, &events).unwrap_err();
-        assert!(format!("{err:#}").contains("whether a run of it has ended"), "{err:#}");
-        assert_eq!(events.into_inner().len(), 1, "nothing but the look: {state:?}");
+        earlier_wait(look, &[], &events).unwrap();
+        let events = events.into_inner();
+        assert!(!events.contains(&"waiting".to_owned()), "{events:?}");
+        assert!(!events.iter().any(|e| e.starts_with("write")), "{events:?}");
     }
 }
 
+/// The ticket of an `install` that was ended between registering the task and its run's turn: the run, when it
+/// begins, finds no ticket.
 #[test]
-fn a_state_that_cannot_be_read_is_an_error_and_is_not_looked_past() {
-    let result = wait_for_step(
-        NO_BOUND,
-        || anyhow::bail!("access denied"),
-        || panic!("no report is read without the task's state"),
-        || panic!("nothing is paused for"),
-        &mut || {},
+fn an_untaken_ticket_of_an_ended_install_is_withdrawn() {
+    let events = Events::default();
+    let look = Look {
+        held: false,
+        content: file(Some(OTHER), None),
+    };
+    earlier_wait(look, &[], &events).unwrap();
+    assert_eq!(
+        events.into_inner(),
+        ["lock", "read", "write ticket none, record none", "unlock"]
     );
-    assert!(result.is_err());
-}
-
-#[test]
-fn a_report_whose_presence_cannot_be_told_is_an_error_and_never_an_end() {
-    let result = wait_for_step(
-        NO_BOUND,
-        || Ok(Some(RunState::Ready { last_result: 0 })),
-        || anyhow::bail!("access denied"),
-        || panic!("nothing is paused for"),
-        &mut || {},
-    );
-    assert!(result.is_err());
 }

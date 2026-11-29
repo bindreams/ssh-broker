@@ -1,4 +1,4 @@
-//! A file only SYSTEM and Administrators can open: the machine-wide `install` lock.
+//! A file only SYSTEM and Administrators can open: the machine-wide `install` lock, and the sshd step's file.
 //!
 //! A byte-range lock needs only a handle with read or write access, so whoever can open the file
 //! for reading can hold the lock for ever and stall every `install`. The install directory lets

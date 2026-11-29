@@ -1,72 +1,119 @@
-//! provision::sshd_task::step_wait — the wait for a run of the sshd step, over what the Task Scheduler says of the
-//! task.
+//! provision::sshd_task::step_wait — the two sides of the step file ([`super::step_file`]): the verb's turn, and
+//! `install`'s ticket and its waits for a run of the sshd step.
+//!
+//! Every read and write is made holding the file's lock, and the verb holds it from before it takes the ticket until
+//! its step has returned. Its process outlives that hold by its exit, and runs the installed exe until then, so a
+//! wait that holds the lock also waits for the last process the file records to be gone.
 
 use std::time::{Duration, Instant};
 
-use crate::provision::schtasks::{RunState, WaitOutcome};
+use super::step_file::{Generation, HeldStepFile, StepFile, StepProcess};
+use crate::provision::schtasks::WaitOutcome;
 
-/// Return once the task's run of the sshd step has ended, or has read queued for the failure bound.
+/// The verb's turn, as the run of `generation`, whose process is `me`. `lock` takes the step file's lock, waiting
+/// for it with no bound; `None`: there is no step file, and nothing is done. Holding it, the verb records itself and,
+/// if the ticket is `generation`, clears it in the same write and runs `step`; otherwise it runs nothing. The lock is
+/// let go of once `step` has returned. A record that cannot be written runs no step: `install` would not wait for it.
+pub fn take_turn<H: HeldStepFile>(
+    lock: impl FnOnce() -> anyhow::Result<Option<H>>,
+    generation: Generation,
+    me: StepProcess,
+    step: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let Some(mut held) = lock()? else {
+        return Ok(());
+    };
+    let file = held.read()?;
+    let ours = file.ticket == Some(generation);
+    held.write(&StepFile {
+        ticket: if ours { None } else { file.ticket },
+        record: Some(me),
+    })?;
+    if ours {
+        step()?;
+    }
+    drop(held);
+    Ok(())
+}
+
+/// `install`'s ticket, written holding the lock `held`: `generation` may run the step. The record stays.
+pub fn issue_ticket(mut held: impl HeldStepFile, generation: Generation) -> anyhow::Result<()> {
+    let file = held.read()?;
+    held.write(&StepFile {
+        ticket: Some(generation),
+        ..file
+    })
+}
+
+/// `install`'s wait for the run it started, right after the start. Each look takes the lock with `lock`, waiting
+/// while the verb holds it, reads the file, and waits for the process it records with `gone` (with no bound). Then:
 ///
-/// Each look calls `state`, the task's state (`None`: not registered). The service marks a run running before
-/// `Run` returns and before the run's process exists, and ready only once that process has exited (measured on
-/// Windows 10.0.26100, for a SYSTEM task):
-///
-/// - not registered: [`WaitOutcome::Ended`]. The `install` that registered the task removes it only once its run
-///   has ended;
-/// - ready: the run is over, and `reported` is called, once: a report is [`WaitOutcome::Ended`]; none means the run
-///   ended before it created the report, so it ran no step, [`WaitOutcome::EndedWithoutReport`] with the task's
-///   last result. The report is read only once the run is over, so what it says is all the step will say;
-/// - running: looked at again after `pause`, the pause between two looks (its expiry proves nothing, so it is no
-///   bound), with no bound;
-/// - queued: looked at again after `pause`. That is waiting for an external event that may never come: once looks
-///   have read queued for `bound`, counted from the first queued look since the run was last seen running, the
-///   wait is [`WaitOutcome::StillQueued`], which proves nothing of what the task does afterwards;
-/// - disabled or unknown: an error, since that does not say whether a run has ended.
-///
-/// `waiting` is called once, on the first look that finds the run queued or running.
-pub fn wait_for_step(
+/// - the ticket was taken: the run has ended. `reported` is called once, and a report is [`WaitOutcome::Ended`];
+///   none means the run ended before it created the report, so it ran no step, [`WaitOutcome::EndedWithoutReport`];
+/// - the ticket is still there: the lock is let go of, and the file looked at again after `pause`, the pause between
+///   two looks (its expiry proves nothing, so it is no bound). That is waiting for an external event that may never
+///   come, the task's launch of the run: once `bound` has passed since the wait began, the ticket is withdrawn under
+///   the lock, [`WaitOutcome::Withdrawn`], and a run that begins later changes nothing.
+pub fn wait_for_step<H: HeldStepFile>(
     bound: Duration,
-    mut state: impl FnMut() -> anyhow::Result<Option<RunState>>,
+    mut lock: impl FnMut(&mut dyn FnMut()) -> anyhow::Result<H>,
+    mut gone: impl FnMut(&StepProcess, &mut dyn FnMut()) -> anyhow::Result<()>,
     reported: impl FnOnce() -> anyhow::Result<bool>,
     mut pause: impl FnMut(),
-    waiting: &mut dyn FnMut(),
 ) -> anyhow::Result<WaitOutcome> {
-    let mut said = false;
-    let mut queued_since: Option<Instant> = None;
+    let since = Instant::now();
     loop {
-        match state()? {
-            None => return Ok(WaitOutcome::Ended),
-            Some(RunState::Ready { last_result }) => {
-                return Ok(if reported()? {
-                    WaitOutcome::Ended
-                } else {
-                    WaitOutcome::EndedWithoutReport { last_result }
-                });
-            }
-            Some(RunState::Running) => {
-                queued_since = None;
-                if !std::mem::replace(&mut said, true) {
-                    waiting();
-                }
-            }
-            Some(RunState::Queued) => {
-                if !std::mem::replace(&mut said, true) {
-                    waiting();
-                }
-                let since = *queued_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= bound {
-                    return Ok(WaitOutcome::StillQueued { bound });
-                }
-            }
-            Some(RunState::Disabled) => {
-                anyhow::bail!("the task is disabled, which does not say whether a run of it has ended")
-            }
-            Some(RunState::Unknown) => {
-                anyhow::bail!("the task's state is unknown, which does not say whether a run of it has ended")
-            }
+        let (mut held, file) = after_last_process(&mut lock, &mut gone, &mut || {})?;
+        if file.ticket.is_none() {
+            return Ok(if reported()? {
+                WaitOutcome::Ended
+            } else {
+                WaitOutcome::EndedWithoutReport
+            });
         }
+        if since.elapsed() >= bound {
+            held.write(&StepFile { ticket: None, ..file })?;
+            return Ok(WaitOutcome::Withdrawn { bound });
+        }
+        drop(held);
         pause();
     }
+}
+
+/// The wait of a later `install`, under the install lock, for the run of an earlier one: the lock taken with `lock`,
+/// waiting while a run holds it; the process the file records waited for with `gone` (with no bound); then a ticket
+/// no run has taken withdrawn, so a run that begins later changes nothing. `waiting` is called once, on the first
+/// of the two waits that finds something to wait for.
+pub fn wait_for_earlier_step<H: HeldStepFile>(
+    lock: impl FnOnce(&mut dyn FnMut()) -> anyhow::Result<H>,
+    gone: impl FnOnce(&StepProcess, &mut dyn FnMut()) -> anyhow::Result<()>,
+    waiting: &mut dyn FnMut(),
+) -> anyhow::Result<()> {
+    let mut said = false;
+    let (mut held, file) = after_last_process(lock, gone, &mut || {
+        if !std::mem::replace(&mut said, true) {
+            waiting();
+        }
+    })?;
+    if file.ticket.is_some() {
+        held.write(&StepFile { ticket: None, ..file })?;
+    }
+    Ok(())
+}
+
+/// The step file, read holding its lock (taken with `lock`, which calls `waiting` before it waits) once the process
+/// it records is gone (`gone`, which calls `waiting` before it waits).
+fn after_last_process<H: HeldStepFile>(
+    lock: impl FnOnce(&mut dyn FnMut()) -> anyhow::Result<H>,
+    gone: impl FnOnce(&StepProcess, &mut dyn FnMut()) -> anyhow::Result<()>,
+    waiting: &mut dyn FnMut(),
+) -> anyhow::Result<(H, StepFile)> {
+    let mut held = lock(waiting)?;
+    let file = held.read()?;
+    if let Some(process) = &file.record {
+        gone(process, waiting)?;
+    }
+    Ok((held, file))
 }
 
 #[cfg(test)]

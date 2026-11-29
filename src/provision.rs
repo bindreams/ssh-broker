@@ -73,13 +73,17 @@ pub fn install() -> anyhow::Result<()> {
     anyhow::bail!("install provisions a Windows host and runs only on Windows");
 }
 
-/// `install-sshd`: the hidden verb of the task `install` hands its sshd step to, which runs as SYSTEM: the step,
-/// with each line it says written to the report that `install` prints. Never invoked directly by users.
-pub fn install_sshd() -> anyhow::Result<()> {
+/// `install-sshd <generation>`: the hidden verb of the task `install` hands its sshd step to, which runs as SYSTEM:
+/// the step, if `generation` is the ticket in the step file, with each line it says written to the report that
+/// `install` prints. Never invoked directly by users.
+pub fn install_sshd(generation: sshd_task::step_file::Generation) -> anyhow::Result<()> {
     #[cfg(windows)]
-    return imp::install_sshd();
+    return imp::install_sshd(generation);
     #[cfg(not(windows))]
-    anyhow::bail!("install-sshd runs only on Windows");
+    {
+        let _ = generation;
+        anyhow::bail!("install-sshd runs only on Windows");
+    }
 }
 
 /// `doctor` subcommand: local state checks + parity probes through the agent. Windows-only.
@@ -248,7 +252,7 @@ mod imp {
                 })?;
                 // An earlier `install`'s sshd step is the rest of its run, and outlives its process: it is waited
                 // for before this run touches anything.
-                flow::wait_for_earlier_sshd_step(say, sshd_task::wait_for_registered_sshd_step)?;
+                flow::wait_for_earlier_sshd_step(say, sshd_task::wait_for_earlier_sshd_run)?;
                 let exe = flow::run(
                     say,
                     || {
@@ -302,10 +306,9 @@ mod imp {
         )
     }
 
-    /// `install-sshd`: see [`super::install_sshd`]. The step never fails; what fails is the report.
-    pub fn install_sshd() -> anyhow::Result<()> {
-        let report = Layout::production().install_sshd_report_path();
-        sshd_task::write_report(&report, |say| {
+    /// `install-sshd`: see [`super::install_sshd`]. The step never fails; what fails is the step file or the report.
+    pub fn install_sshd(generation: sshd_task::step_file::Generation) -> anyhow::Result<()> {
+        sshd_task::run_sshd_step(generation, |say| {
             sshd_config::machine::configure_this_machine(say);
         })
     }

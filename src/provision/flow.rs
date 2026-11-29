@@ -5,9 +5,7 @@ use anyhow::Context;
 
 use super::path_env;
 use super::procwait::{StillRunning, Survivor};
-use super::schtasks::{INSTALL_SSHD_TASK, WaitOutcome, end_and_remove_install_sshd_task};
 use super::sessions::Targets;
-use super::sshd_config::CHECK_SSHD;
 use super::{Say, Stream};
 
 /// Run `install`: say that it starts, run `body` (everything up to the sshd step, which gives back what must be
@@ -48,32 +46,21 @@ pub fn wait_for_lock<L>(
 /// The lock makes one `install` run at a time for its whole run, and an earlier `install` that was ended after its
 /// hand-over has the sshd step as the rest of that run: its task's run outlives its process, running the
 /// installed exe, and ending it between its stop of sshd and its start would leave sshd stopped. So it is waited
-/// for, with no bound once it has started, before this run stops, replaces or reads anything it works on.
-/// `wait` is given the function that says the wait has begun, and calls it when it finds a run queued or running;
-/// it returns when the task is not registered or reads ready, with the run's report or without one. A task left
-/// registered that reads ready (its `install` was ended before it removed it, whatever version registered it) has
-/// no run left: `install` goes on, and its own registration replaces the task. A run that reads queued for the
-/// failure bound stops `install`, as a task that never clears does in `stop_instances`: nothing goes on beside a
-/// step that may still start.
+/// for, with no bound, before this run stops, replaces or reads anything it works on. `wait` takes the step file's
+/// lock, which the step holds while it runs, waits for the last process of the step the file records to be gone,
+/// and withdraws a ticket no run has taken; it calls the function it is given when it finds the lock held or the
+/// process running. A task left registered (its `install` was ended before it removed it, whatever version
+/// registered it) is replaced by this run's own registration.
 ///
-/// Two `install`s the person runs at once are not ordered in one case: an `install` ended inside its own `Run` while
-/// a second one waits on the lock can leave a run that starts after the second has read the task ready.
+/// A run that begins only after this wait withdrew its ticket changes nothing. Its short-lived process still runs
+/// the installed exe, and if that falls inside this run's copy of the exe, the copy fails "in use", as it does for an
+/// SSH login that starts then.
 pub fn wait_for_earlier_sshd_step(
     say: &mut Say<'_>,
-    wait: impl FnOnce(&mut dyn FnMut()) -> anyhow::Result<WaitOutcome>,
+    wait: impl FnOnce(&mut dyn FnMut()) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let outcome = wait(&mut || say(Stream::Out, "Waiting for an earlier sshd step to finish..."))
-        .context("wait for an earlier install's sshd step")?;
-    match outcome {
-        WaitOutcome::Ended | WaitOutcome::EndedWithoutReport { .. } => Ok(()),
-        WaitOutcome::StillQueued { bound } => anyhow::bail!(
-            "the task {INSTALL_SSHD_TASK} is registered and read queued for {} s, so install went no further. The \
-             task may still start the step and do it. End and remove the task {} when it is not wanted; if the step \
-             has started meanwhile, ending it can leave sshd stopped. {CHECK_SSHD} Then run install again",
-            bound.as_secs(),
-            end_and_remove_install_sshd_task()
-        ),
-    }
+    wait(&mut || say(Stream::Out, "Waiting for an earlier sshd step to finish..."))
+        .context("wait for an earlier install's sshd step")
 }
 
 /// Run `set_up`, then `start` the agents.

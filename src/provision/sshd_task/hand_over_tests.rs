@@ -290,9 +290,7 @@ fn a_task_that_cannot_be_started_and_cannot_be_removed_says_both() {
     assert_eq!(said[1], NOT_REMOVED);
 }
 
-/// The wait ends on a task that reads ready with its report there, or on a task that is no longer registered (one
-/// removed meanwhile, whose report may be missing): what is said claims neither that the report was there nor
-/// whether the task started.
+/// The wait ends with the report there, so what is said is only that it could not be read.
 #[test]
 fn a_report_that_cannot_be_read_is_said_and_the_task_is_still_removed() {
     let log = new_log();
@@ -326,41 +324,14 @@ fn a_task_that_cannot_be_removed_is_said_after_the_warnings_of_its_report() {
     assert_eq!(said.last().unwrap(), NOT_REMOVED);
 }
 
-/// The expiry says what was seen for as long as the bound, and claims nothing of the task: it may still start the
-/// step. The warning says what the next install does with the task, and how to end and remove it.
+/// A ticket no run took within the bound was withdrawn, so a run that begins later changes nothing: it is said as a
+/// step that was not set up, and the task is removed.
 #[test]
-fn a_run_that_reads_queued_for_the_bound_is_taken_as_proof_of_nothing() {
+fn a_run_withdrawn_at_the_bound_is_said_to_change_nothing_and_the_task_is_removed() {
     let log = new_log();
     let mut fake = FakeSshdTask::new(&log);
-    fake.wait = Ok(WaitOutcome::StillQueued {
+    fake.wait = Ok(WaitOutcome::Withdrawn {
         bound: std::time::Duration::from_secs(60),
-    });
-    let log = run(&mut fake);
-    assert_eq!(
-        said(&log).last().unwrap(),
-        &format!(
-            "Err: the task {TASK} was started and read queued for 60 s; the task may still start the step and do \
-             it, and nothing is known of what it does. The next install waits for the task's run to end and then \
-             replaces the task. End and remove the task (`schtasks /End /TN {TASK}`, then `schtasks /Delete /TN \
-             {TASK} /F`, elevated) when it is not wanted; if the step has started meanwhile, ending it can leave sshd \
-             stopped. Check sshd at this PC: `sc query sshd`; start it with `net start sshd` if it is stopped."
-        )
-    );
-    assert_eq!(
-        calls(&log),
-        ["register", "run", "wait"],
-        "the report is not read, and the task that may still run is not removed"
-    );
-}
-
-/// A run that ended before it created its report ran no step: it is said as a step that was not set up, with the
-/// task's last result (here: its exe is missing), and the task, which will run nothing more, is removed.
-#[test]
-fn a_run_that_ended_without_its_report_is_said_to_have_changed_nothing_and_the_task_is_removed() {
-    let log = new_log();
-    let mut fake = FakeSshdTask::new(&log);
-    fake.wait = Ok(WaitOutcome::EndedWithoutReport {
-        last_result: 0x8007_0002,
     });
     let log = run(&mut fake);
     assert_eq!(
@@ -368,9 +339,31 @@ fn a_run_that_ended_without_its_report_is_said_to_have_changed_nothing_and_the_t
         [
             format!("Out: {STEP_LINE}"),
             format!(
+                "Err: sshd was not set up to accept SSH_BROKER_ELEVATION: the run of the task {TASK} had not begun 60 \
+                 s after the task was started and was withdrawn, so it will change nothing. Nothing of sshd's was \
+                 changed; `ssh-broker elevate` works without it."
+            )
+        ]
+    );
+    assert_eq!(calls(&log), ["register", "run", "wait", "remove"], "no report is read");
+}
+
+/// A run that ended before it created its report ran no step: it is said as a step that was not set up, and the
+/// task, which will run nothing more, is removed.
+#[test]
+fn a_run_that_ended_without_its_report_is_said_to_have_changed_nothing_and_the_task_is_removed() {
+    let log = new_log();
+    let mut fake = FakeSshdTask::new(&log);
+    fake.wait = Ok(WaitOutcome::EndedWithoutReport);
+    let log = run(&mut fake);
+    assert_eq!(
+        said(&log),
+        [
+            format!("Out: {STEP_LINE}"),
+            format!(
                 "Err: sshd was not set up to accept SSH_BROKER_ELEVATION: the run of the task {TASK} ended without \
-                 creating its report, {REPORT} (its last result is 0x80070002), and its step runs only once the \
-                 report is there. Nothing of sshd's was changed; `ssh-broker elevate` works without it."
+                 creating its report, {REPORT}, and its step runs only once the report is there. Nothing of sshd's \
+                 was changed; `ssh-broker elevate` works without it."
             )
         ]
     );

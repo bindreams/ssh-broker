@@ -2,6 +2,7 @@
 //! run in CI only. The group-principal assertions are the build-time guard against the two
 //! ways this task can silently stop working: naming one user again, or landing in session 0.
 use super::*;
+use crate::provision::sshd_task::step_file::Generation;
 
 /// A per-user agent task: one account, InteractiveToken, no group.
 fn per_user_task_xml(user: &str) -> String {
@@ -58,9 +59,12 @@ fn agent_xml_names_no_user_and_no_logon_type() {
     );
 }
 
+/// The generation the task's run is handed, which it compares with the ticket.
+const GENERATION: Generation = Generation::from_u128(0x2a);
+
 #[test]
-fn install_sshd_xml_runs_the_verb_as_system_with_no_trigger() {
-    let xml = install_sshd_task_xml(r"C:\ProgramData\ssh-broker\ssh-broker.exe");
+fn install_sshd_xml_runs_the_verb_with_its_generation_as_system_with_no_trigger() {
+    let xml = install_sshd_task_xml(r"C:\ProgramData\ssh-broker\ssh-broker.exe", GENERATION);
     assert!(xml.contains("<UserId>S-1-5-18</UserId>"), "SYSTEM, by its SID");
     assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
     assert!(
@@ -68,13 +72,13 @@ fn install_sshd_xml_runs_the_verb_as_system_with_no_trigger() {
         "a task with no trigger runs nothing by itself, only when `install` starts it"
     );
     assert!(xml.contains(r"<Command>C:\ProgramData\ssh-broker\ssh-broker.exe</Command>"));
-    assert!(xml.contains("<Arguments>install-sshd</Arguments>"));
+    assert!(xml.contains("<Arguments>install-sshd 0000000000000000000000000000002a</Arguments>"));
     assert!(xml.contains(r#"encoding="UTF-16""#));
 }
 
 #[test]
 fn install_sshd_xml_queues_a_second_run_and_never_restarts_a_failed_one() {
-    let xml = install_sshd_task_xml(r"C:\x.exe");
+    let xml = install_sshd_task_xml(r"C:\x.exe", GENERATION);
     assert!(
         xml.contains("<MultipleInstancesPolicy>Queue</MultipleInstancesPolicy>"),
         "an `install` over a task that still runs waits its turn, and the run it asked for happens"
@@ -100,7 +104,7 @@ fn the_other_tasks_keep_their_settings() {
 
 #[test]
 fn install_sshd_xml_escapes_special_chars() {
-    let xml = install_sshd_task_xml(r"C:\a&b\x.exe");
+    let xml = install_sshd_task_xml(r"C:\a&b\x.exe", GENERATION);
     assert!(xml.contains("a&amp;b"));
 }
 

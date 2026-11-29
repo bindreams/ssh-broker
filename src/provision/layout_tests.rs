@@ -277,9 +277,10 @@ fn prepare_in_fails_when_the_exe_is_still_in_use_after_the_stop() {
 }
 
 #[test]
-fn an_exe_in_use_is_blamed_on_both_possible_holders_and_the_message_says_how_to_find_them() {
+fn an_exe_in_use_is_blamed_on_every_possible_holder_and_the_message_says_how_to_find_them() {
     // The exe is sshd's DefaultShell, so the shim of any open SSH session holds it as well as a
-    // hand-started agent does; naming only the agent sends the administrator looking for a
+    // hand-started agent does, and so does a run of the sshd step's task that began after an
+    // install withdrew its ticket; naming only the agent sends the administrator looking for a
     // process that may not exist.
     let msg = copy_failure(
         Path::new(r"C:\x\ssh-broker.exe"),
@@ -287,6 +288,7 @@ fn an_exe_in_use_is_blamed_on_both_possible_holders_and_the_message_says_how_to_
     );
     assert!(msg.contains("started by hand"), "{msg}");
     assert!(msg.contains("SSH session"), "{msg}");
+    assert!(msg.contains("a run of the task ssh-broker-install-sshd"), "{msg}");
     assert!(msg.contains("tasklist"), "how to find the holders: {msg}");
     assert!(msg.contains("run install again"), "{msg}");
 }

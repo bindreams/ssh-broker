@@ -7,6 +7,7 @@
 //! the shim.
 
 use crate::cmdline::{self, RawExec};
+use crate::provision::sshd_task::step_file::Generation;
 
 /// The hidden verb of the task `install` hands the sshd step to. The route, the task's `<Arguments>`
 /// (`provision::schtasks`) and the role that recognises the task's process (`provision::procwait`) all
@@ -30,8 +31,9 @@ pub enum Route {
     /// `auto-login on|off [<account>]`; `None` when the arguments are not that: print the usage.
     AutoLogin(Option<AutoLoginArgs>),
     Install,
-    /// Hidden: what the task `install` hands the sshd step to runs: `provision::install_sshd`.
-    InstallSshd,
+    /// Hidden: what the task `install` hands the sshd step to runs, with the generation of its run:
+    /// `provision::install_sshd`.
+    InstallSshd(Generation),
     Doctor,
     /// `elevate [--terminal] <command> [arguments]`: run the command elevated. `command` is the text after the verb
     /// (and the flag, if it is first) as it was typed, not argv joined again, which has lost the quotes; it is not
@@ -119,8 +121,12 @@ pub fn route(args: &[String], command_line: &str) -> Route {
         Some("elevate") => elevate_args(&args[1..], command_line),
         Some("auto-login") => Route::AutoLogin(auto_login_args(&args[1..])),
         Some("install") => Route::Install,
-        Some(INSTALL_SSHD_VERB) if args.len() == 1 => Route::InstallSshd,
-        Some(INSTALL_SSHD_VERB) => Route::Usage(Verb::InstallSshd),
+        Some(INSTALL_SSHD_VERB) => match &args[1..] {
+            [generation] => generation
+                .parse()
+                .map_or(Route::Usage(Verb::InstallSshd), Route::InstallSshd),
+            _ => Route::Usage(Verb::InstallSshd),
+        },
         Some("doctor") => Route::Doctor,
         Some("doctor-probe") => probe_link(&args[1..]).map_or(Route::Usage(Verb::DoctorProbe), Route::DoctorProbe),
         Some("console-fallback") => console_fallback_args(&args[1..])
