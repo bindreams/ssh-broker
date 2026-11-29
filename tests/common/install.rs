@@ -150,7 +150,7 @@ impl Drop for Install {
         let _ = desktop::output(Command::new("schtasks").args(["/Delete", "/TN", schtasks::INSTALL_SSHD_TASK, "/F"]));
         let _ = taskscheduler::stop_instances(schtasks::AGENT_TASK, &canonical);
         let _ = desktop::output(Command::new("schtasks").args(["/Delete", "/TN", schtasks::AGENT_TASK, "/F"]));
-        if let Ok(agents) = procwait::processes_in_role(&canonical, procwait::Role::BackgroundAgent) {
+        if let Ok(agents) = procwait::background_agents(&canonical) {
             for agent in &agents {
                 let _ = agent.terminate();
             }

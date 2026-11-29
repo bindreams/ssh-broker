@@ -333,19 +333,19 @@ fn a_task_that_cannot_be_removed_is_said_after_the_warnings_of_its_report() {
 fn a_step_with_no_report_and_no_process_for_the_bound_is_taken_as_proof_of_nothing() {
     let log = new_log();
     let mut fake = FakeSshdTask::new(&log);
-    fake.wait = Ok(WaitOutcome::NeverLaunched {
+    fake.wait = Ok(WaitOutcome::NothingSeen {
         bound: std::time::Duration::from_secs(60),
     });
     let log = run(&mut fake);
     assert_eq!(
         said(&log).last().unwrap(),
         &format!(
-            "Err: 60 s after the task {TASK} was started there was still no report at {REPORT} and no process of \
-             the step; the task may still start the step and do it, and nothing is known of what it does. Until the \
-             task is removed, the next install stops at its wait for this run. End and remove the task (`schtasks \
-             /End /TN {TASK}`, then `schtasks /Delete /TN {TASK} /F`, elevated) when it is not wanted; if the step \
-             has started meanwhile, ending it can leave sshd stopped. Check sshd at this PC: `sc query sshd`; start \
-             it with `net start sshd` if it is stopped."
+            "Err: the task {TASK} was started, and for 60 s there was no report at {REPORT} and no process of the \
+             step; the task may still start the step and do it, and nothing is known of what it does. While the task \
+             is registered and its report is not there, the next install stops at its wait for it. End and remove \
+             the task (`schtasks /End /TN {TASK}`, then `schtasks /Delete /TN {TASK} /F`, elevated) when it is not \
+             wanted; if the step has started meanwhile, ending it can leave sshd stopped. Check sshd at this PC: `sc \
+             query sshd`; start it with `net start sshd` if it is stopped."
         )
     );
     assert_eq!(
@@ -355,8 +355,32 @@ fn a_step_with_no_report_and_no_process_for_the_bound_is_taken_as_proof_of_nothi
     );
 }
 
+/// A run that ended before it created its report ran no step: it is said as a step that was not set up, and the
+/// task, which will run nothing more, is removed.
 #[test]
-fn a_wait_that_fails_leaves_the_task_and_says_it_may_still_run() {
+fn a_run_that_ended_without_its_report_is_said_to_have_changed_nothing_and_the_task_is_removed() {
+    let log = new_log();
+    let mut fake = FakeSshdTask::new(&log);
+    fake.wait = Ok(WaitOutcome::EndedWithoutReport);
+    let log = run(&mut fake);
+    assert_eq!(
+        said(&log),
+        [
+            format!("Out: {STEP_LINE}"),
+            format!(
+                "Err: sshd was not set up to accept SSH_BROKER_ELEVATION: the task {TASK} ran and ended without \
+                 creating its report, {REPORT}, and its step runs only once the report is there. Nothing of sshd's \
+                 was changed; `ssh-broker elevate` works without it."
+            )
+        ]
+    );
+    assert_eq!(calls(&log), ["register", "run", "wait", "remove"]);
+}
+
+/// A wait that fails leaves the task registered, which can stop the next install: the warning says so and how to
+/// remove it.
+#[test]
+fn a_wait_that_fails_leaves_the_task_and_says_it_may_still_run_and_how_to_remove_it() {
     let log = new_log();
     let mut fake = FakeSshdTask::new(&log);
     fake.wait = Err("the Task Scheduler did not answer");
@@ -365,7 +389,10 @@ fn a_wait_that_fails_leaves_the_task_and_says_it_may_still_run() {
         said(&log).last().unwrap(),
         &format!(
             "Err: waiting for the task {TASK} failed (the Task Scheduler did not answer); it may still run. Its \
-             report is {REPORT}"
+             report is {REPORT}. While the task is registered and its report is not there, the next install stops at \
+             its wait for it. End and remove the task (`schtasks /End /TN {TASK}`, then `schtasks /Delete /TN {TASK} \
+             /F`, elevated) when it is not wanted; if the step has started meanwhile, ending it can leave sshd \
+             stopped. Check sshd at this PC: `sc query sshd`; start it with `net start sshd` if it is stopped."
         )
     );
     assert_eq!(calls(&log), ["register", "run", "wait"]);

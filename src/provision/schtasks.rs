@@ -83,11 +83,14 @@ pub fn end_and_remove_install_sshd_task() -> String {
 /// How a wait for a run of the sshd step ended (see `sshd_task::wait_for_step`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitOutcome {
-    /// The run has ended: its report is there and no process of the step is live.
+    /// The run has ended: its report is there and no process of the step holds the step's lock.
     Ended,
-    /// For as long as the failure bound `bound` there was neither a report nor a process of the step. That proves
-    /// nothing of what the task does afterwards: it may still start the step.
-    NeverLaunched { bound: std::time::Duration },
+    /// A process of the step was seen holding the step's lock, and it let go with no report there: it ended before
+    /// it created the report, and the step runs only once the report is there, so nothing of sshd's was changed.
+    EndedWithoutReport,
+    /// For as long as the failure bound `bound` there was neither a report nor a process of the step holding its
+    /// lock. That proves nothing of what the task does afterwards: it may still start the step.
+    NothingSeen { bound: std::time::Duration },
 }
 
 /// SYSTEM.

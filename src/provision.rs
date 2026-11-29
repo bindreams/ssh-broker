@@ -306,12 +306,17 @@ mod imp {
         )
     }
 
-    /// `install-sshd`: see [`super::install_sshd`]. The step never fails; what fails is the report.
+    /// `install-sshd`: see [`super::install_sshd`]. The step never fails; what fails is the step's lock or the
+    /// report, and then nothing is run.
     pub fn install_sshd() -> anyhow::Result<()> {
-        let report = Layout::production().install_sshd_report_path();
-        sshd_task::write_report(&report, |say| {
-            sshd_config::machine::configure_this_machine(say);
-        })
+        let layout = Layout::production();
+        sshd_task::write_report(
+            &layout.install_sshd_report_path(),
+            || install_lock::acquire(&layout.install_sshd_lock_path(), || {}),
+            |say| {
+                sshd_config::machine::configure_this_machine(say);
+            },
+        )
     }
 
     /// Append the install directory to the machine's `PATH`, so that a session finds `ssh-broker` by name.
@@ -408,7 +413,7 @@ mod imp {
             taskscheduler::session_tasks,
             |name| taskscheduler::set_enabled(name, false),
             |name| taskscheduler::stop_instances(name, image),
-            || procwait::processes_in_role(image, procwait::Role::BackgroundAgent),
+            || procwait::background_agents(image),
             |agent| agent.terminate(),
             |agents| procwait::wait_all_exited(&agents, procwait::EXIT_BOUND),
         )

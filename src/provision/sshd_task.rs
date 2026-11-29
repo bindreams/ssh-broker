@@ -127,11 +127,18 @@ fn append(out: &mut impl std::io::Write, line: &str) -> std::io::Result<()> {
     out.flush()
 }
 
-/// The verb's side: empty the report at `path`, then run `step`, whose every line is appended to the report and
-/// is in the file when `say` returns. When `step` has returned and every line was written, [`REPORT_END`] is
-/// appended: a report that is missing a line never closes. Without a report to write to nothing is run: its
-/// words would be lost, and the `install` that waits for the task would find none.
-pub fn write_report(path: &Path, step: impl FnOnce(&mut dyn FnMut(LineKind, &str))) -> anyhow::Result<()> {
+/// The verb's side: take the step's lock with `lock`, empty the report at `path`, then run `step`, whose every
+/// line is appended to the report and is in the file when `say` returns. When `step` has returned and every line
+/// was written, [`REPORT_END`] is appended: a report that is missing a line never closes. The lock is let go of
+/// after that, on return. Without the lock or without a report to write to nothing is run: `install` takes the
+/// report for the proof that the run has begun and a free lock for the proof that it has ended
+/// ([`wait_for_step`]), and the words of a step with no report would be lost.
+pub fn write_report<L>(
+    path: &Path,
+    lock: impl FnOnce() -> anyhow::Result<L>,
+    step: impl FnOnce(&mut dyn FnMut(LineKind, &str)),
+) -> anyhow::Result<()> {
+    let _lock = lock()?;
     let mut file = std::fs::File::create(path).with_context(|| format!("empty the report {}", path.display()))?;
     write_lines(&mut file, step).with_context(|| format!("write the report {}", path.display()))
 }

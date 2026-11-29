@@ -243,13 +243,93 @@ fn a_report_that_ends_with_the_closing_line_is_complete_and_the_closing_line_is_
 
 // the report file =====
 
+/// The step's lock for a test that is not about it.
+fn no_lock() -> anyhow::Result<()> {
+    Ok(())
+}
+
+/// Stands in for the step's lock: says in `events` when it is let go of, and whether the report was closed then.
+struct HeldLock<'a> {
+    events: &'a std::cell::RefCell<Vec<String>>,
+    report: &'a Path,
+}
+
+impl Drop for HeldLock<'_> {
+    fn drop(&mut self) {
+        let closed = std::fs::read_to_string(self.report).is_ok_and(|text| Report::parse(&text).complete);
+        self.events
+            .borrow_mut()
+            .push(format!("lock let go of; report closed: {closed}"));
+    }
+}
+
+/// `install` takes a report for the proof that the run has begun, and a free lock for the proof that it has ended:
+/// the lock is taken before the report is created, and let go of only once the report is closed.
+#[test]
+fn the_verb_holds_the_lock_from_before_it_creates_the_report_until_the_report_is_closed() {
+    let dir = std::env::temp_dir().join(format!("sb-report-lock-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("install-sshd.log");
+    let events = std::cell::RefCell::new(Vec::new());
+
+    write_report(
+        &path,
+        || {
+            events
+                .borrow_mut()
+                .push(format!("lock taken; report there: {}", path.exists()));
+            Ok(HeldLock {
+                events: &events,
+                report: &path,
+            })
+        },
+        |say| {
+            events.borrow_mut().push("step".to_owned());
+            say(LineKind::Note, "restarting sshd");
+        },
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(
+        events.into_inner(),
+        [
+            "lock taken; report there: false",
+            "step",
+            "lock let go of; report closed: true"
+        ]
+    );
+}
+
+/// Without the lock, `install` could find the report and a free lock while the step runs, and take it for ended.
+#[test]
+fn a_lock_that_cannot_be_taken_is_an_error_and_neither_the_report_nor_the_step_is_made() {
+    let dir = std::env::temp_dir().join(format!("sb-report-no-lock-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("install-sshd.log");
+    let mut ran = false;
+
+    let err = write_report(
+        &path,
+        || -> anyhow::Result<()> { anyhow::bail!("access denied") },
+        |_| ran = true,
+    )
+    .unwrap_err();
+    let report_made = path.exists();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(format!("{err:#}"), "access denied");
+    assert!(!ran, "the step does not run without the lock");
+    assert!(!report_made, "no report is made without the lock");
+}
+
 #[test]
 fn the_report_file_holds_notes_and_warnings_as_plain_lines() {
     let dir = std::env::temp_dir().join(format!("sb-report-plain-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("install-sshd.log");
 
-    write_report(&path, |say| {
+    write_report(&path, no_lock, |say| {
         say(LineKind::Note, "restarting sshd");
         say(LineKind::Warning, "sshd is NOT running");
         say(LineKind::Note, "sshd restarted");
@@ -272,7 +352,7 @@ fn the_verb_writes_each_line_to_the_report_whole_before_it_goes_on() {
     std::fs::write(&path, "left from an earlier run\r\n").unwrap();
 
     let mut seen_by_a_reader = Vec::new();
-    write_report(&path, |say| {
+    write_report(&path, no_lock, |say| {
         say(LineKind::Note, "first");
         seen_by_a_reader.push(std::fs::read_to_string(&path).unwrap());
         say(LineKind::Warning, "second");
@@ -295,7 +375,7 @@ fn the_closing_line_is_written_only_after_the_step_has_returned() {
     let path = dir.join("install-sshd.log");
 
     let mut inside = None;
-    write_report(&path, |say| {
+    write_report(&path, no_lock, |say| {
         say(LineKind::Warning, "first");
         inside = Some(Report::parse(&std::fs::read_to_string(&path).unwrap()));
     })
@@ -428,7 +508,7 @@ fn a_report_that_cannot_be_written_is_an_error_and_the_step_does_not_run() {
         .join(format!("sb-no-such-dir-{}", std::process::id()))
         .join("install-sshd.log");
     let mut ran = false;
-    let err = write_report(&missing, |_| ran = true).unwrap_err();
+    let err = write_report(&missing, no_lock, |_| ran = true).unwrap_err();
     assert!(
         !ran,
         "no report to write to, so nothing is run that nobody could read about"

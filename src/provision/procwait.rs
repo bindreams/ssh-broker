@@ -30,15 +30,14 @@ use windows::Win32::System::Threading::{
 use windows::core::{HRESULT, PWSTR};
 
 use crate::acl::Sid;
-use crate::route::INSTALL_SSHD_VERB;
 use crate::socket_loc::Integrity;
 use crate::winutil::{FileId, OwnedHandle};
 
 /// The failure bound of two external events that may never come. A stopped agent's exit: it is the kernel's to
 /// finish and nothing here can hurry it, so this bounds a process that never ends (a wedged driver), and the stop
 /// is reported as failed, naming it. A task's launch of the sshd step: the Task Scheduler starts it when it does,
-/// and the wait that has seen neither the step's report nor its process for this long says so, and that the step
-/// may still start. Neither expiry proves anything about the state.
+/// and the wait that has seen neither the step's report nor its process holding the step's lock for this long says
+/// so, and that the step may still start. Neither expiry proves anything about the state.
 pub const EXIT_BOUND: Duration = Duration::from_secs(60);
 
 /// An open handle on a process, which stays the same process even if its PID is reused.
@@ -261,20 +260,17 @@ pub enum Role {
     DesktopAgent,
     /// `agent --background`: started by the password prompt or by an auto-login task.
     BackgroundAgent,
-    /// `install-sshd`: the sshd step of `install`, run by the task `ssh-broker-install-sshd`.
-    InstallSshd,
 }
 
 /// The role of the process whose command line is `command_line`. The first argument after the
 /// program decides: `agent` with `--background` among its flags is a background agent, `agent`
-/// without it a desktop agent, `install-sshd` the sshd step; anything else is a shim, including no argument
-/// and `-c <text>` (sshd's form), whose text may itself contain the word `agent`.
+/// without it a desktop agent; anything else is a shim, including no argument and `-c <text>`
+/// (sshd's form), whose text may itself contain the word `agent`.
 pub fn role_of(command_line: &str) -> Role {
     let args = crate::cmdline::split_args(command_line);
     match args.get(1).map(String::as_str) {
         Some("agent") if args[2..].iter().any(|arg| arg == "--background") => Role::BackgroundAgent,
         Some("agent") => Role::DesktopAgent,
-        Some(INSTALL_SSHD_VERB) => Role::InstallSshd,
         _ => Role::Shim,
     }
 }
@@ -337,35 +333,33 @@ pub fn command_line_of(process: &Process) -> anyhow::Result<String> {
     Ok(String::from_utf16_lossy(text))
 }
 
-/// Every process in `role` running `image` right now, other than this process, each held by a
+/// Every background agent running `image` right now, other than this process, each held by a
 /// handle. The image of a process is compared by file identity; its role by its command line.
 ///
 /// A process the snapshot names `ssh-broker.exe` that cannot be identified or whose command line
-/// cannot be read is an error: it might be in `role`. One of that name that is ending is
+/// cannot be read is an error: it might be a background agent. One of that name that is ending is
 /// taken for one: it holds the exe until it is gone. A process of any other name that is ending is
 /// skipped, whatever it runs: nothing known about it says it holds the exe, and `install` would wait for
 /// it. Any other process whose image cannot be read (protected system processes, for one) cannot be
 /// the installed exe and is skipped.
-pub fn processes_in_role(image: &Path, role: Role) -> anyhow::Result<Vec<Process>> {
-    scan_in_role(
+pub fn background_agents(image: &Path) -> anyhow::Result<Vec<Process>> {
+    scan_background_agents(
         &process_names()?,
         std::process::id(),
         super::EXE_NAME,
-        role,
         &|pid, if_ending| open_if_image_by(pid, image, &file_id, &image_of, if_ending),
     )
 }
 
-/// [`processes_in_role`] over the processes `names` lists, each opened by `open` (told what to make of
+/// [`background_agents`] over the processes `names` lists, each opened by `open` (told what to make of
 /// a process that is ending), so a test can make up processes. `ours` is the installed exe's name.
-fn scan_in_role<P: Inspect>(
+fn scan_background_agents<P: Inspect>(
     names: &[(u32, String)],
     own: u32,
     ours: &str,
-    role: Role,
     open: &dyn Fn(u32, IfEnding) -> anyhow::Result<Option<P>>,
 ) -> anyhow::Result<Vec<P>> {
-    let mut found = Vec::new();
+    let mut agents = Vec::new();
     for (pid, name) in names {
         if *pid == own {
             continue;
@@ -384,21 +378,21 @@ fn scan_in_role<P: Inspect>(
         };
         match process.command_line() {
             Ok(line) => {
-                if role_of(&line) == role {
-                    found.push(process);
+                if role_of(&line) == Role::BackgroundAgent {
+                    agents.push(process);
                 }
             }
             Err(e) => match unreadable(&e, process.has_exited()) {
                 Unreadable::Exited => {}
-                // Its role cannot be read while it ends. By our name it may be in the role and holds the
+                // Its role cannot be read while it ends. By our name it may be an agent and holds the
                 // exe until it is gone, so it is taken for one, to be waited for.
-                Unreadable::Ending if ours_by_name => found.push(process),
+                Unreadable::Ending if ours_by_name => agents.push(process),
                 Unreadable::Ending => {}
                 Unreadable::Failed => return Err(e),
             },
         }
     }
-    Ok(found)
+    Ok(agents)
 }
 
 /// The process ids of the machine with the name of each one's image.

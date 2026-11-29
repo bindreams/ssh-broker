@@ -52,9 +52,9 @@ pub fn wait_for_lock<L>(
 /// installed exe, and ending it between its stop of sshd and its start would leave sshd stopped. So it is waited
 /// for, with no bound once it has launched, before this run stops, replaces or reads anything it works on.
 /// `wait` is given the function that says the wait has begun, and calls it when it finds an earlier step; it
-/// returns when the run has ended. A run that shows neither its report (at `report`) nor a process of the step for
-/// the failure bound stops `install`, as a task that never clears does in `stop_instances`: nothing goes on beside
-/// a step that may still start.
+/// returns when the run has ended, with its report or before it created one (it then ran no step). A run that shows
+/// neither its report (at `report`) nor a process of the step for the failure bound stops `install`, as a task that
+/// never clears does in `stop_instances`: nothing goes on beside a step that may still start.
 pub fn wait_for_earlier_sshd_step(
     say: &mut Say<'_>,
     report: &Path,
@@ -63,8 +63,8 @@ pub fn wait_for_earlier_sshd_step(
     let outcome = wait(&mut || say(Stream::Out, "Waiting for an earlier sshd step to finish..."))
         .context("wait for an earlier install's sshd step")?;
     match outcome {
-        WaitOutcome::Ended => Ok(()),
-        WaitOutcome::NeverLaunched { bound } => anyhow::bail!(
+        WaitOutcome::Ended | WaitOutcome::EndedWithoutReport => Ok(()),
+        WaitOutcome::NothingSeen { bound } => anyhow::bail!(
             "the task {INSTALL_SSHD_TASK} is registered, and for {} s there was no report at {} and no process of \
              the step, so install went no further. The task may still start the step and do it. End and remove the \
              task {} when it is not wanted; if the step has started meanwhile, ending it can leave sshd stopped. \

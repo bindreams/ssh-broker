@@ -135,6 +135,13 @@ fn an_earlier_sshd_step_is_said_once_and_waited_for() {
     );
 }
 
+/// An earlier run that ended before it created its report ran no step: it has ended, and install goes on.
+#[test]
+fn an_earlier_sshd_step_that_ended_without_its_report_lets_install_go_on() {
+    let (_, result) = wait_for_earlier(true, Ok(WaitOutcome::EndedWithoutReport));
+    result.unwrap();
+}
+
 #[test]
 fn nothing_is_said_when_no_earlier_sshd_step_runs() {
     let (events, result) = wait_for_earlier(false, Ok(WaitOutcome::Ended));
@@ -148,7 +155,7 @@ fn nothing_is_said_when_no_earlier_sshd_step_runs() {
 fn an_earlier_sshd_step_with_no_report_and_no_process_for_the_bound_stops_install() {
     let (_, result) = wait_for_earlier(
         true,
-        Ok(WaitOutcome::NeverLaunched {
+        Ok(WaitOutcome::NothingSeen {
             bound: std::time::Duration::from_secs(60),
         }),
     );

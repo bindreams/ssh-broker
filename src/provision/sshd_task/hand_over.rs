@@ -46,17 +46,25 @@ pub fn step_line(report: &Path) -> String {
 /// there on leaves the step to the task. When the run has ended, each warning of the report is said on
 /// stderr, and the task is removed; the notes of the report stay in the report.
 ///
-/// Warnings of its own (stderr): the task could not be registered, started or removed, the report could not be
-/// read, or it lacks [`REPORT_END`](super::REPORT_END) (then the whole report follows, notes included). A wait
-/// that cannot tell the run ended leaves the task registered and says the step may still run. No step line
-/// when the step could not be handed over. No failure fails `install`.
+/// Warnings of its own (stderr): the task could not be registered, started or removed, its run ended before it
+/// created the report (then the task is removed), the report could not be read, or it lacks
+/// [`REPORT_END`](super::REPORT_END) (then the whole report follows, notes included). A wait that cannot tell the
+/// run ended leaves the task registered and says the step may still run, what the task left registered costs the
+/// next `install`, and how to remove it. No step line when the step could not be handed over. No failure fails
+/// `install`.
 pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut Say<'_>) {
     if let Err(e) = task.register() {
-        say(Stream::Err, &not_set_up("registered", &e));
+        say(
+            Stream::Err,
+            &not_set_up(&format!("the task {INSTALL_SSHD_TASK} could not be registered: {e:#}")),
+        );
         return;
     }
     if let Err(e) = task.run() {
-        say(Stream::Err, &not_set_up("started", &e));
+        say(
+            Stream::Err,
+            &not_set_up(&format!("the task {INSTALL_SSHD_TASK} could not be started: {e:#}")),
+        );
         remove(task, say);
         return;
     }
@@ -65,13 +73,21 @@ pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut S
 
     match task.wait() {
         Ok(WaitOutcome::Ended) => {}
-        Ok(WaitOutcome::NeverLaunched { bound }) => {
+        Ok(WaitOutcome::EndedWithoutReport) => {
+            warn(&not_set_up(&format!(
+                "the task {INSTALL_SSHD_TASK} ran and ended without creating its report, {}, and its step runs only \
+                 once the report is there",
+                report.display()
+            )));
+            remove(task, say);
+            return;
+        }
+        Ok(WaitOutcome::NothingSeen { bound }) => {
             warn(&format!(
-                "{} s after the task {INSTALL_SSHD_TASK} was started there was still no report at {} and no process \
-                 of the step; the task may still start the step and do it, and nothing is known of what it does. \
-                 Until the task is removed, the next install stops at its wait for this run. End and remove the task \
-                 {} when it is not wanted; if the step has started meanwhile, ending it can leave sshd stopped. \
-                 {CHECK_SSHD}",
+                "the task {INSTALL_SSHD_TASK} was started, and for {} s there was no report at {} and no process of \
+                 the step; the task may still start the step and do it, and nothing is known of what it does. \
+                 {BLOCKS_THE_NEXT_INSTALL} End and remove the task {} when it is not wanted; if the step has started \
+                 meanwhile, ending it can leave sshd stopped. {CHECK_SSHD}",
                 bound.as_secs(),
                 report.display(),
                 end_and_remove_install_sshd_task()
@@ -80,8 +96,11 @@ pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut S
         }
         Err(e) => {
             warn(&format!(
-                "waiting for the task {INSTALL_SSHD_TASK} failed ({e:#}); it may still run. Its report is {}",
-                report.display()
+                "waiting for the task {INSTALL_SSHD_TASK} failed ({e:#}); it may still run. Its report is {}. \
+                 {BLOCKS_THE_NEXT_INSTALL} End and remove the task {} when it is not wanted; if the step has started \
+                 meanwhile, ending it can leave sshd stopped. {CHECK_SSHD}",
+                report.display(),
+                end_and_remove_install_sshd_task()
             ));
             return;
         }
@@ -121,10 +140,16 @@ pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut S
     remove(task, say);
 }
 
-fn not_set_up(did_not: &str, cause: &anyhow::Error) -> String {
+/// What a task left registered with no report costs: the next `install` waits for it, under the failure bound, and
+/// stops when nothing of the step shows (see `flow::wait_for_earlier_sshd_step`).
+const BLOCKS_THE_NEXT_INSTALL: &str =
+    "While the task is registered and its report is not there, the next install stops at its wait for it.";
+
+/// The warning of a step that did not change sshd, `why` being what happened to the task.
+fn not_set_up(why: &str) -> String {
     format!(
-        "sshd was not set up to accept {}: the task {INSTALL_SSHD_TASK} could not be {did_not}: {cause:#}. Nothing of \
-         sshd's was changed; `ssh-broker elevate` works without it.",
+        "sshd was not set up to accept {}: {why}. Nothing of sshd's was changed; `ssh-broker elevate` works without \
+         it.",
         crate::protocol::ElevationPolicy::VARIABLE
     )
 }
