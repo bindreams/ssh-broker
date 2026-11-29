@@ -169,13 +169,19 @@ impl Pumped {
     /// `input_failure`: the client's own input failed with this and shut the connection down, so a close, a failed
     /// read or a cut frame, which that shutdown gives, is named as the input's failure.
     pub fn finish(self, stderr: &mut dyn Write, input_failure: Option<&anyhow::Error>) -> i32 {
+        // The input worker starts on `Serving`, so an input failure comes only after a byte, and `no_answer` below
+        // never takes one.
+        debug_assert!(
+            input_failure.is_none() || self.heard,
+            "an input failure before the agent spoke"
+        );
         if self.no_answer() {
             let _ = writeln!(stderr, "{}", text::agent_ended_unanswered());
             return 255;
         }
         let line = match (&self.outcome, input_failure) {
             (Ok(Outcome::Exited(_)), _) => None,
-            (Ok(Outcome::PeerClosed) | Err(PumpError::Transport(_) | PumpError::Protocol(_)), Some(failure)) => {
+            (Ok(Outcome::PeerClosed) | Err(PumpError::Transport(_) | PumpError::Truncated { .. }), Some(failure)) => {
                 Some(text::session_input_failed(&format!("{failure:#}")))
             }
             (Ok(Outcome::PeerClosed), None) => Some(text::agent_closed_without_exit_status().to_owned()),

@@ -39,13 +39,18 @@ pub enum PumpError {
     #[error("transport read failed: {0}")]
     Transport(#[source] std::io::Error),
 
-    /// The bytes did not form valid frames: a peer cut mid-frame, or an encoder is wrong.
-    /// Either way the far end can no longer be talked to.
+    /// The bytes did not form valid frames, or a frame came where the protocol allows none: an encoder is wrong.
+    /// The far end can no longer be talked to.
+    #[error("protocol error: {0}")]
+    Protocol(#[source] anyhow::Error),
+
+    /// The stream ended with `buffered` bytes that are not a whole frame: the peer, or this side's own shutdown of
+    /// the connection, cut it mid-frame. The far end can no longer be talked to.
     ///
     /// Reachable rather than theoretical — `write_frame` emits a frame as two separate
     /// `write_all` calls, so a peer killed between them leaves a partial frame behind.
-    #[error("protocol error: {0}")]
-    Protocol(#[source] anyhow::Error),
+    #[error("protocol error: stream truncated: {buffered} buffered byte(s) without a complete frame")]
+    Truncated { buffered: usize },
 
     /// Dispatching a decoded frame to the local sink failed. Says nothing about the peer,
     /// which is very often still there — a relayed command closing its own stdin makes the
@@ -254,10 +259,9 @@ pub fn pump_decode<R: Read>(r: &mut R, fr: &mut FrameReader, sink: &mut impl Fra
             // A correct peer closes on a frame boundary, so leftover bytes here mean the
             // stream was cut mid-frame — a truncation error, distinct from a clean close.
             if fr.buffered_len() != 0 {
-                return Err(PumpError::Protocol(anyhow::anyhow!(
-                    "stream truncated: {} buffered byte(s) without a complete frame",
-                    fr.buffered_len()
-                )));
+                return Err(PumpError::Truncated {
+                    buffered: fr.buffered_len(),
+                });
             }
             return Ok(Outcome::PeerClosed);
         }

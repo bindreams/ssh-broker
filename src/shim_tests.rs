@@ -215,6 +215,11 @@ fn exec_shim_truncated_stream_is_254() {
     let code = super::run_exec_on(crx, ctx, &hs, &mut out, &mut err, std::io::empty()).unwrap();
     agent.join().unwrap();
     assert_eq!(code, 254, "a truncated frame must map to 254");
+    assert_eq!(
+        said(err),
+        "ssh-broker: the connection to the agent failed (protocol error: stream truncated: 3 buffered byte(s) \
+         without a complete frame); whether what it was running finished is not known\n"
+    );
 }
 
 /// An agent that reads the handshake and closes without a byte may have started the command: 255, and the line
@@ -1093,10 +1098,10 @@ fn a_connection_that_ends_without_the_exit_status_after_the_agent_spoke_is_said_
         ),
         (
             "cut mid-frame",
-            Err(PumpError::Protocol(anyhow::anyhow!("stream truncated"))),
+            Err(PumpError::Truncated { buffered: 3 }),
             true,
             254,
-            failed("protocol error: stream truncated"),
+            failed("protocol error: stream truncated: 3 buffered byte(s) without a complete frame"),
         ),
         (
             "a protocol error with causes",

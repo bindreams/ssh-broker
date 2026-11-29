@@ -1507,8 +1507,8 @@ fn a_session_with_a_terminal_whose_connection_ends_after_the_answer_says_why_aft
 
 /// A session with a terminal whose input worker failed on its own shut the connection down itself, so an end of the
 /// pump that the shutdown gives (a close, a failed read, or a frame it cut) says nothing of the agent: the line names
-/// the input's failure, and the code is the pump's. An end the shutdown cannot give gets its own line; an exit status
-/// that came first is the code, with no line.
+/// the input's failure, and the code is the pump's. An end the shutdown cannot give (a frame that does not decode, a
+/// sink failure) gets its own line; an exit status that came first is the code, with no line.
 #[test]
 fn a_session_whose_input_failed_says_so_and_not_that_the_agent_did() {
     use super::Interactive;
@@ -1516,20 +1516,22 @@ fn a_session_whose_input_failed_says_so_and_not_that_the_agent_did() {
     use crate::shim::Pumped;
     let input_line = "ssh-broker: the session's input failed (the console's input could not be read: the cause); \
                       whether what it was running finished is not known\n";
+    let protocol_line = failed_line("protocol error: bad frame kind 99");
     let sink_line = "ssh-broker: the agent's answer could not be relayed (sink failed: stdout is closed); whether \
                      what it was running finished is not known\n";
     type End = fn() -> Result<Outcome, PumpError>;
-    let ends: [(End, i32, &str); 5] = [
+    let ends: [(End, i32, &str); 6] = [
         (|| Ok(Outcome::PeerClosed), 255, input_line),
         (
             || Err(PumpError::Transport(std::io::ErrorKind::ConnectionAborted.into())),
             254,
             input_line,
         ),
+        (|| Err(PumpError::Truncated { buffered: 3 }), 254, input_line),
         (
-            || Err(PumpError::Protocol(anyhow::anyhow!("stream truncated"))),
+            || Err(PumpError::Protocol(anyhow::anyhow!("bad frame kind 99"))),
             254,
-            input_line,
+            &protocol_line,
         ),
         (
             || Err(PumpError::Sink(anyhow::anyhow!("stdout is closed"))),
