@@ -564,17 +564,39 @@ fn a_run_that_ended_without_its_report_is_said_to_have_changed_nothing_and_the_t
 fn a_wait_that_fails_leaves_the_task_and_says_it_may_still_run_and_how_to_remove_it() {
     let log = new_log();
     let mut fake = FakeSshdTask::new(&log);
-    fake.wait = Err("the Task Scheduler did not answer");
+    fake.wait = Err(("the Task Scheduler did not answer", None));
     let log = run(&mut fake);
+    assert_eq!(said(&log).last().unwrap(), &may_still_run_said());
+    assert_eq!(calls(&log), ["register", "run", "wait"]);
+}
+
+/// What is said of a wait that failed because the Task Scheduler did not answer.
+fn may_still_run_said() -> String {
+    format!(
+        "Err: waiting for the task {TASK} failed (the Task Scheduler did not answer); it may still run. Its report is \
+         {REPORT}. The next install waits for the task's run to end and then replaces the task. End and remove the \
+         task (`schtasks /End /TN {TASK}`, then `schtasks /Delete /TN {TASK} /F`, elevated) when it is not wanted; if \
+         the step has started meanwhile, ending it can leave sshd stopped. Check sshd at this PC: `sc query sshd`; \
+         start it with `net start sshd` if it is stopped."
+    )
+}
+
+/// A wait that fails holding the step file's lock read the error the run of this generation kept in that hold: it is
+/// quoted after the warning that the task may still run, and the task stays.
+#[test]
+fn a_wait_that_fails_holding_the_lock_says_the_error_the_run_kept_after_it_may_still_run() {
+    let log = new_log();
+    let mut fake = FakeSshdTask::new(&log);
+    fake.wait = Err((
+        "the Task Scheduler did not answer",
+        Some(KeptError::Kept(KEPT.to_owned())),
+    ));
+    let log = run(&mut fake);
+    let said = said(&log);
     assert_eq!(
-        said(&log).last().unwrap(),
-        &format!(
-            "Err: waiting for the task {TASK} failed (the Task Scheduler did not answer); it may still run. Its \
-             report is {REPORT}. The next install waits for the task's run to end and then replaces the task. End \
-             and remove the task (`schtasks /End /TN {TASK}`, then `schtasks /Delete /TN {TASK} /F`, elevated) when \
-             it is not wanted; if the step has started meanwhile, ending it can leave sshd stopped. Check sshd at \
-             this PC: `sc query sshd`; start it with `net start sshd` if it is stopped."
-        )
+        said[said.len() - 2..],
+        [may_still_run_said(), format!("Err: the step's error: {KEPT}")],
+        "{said:#?}"
     );
     assert_eq!(calls(&log), ["register", "run", "wait"]);
 }

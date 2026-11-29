@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use super::step_file::Generation;
-use super::{KeptError, Report, WaitOutcome, WithdrawOutcome};
+use super::{KeptError, Report, WaitError, WaitOutcome, WithdrawOutcome};
 use crate::provision::schtasks::{INSTALL_SSHD_TASK, end_and_remove_install_sshd_task};
 use crate::provision::sshd_config::CHECK_SSHD;
 use crate::provision::{Say, Stream};
@@ -22,7 +22,7 @@ pub trait SshdTask {
     fn withdraw(&mut self, generation: Generation, on_wait: &mut dyn FnMut()) -> anyhow::Result<WithdrawOutcome>;
     /// Wait for the run of `generation` that [`run`](SshdTask::run) started to end (see
     /// [`wait_for_step`](super::wait_for_step)).
-    fn wait(&mut self, generation: Generation) -> anyhow::Result<WaitOutcome>;
+    fn wait(&mut self, generation: Generation) -> Result<WaitOutcome, WaitError>;
     /// The report the verb wrote.
     fn report(&mut self) -> anyhow::Result<String>;
     /// Delete the task.
@@ -58,8 +58,9 @@ pub fn step_line(report: &Path) -> String {
 ///
 /// Its own failures are warnings on stderr and never fail `install`. When it cannot tell the run has ended (a failed
 /// wait or withdrawal), the task stays registered and the warning says how to end and remove it; otherwise the task
-/// is removed. The warning of a run that changed nothing, or whose report has no closing line or cannot be read, is
-/// followed by the error the run of this `install`'s generation kept, if it kept one.
+/// is removed. The warning of a run that changed nothing, or whose report has no closing line or cannot be read, and
+/// that of a wait that failed holding the step file's lock, is followed by the error the run of this `install`'s
+/// generation kept, if it kept one.
 pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut Say<'_>) {
     let generation = match task.register() {
         Ok(generation) => generation,
@@ -131,11 +132,15 @@ pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut S
             remove(task, say);
             return;
         }
-        Err(e) => {
+        Err(failed) => {
+            let (WaitError::Lock(e) | WaitError::Held { cause: e, .. }) = &failed;
             warn(&may_still_run(
                 &format!("waiting for the task {INSTALL_SSHD_TASK} failed ({e:#})"),
                 report,
             ));
+            if let WaitError::Held { error, .. } = &failed {
+                say_step_error(error, say);
+            }
             return;
         }
     };

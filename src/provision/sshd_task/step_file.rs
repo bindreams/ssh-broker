@@ -188,8 +188,8 @@ pub trait HeldStepFile {
     fn read(&mut self) -> anyhow::Result<StepFile>;
     /// Replace what the file holds, in one write.
     fn write(&mut self, file: &StepFile) -> anyhow::Result<()>;
-    /// Replace what the error file holds with `text`: one write, then the file cut to its length. The file is never
-    /// made here: `install` made it.
+    /// Replace what the error file holds with `text`: the file emptied, then one write, so a write cut short leaves
+    /// a beginning of `text` and nothing of what was there. The file is never made here: `install` made it.
     fn keep_error(&mut self, text: &str) -> anyhow::Result<()>;
     /// What the error file holds; `None` if there is no such file.
     fn kept_error(&mut self) -> anyhow::Result<Option<String>>;

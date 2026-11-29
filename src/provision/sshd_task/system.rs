@@ -11,8 +11,8 @@ use anyhow::Context;
 
 use super::step_file::{Generation, HeldStepFile, StepFile, StepProcess, with_removal_advice};
 use super::{
-    SshdTask, WaitOutcome, WithdrawOutcome, hand_over, issue_ticket, take_turn, wait_for_earlier_step, wait_for_step,
-    withdraw_ticket, write_report,
+    SshdTask, WaitError, WaitOutcome, WithdrawOutcome, hand_over, issue_ticket, take_turn, wait_for_earlier_step,
+    wait_for_step, withdraw_ticket, write_report,
 };
 use crate::agent_lock::UserLock;
 use crate::provision::Say;
@@ -131,6 +131,7 @@ impl HeldStepFile for LockedStepFile {
     fn keep_error(&mut self, text: &str) -> anyhow::Result<()> {
         let path = &self.error;
         let file = open_existing(path)?.with_context(|| format!("{} is not there", path.display()))?;
+        file.set_len(0).with_context(|| format!("empty {}", path.display()))?;
         let written = file
             .seek_write(text.as_bytes(), 0)
             .with_context(|| format!("write {}", path.display()))?;
@@ -140,8 +141,7 @@ impl HeldStepFile for LockedStepFile {
             text.len(),
             path.display()
         );
-        file.set_len(text.len() as u64)
-            .with_context(|| format!("cut {} to what was written", path.display()))
+        Ok(())
     }
 
     fn kept_error(&mut self) -> anyhow::Result<Option<String>> {
@@ -196,7 +196,7 @@ impl SshdTask for SystemTask<'_> {
         withdraw_ticket(LockedStepFile::for_install(self.step, self.error, on_wait)?, generation)
     }
 
-    fn wait(&mut self, generation: Generation) -> anyhow::Result<WaitOutcome> {
+    fn wait(&mut self, generation: Generation) -> Result<WaitOutcome, WaitError> {
         let report = self.report;
         wait_for_step(
             generation,

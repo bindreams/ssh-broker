@@ -26,7 +26,7 @@ mod step_wait;
 mod system;
 pub use hand_over::{HANDED_OVER_PREFIX, SshdTask, hand_over, step_line};
 pub use step_wait::{
-    KeptError, WaitOutcome, WithdrawOutcome, issue_ticket, take_turn, wait_for_earlier_step, wait_for_step,
+    KeptError, WaitError, WaitOutcome, WithdrawOutcome, issue_ticket, take_turn, wait_for_earlier_step, wait_for_step,
     withdraw_ticket,
 };
 #[cfg(windows)]

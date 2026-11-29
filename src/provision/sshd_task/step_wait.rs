@@ -14,16 +14,17 @@ use anyhow::Context;
 use super::step_file::{Generation, HeldStepFile, StepFile, StepProcess};
 
 /// The verb's turn, as the run of `generation`. `lock` takes the step file's lock, waiting for it with no bound;
-/// `None`: there is no step file, and nothing is done. Holding it, every run looks up its own process (`me`), waits
-/// for the process the file records to be gone (`gone`, with no bound), then records itself, so the record is always
-/// the last process that may hold the installed exe. The run whose ticket is `generation` clears it in that same
-/// write, then runs `step`; any other run leaves the ticket as it found it. A record that cannot be waited for or
-/// written runs no step: `install` would not wait for it.
+/// `None`: there is no step file, and nothing is done. Holding it, every run reads the file, looks up its own process
+/// (`me`), waits for the process the file records to be gone (`gone`, with no bound), then records itself, so the
+/// record is always the last process that may hold the installed exe. The run whose ticket is `generation` clears it
+/// in that same write, then runs `step`; any other run leaves the ticket as it found it. A record that cannot be
+/// waited for or written runs no step: `install` would not wait for it.
 ///
 /// Nobody reads the verb's output, so each failure from the moment it holds the lock is kept in the error file, with
 /// `generation`, before the lock is let go of; `install` reads it under the lock. A failure to take the lock is kept
 /// nowhere, and neither is one after the run has read a ticket that is not `generation`: that run does nothing, and
-/// the file keeps the error of the run `install` waits for.
+/// the file keeps the error of the run `install` waits for. A run whose read fails cannot tell whose ticket the file
+/// holds, so it keeps its error, which replaces the one there even when the run is not the one `install` waits for.
 pub fn take_turn<H: HeldStepFile>(
     lock: impl FnOnce() -> anyhow::Result<Option<H>>,
     generation: Generation,
@@ -48,7 +49,7 @@ pub fn take_turn<H: HeldStepFile>(
 
 /// How a failed [`turn`] is told apart: whether its error is kept.
 enum TurnError {
-    /// Before the step file was read, or in the run whose generation is the ticket.
+    /// In the read of the step file, or in the run whose generation is the ticket.
     Kept(anyhow::Error),
     /// In a run whose generation is not the ticket, which does nothing.
     Stale(anyhow::Error),
@@ -62,10 +63,10 @@ fn turn(
     gone: impl FnOnce(&StepProcess, &mut dyn FnMut()) -> anyhow::Result<()>,
     step: impl FnOnce() -> anyhow::Result<()>,
 ) -> Result<(), TurnError> {
-    let me = me().map_err(TurnError::Kept)?;
     let file = held.read().map_err(TurnError::Kept)?;
     let ours = file.ticket == Some(generation);
     let failed: fn(anyhow::Error) -> TurnError = if ours { TurnError::Kept } else { TurnError::Stale };
+    let me = me().map_err(failed)?;
     if let Some(process) = &file.record {
         gone(process, &mut || {}).map_err(failed)?;
     }
@@ -124,6 +125,15 @@ pub enum WaitOutcome {
     Withdrawn { bound: Duration, error: KeptError },
 }
 
+/// How [`wait_for_step`] failed.
+#[derive(Debug)]
+pub enum WaitError {
+    /// The step file's lock could not be taken, so the error file was not read.
+    Lock(anyhow::Error),
+    /// A look failed holding the lock; `error` is what the run of `install`'s generation kept, read in that hold.
+    Held { cause: anyhow::Error, error: KeptError },
+}
+
 /// `install`'s withdrawal of the ticket `generation`, holding the lock `held`, after a start of the task that failed
 /// but may still have queued the run. The record stays.
 pub fn withdraw_ticket(mut held: impl HeldStepFile, generation: Generation) -> anyhow::Result<WithdrawOutcome> {
@@ -139,7 +149,8 @@ pub fn withdraw_ticket(mut held: impl HeldStepFile, generation: Generation) -> a
 }
 
 /// The error the run of `generation` kept, read holding the lock `held`. The error file holds `<generation> <error>`
-/// as the verb wrote it last; anything else (another generation's, the empty file `install` makes) is not this run's.
+/// as the verb wrote it last; anything else (another generation's, the empty file `install` makes, a write cut short
+/// before the space after the generation) is not this run's.
 fn kept_error(held: &mut impl HeldStepFile, generation: Generation) -> KeptError {
     match held.kept_error() {
         Ok(text) => match text
@@ -163,7 +174,8 @@ fn kept_error(held: &mut impl HeldStepFile, generation: Generation) -> KeptError
 ///   come, the task's launch of the run: once `bound` has passed on the clock `now` since the wait began, the ticket
 ///   is withdrawn under the lock, [`WaitOutcome::Withdrawn`], and a run that begins later changes nothing.
 ///
-/// The hold that decides the end also reads the error the run of `generation` kept, which the end carries.
+/// The hold that decides the end also reads the error the run of `generation` kept, which the end carries; so does
+/// a hold in which the wait fails, whose failure carries it ([`WaitError::Held`]).
 pub fn wait_for_step<H: HeldStepFile>(
     generation: Generation,
     bound: Duration,
@@ -172,25 +184,32 @@ pub fn wait_for_step<H: HeldStepFile>(
     mut gone: impl FnMut(&StepProcess, &mut dyn FnMut()) -> anyhow::Result<()>,
     reported: impl FnOnce() -> anyhow::Result<bool>,
     mut pause: impl FnMut(),
-) -> anyhow::Result<WaitOutcome> {
+) -> Result<WaitOutcome, WaitError> {
     let since = now();
     loop {
-        let (mut held, file) = after_last_process(&mut lock, &mut gone, &mut || {})?;
+        let mut held = lock(&mut || {}).map_err(WaitError::Lock)?;
+        let file = match last_process_gone(&mut held, &mut gone, &mut || {}) {
+            Ok(file) => file,
+            Err(cause) => {
+                let error = kept_error(&mut held, generation);
+                return Err(WaitError::Held { cause, error });
+            }
+        };
         if file.ticket.is_none() {
-            ensure_taken_by_a_run(&file)?;
             let error = kept_error(&mut held, generation);
-            return Ok(if reported()? {
-                WaitOutcome::Ended { error }
-            } else {
-                WaitOutcome::EndedWithoutReport { error }
-            });
+            return match ensure_taken_by_a_run(&file).and_then(|()| reported()) {
+                Ok(true) => Ok(WaitOutcome::Ended { error }),
+                Ok(false) => Ok(WaitOutcome::EndedWithoutReport { error }),
+                Err(cause) => Err(WaitError::Held { cause, error }),
+            };
         }
         if now().duration_since(since) >= bound {
-            held.write(&StepFile { ticket: None, ..file })?;
-            return Ok(WaitOutcome::Withdrawn {
-                bound,
-                error: kept_error(&mut held, generation),
-            });
+            let withdrawn = held.write(&StepFile { ticket: None, ..file });
+            let error = kept_error(&mut held, generation);
+            return match withdrawn {
+                Ok(()) => Ok(WaitOutcome::Withdrawn { bound, error }),
+                Err(cause) => Err(WaitError::Held { cause, error }),
+            };
         }
         drop(held);
         pause();
@@ -226,11 +245,22 @@ fn after_last_process<H: HeldStepFile>(
     waiting: &mut dyn FnMut(),
 ) -> anyhow::Result<(H, StepFile)> {
     let mut held = lock(waiting)?;
+    let file = last_process_gone(&mut held, gone, waiting)?;
+    Ok((held, file))
+}
+
+/// The step file, read holding its lock `held`, once the process it records is gone (`gone`, which calls `waiting`
+/// before it waits).
+fn last_process_gone(
+    held: &mut impl HeldStepFile,
+    gone: impl FnOnce(&StepProcess, &mut dyn FnMut()) -> anyhow::Result<()>,
+    waiting: &mut dyn FnMut(),
+) -> anyhow::Result<StepFile> {
     let file = held.read()?;
     if let Some(process) = &file.record {
         gone(process, waiting)?;
     }
-    Ok((held, file))
+    Ok(file)
 }
 
 /// Check a `file` that no longer holds the ticket `install` wrote: a run takes the ticket and records itself in one

@@ -51,12 +51,13 @@ fn log(events: &Events, event: &str) {
 /// What the error file holds, as its read answers: no file, by default.
 type Kept = Result<Option<&'static str>, &'static str>;
 
-/// One hold of the lock: its read answers `content`, its write answers `write`, its keeping of an error `keep` and
-/// its read of the error file `kept`; each is logged, and so is the release. A write is kept in `written`, when there
-/// is one, for the test to hand on.
+/// One hold of the lock: its read answers `content`, or fails with `read`; its write answers `write`, its keeping of
+/// an error `keep` and its read of the error file `kept`; each is logged, and so is the release. A write is kept in
+/// `written`, when there is one, for the test to hand on.
 struct Held<'a> {
     events: &'a Events,
     content: StepFile,
+    read: Result<(), &'static str>,
     write: Result<(), &'static str>,
     written: Option<&'a Cell<Option<StepFile>>>,
     keep: Result<(), &'static str>,
@@ -70,6 +71,7 @@ impl<'a> Held<'a> {
         Held {
             events,
             content,
+            read: Ok(()),
             write: Ok(()),
             written: None,
             keep: Ok(()),
@@ -85,6 +87,7 @@ fn fails(cause: &'static str) -> anyhow::Error {
 impl HeldStepFile for Held<'_> {
     fn read(&mut self) -> anyhow::Result<StepFile> {
         log(self.events, "read");
+        self.read.map_err(fails)?;
         Ok(self.content)
     }
 
@@ -280,20 +283,23 @@ fn with_no_step_file_the_verb_does_nothing() {
 
 /// Nobody reads the verb's own output, so each failure from the moment it holds the lock is kept in the error file,
 /// with the verb's generation, before the lock is let go of: `install`, which reads it under the lock, never reads
-/// it half written or before it is there. Each row is where the run fails, and what it did before. A run that is not
-/// recorded runs no step (`install` would not wait for its process), and one whose recorded process cannot be waited
-/// for writes nothing to the step file (that process may still hold the exe).
+/// it half written or before it is there. Each row is where the run fails, and what it did before. A run whose read
+/// fails cannot tell whose ticket the file holds, so it keeps its error. A run that is not recorded runs no step
+/// (`install` would not wait for its process), and one whose recorded process cannot be waited for writes nothing to
+/// the step file (that process may still hold the exe).
 #[test]
 fn a_run_that_fails_holding_the_lock_keeps_its_error_with_its_generation_before_it_lets_go() {
     #[derive(PartialEq)]
     enum At {
+        Read,
         Me,
         Gone,
         Write,
         Step,
     }
-    let rows: [(At, &str, &[&str]); 4] = [
-        (At::Me, "its own process cannot be opened", &[]),
+    let rows: [(At, &str, &[&str]); 5] = [
+        (At::Read, "access denied", &["read"]),
+        (At::Me, "its own process cannot be opened", &["read"]),
         (
             At::Gone,
             "the recorded process cannot be waited for",
@@ -315,6 +321,7 @@ fn a_run_that_fails_holding_the_lock_keeps_its_error_with_its_generation_before_
         let result = take_turn(
             || {
                 let mut held = Held::of(&events, file(Some(OURS), Some(earlier())));
+                held.read = if at == At::Read { Err(cause) } else { Ok(()) };
                 held.write = if at == At::Write { Err(cause) } else { Ok(()) };
                 Ok(Some(held))
             },
@@ -344,11 +351,13 @@ fn a_run_that_fails_holding_the_lock_keeps_its_error_with_its_generation_before_
 fn a_run_that_fails_after_reading_another_generation_s_ticket_keeps_no_error() {
     #[derive(PartialEq)]
     enum At {
+        Me,
         Gone,
         Write,
     }
     for ticket in [Some(OTHER), None] {
         for (at, cause) in [
+            (At::Me, "its own process cannot be opened"),
             (At::Gone, "the recorded process cannot be waited for"),
             (At::Write, "disk full"),
         ] {
@@ -360,7 +369,7 @@ fn a_run_that_fails_after_reading_another_generation_s_ticket_keeps_no_error() {
                     Ok(Some(held))
                 },
                 OURS,
-                || Ok(me()),
+                || if at == At::Me { Err(fails(cause)) } else { Ok(me()) },
                 |_, _| if at == At::Gone { Err(fails(cause)) } else { Ok(()) },
                 || panic!("no step is run without the ticket"),
             );
@@ -482,7 +491,7 @@ fn own_wait(
     running: &[u32],
     report: bool,
     events: &Events,
-) -> anyhow::Result<WaitOutcome> {
+) -> Result<WaitOutcome, WaitError> {
     own_wait_kept(bound, looks, running, report, Ok(None), events)
 }
 
@@ -494,7 +503,7 @@ fn own_wait_kept(
     report: bool,
     kept: Kept,
     events: &Events,
-) -> anyhow::Result<WaitOutcome> {
+) -> Result<WaitOutcome, WaitError> {
     let script = Script::kept(events, looks, kept);
     let outcome = wait_for_step(
         OURS,
@@ -636,11 +645,15 @@ fn each_end_of_the_wait_carries_the_error_the_run_of_its_generation_kept() {
 }
 
 /// What the error file holds is quoted only when it is the run of this generation's: an earlier run's error, the
-/// empty file `install` makes, no file, and a text that is no kept error are none.
+/// empty file `install` makes, no file, a text that is no kept error, and the generation of a write cut short before
+/// the space after it are none.
 #[test]
 fn an_error_that_is_not_the_run_of_this_generation_s_is_not_carried() {
     let other = format!("{OTHER} an earlier run's error");
-    for kept in [Some(other.as_str()), Some(""), None, Some("an earlier run's error")] {
+    let ours = OURS.to_string();
+    let cut_short = [Some(ours.as_str()), Some(&ours[..10])];
+    let not_kept = [Some(other.as_str()), Some(""), None, Some("an earlier run's error")];
+    for kept in not_kept.into_iter().chain(cut_short) {
         let events = Events::default();
         let looks = vec![Look {
             held: false,
@@ -759,10 +772,11 @@ fn a_look_that_finds_neither_ticket_nor_record_is_an_error_and_never_an_end() {
         content: file(None, None),
     }];
     let result = own_wait(NO_BOUND, looks, &[], true, &events);
-    assert!(result.is_err(), "{result:?}");
-    assert_eq!(events.into_inner(), ["lock", "read", "unlock"]);
+    assert!(matches!(result, Err(WaitError::Held { .. })), "{result:?}");
+    assert_eq!(events.into_inner(), ["lock", "read", "read error", "unlock"]);
 }
 
+/// Without the lock the error file is not read: the failure carries no kept error.
 #[test]
 fn a_lock_that_cannot_be_taken_is_an_error_and_never_an_end() {
     let result = wait_for_step::<Held>(
@@ -774,7 +788,10 @@ fn a_lock_that_cannot_be_taken_is_an_error_and_never_an_end() {
         || panic!("no report is read without the file"),
         || panic!("nothing is paused for"),
     );
-    assert!(result.is_err());
+    let Err(WaitError::Lock(e)) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(format!("{e:#}"), "access denied");
 }
 
 #[test]
@@ -789,8 +806,71 @@ fn a_recorded_process_whose_wait_fails_is_an_error_and_the_ticket_is_not_decided
         || panic!("no report is read"),
         || panic!("nothing is paused for"),
     );
-    assert!(result.is_err());
-    assert_eq!(events.into_inner(), ["read", "unlock"], "nothing is written");
+    assert!(matches!(result, Err(WaitError::Held { .. })), "{result:?}");
+    assert_eq!(
+        events.into_inner(),
+        ["read", "read error", "unlock"],
+        "nothing is written"
+    );
+}
+
+/// A wait that fails holding the lock reads, in that hold, the error the run of its generation kept, and its failure
+/// carries it: `install` quotes it after saying the task may still run. Each row is where the wait fails.
+#[test]
+fn a_wait_that_fails_holding_the_lock_carries_the_error_the_run_of_its_generation_kept() {
+    #[derive(PartialEq)]
+    enum At {
+        Read,
+        Gone,
+        Taken,
+        Report,
+        Withdraw,
+    }
+    let rows = [
+        (At::Read, file(Some(OURS), Some(earlier())), "access denied"),
+        (
+            At::Gone,
+            file(Some(OURS), Some(earlier())),
+            "the recorded process cannot be waited for",
+        ),
+        (
+            At::Taken,
+            file(None, None),
+            "the step file holds neither the ticket this install wrote nor the record of a run that took it",
+        ),
+        (At::Report, file(None, Some(me())), "the report cannot be looked at"),
+        (At::Withdraw, file(Some(OURS), Some(earlier())), "disk full"),
+    ];
+    let kept: Kept = Ok(Some(format!("{OURS} the report cannot be created").leak()));
+    for (at, content, cause) in rows {
+        let events = Events::default();
+        let result = wait_for_step(
+            OURS,
+            Duration::ZERO,
+            Instant::now,
+            |_| {
+                let mut held = Held::of(&events, content);
+                held.kept = kept;
+                held.read = if at == At::Read { Err(cause) } else { Ok(()) };
+                held.write = if at == At::Withdraw { Err(cause) } else { Ok(()) };
+                Ok(held)
+            },
+            |_, _| if at == At::Gone { Err(fails(cause)) } else { Ok(()) },
+            || if at == At::Report { Err(fails(cause)) } else { Ok(true) },
+            || panic!("nothing is paused for"),
+        );
+        let Err(WaitError::Held { cause: e, error }) = result else {
+            panic!("{cause}: {result:?}");
+        };
+        assert_eq!(format!("{e:#}"), cause);
+        assert_eq!(quoted_of(&error), Some("the report cannot be created"), "{cause}");
+        let events = events.into_inner();
+        assert_eq!(
+            events.iter().rev().nth(1).map(String::as_str),
+            Some("read error"),
+            "{cause}: {events:?}"
+        );
+    }
 }
 
 // the wait for an earlier install's run =====
