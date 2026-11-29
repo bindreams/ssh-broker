@@ -50,33 +50,38 @@ pub type TaskLog = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
 /// each answer is what the test sets.
 pub struct FakeSshdTask {
     pub log: TaskLog,
-    pub register: Result<(), &'static str>,
+    pub register: Result<crate::provision::sshd_task::step_file::Generation, &'static str>,
     pub run: Result<(), &'static str>,
     pub withdraw: Result<crate::provision::sshd_task::WithdrawOutcome, &'static str>,
     /// The withdrawal finds the step file's lock held, and waits for it (logged as `withdraw waited`).
     pub withdraw_waits: bool,
     pub wait: Result<crate::provision::sshd_task::WaitOutcome, &'static str>,
     pub report: Result<String, &'static str>,
-    /// What the verb kept of its failure; `None`: it kept nothing.
-    pub step_error: Result<Option<&'static str>, &'static str>,
     pub remove: Result<(), &'static str>,
 }
+
+/// The generation [`FakeSshdTask::register`] answers by default, which its withdrawal and wait are handed back.
+pub const FAKE_GENERATION: crate::provision::sshd_task::step_file::Generation =
+    crate::provision::sshd_task::step_file::Generation::from_u128(0xaa);
 
 impl FakeSshdTask {
     /// A task that works and whose step reported one note and closed its report.
     pub fn new(log: &TaskLog) -> FakeSshdTask {
         FakeSshdTask {
             log: std::rc::Rc::clone(log),
-            register: Ok(()),
+            register: Ok(FAKE_GENERATION),
             run: Ok(()),
-            withdraw: Ok(crate::provision::sshd_task::WithdrawOutcome::Withdrawn),
+            withdraw: Ok(crate::provision::sshd_task::WithdrawOutcome::Withdrawn {
+                error: crate::provision::sshd_task::KeptError::Nothing,
+            }),
             withdraw_waits: false,
-            wait: Ok(crate::provision::sshd_task::WaitOutcome::Ended),
+            wait: Ok(crate::provision::sshd_task::WaitOutcome::Ended {
+                error: crate::provision::sshd_task::KeptError::Nothing,
+            }),
             report: Ok(format!(
                 "sshd restarted; it accepts SSH_BROKER_ELEVATION\r\n{}\r\n",
                 crate::provision::sshd_task::REPORT_END
             )),
-            step_error: Ok(None),
             remove: Ok(()),
         }
     }
@@ -85,16 +90,30 @@ impl FakeSshdTask {
         self.log.borrow_mut().push(format!("task: {name}"));
         answer.clone().map_err(|cause| anyhow::anyhow!("{cause}"))
     }
+
+    /// The withdrawal and the wait are for the generation the registration answered.
+    fn handed(&self, generation: crate::provision::sshd_task::step_file::Generation) {
+        assert_eq!(
+            Ok(generation),
+            self.register,
+            "the generation handed on is the one registered"
+        );
+    }
 }
 
 impl crate::provision::sshd_task::SshdTask for FakeSshdTask {
-    fn register(&mut self) -> anyhow::Result<()> {
+    fn register(&mut self) -> anyhow::Result<crate::provision::sshd_task::step_file::Generation> {
         self.call("register", &self.register)
     }
     fn run(&mut self) -> anyhow::Result<()> {
         self.call("run", &self.run)
     }
-    fn withdraw(&mut self, on_wait: &mut dyn FnMut()) -> anyhow::Result<crate::provision::sshd_task::WithdrawOutcome> {
+    fn withdraw(
+        &mut self,
+        generation: crate::provision::sshd_task::step_file::Generation,
+        on_wait: &mut dyn FnMut(),
+    ) -> anyhow::Result<crate::provision::sshd_task::WithdrawOutcome> {
+        self.handed(generation);
         let answer = self.call("withdraw", &self.withdraw);
         if self.withdraw_waits {
             on_wait();
@@ -102,15 +121,15 @@ impl crate::provision::sshd_task::SshdTask for FakeSshdTask {
         }
         answer
     }
-    fn wait(&mut self) -> anyhow::Result<crate::provision::sshd_task::WaitOutcome> {
+    fn wait(
+        &mut self,
+        generation: crate::provision::sshd_task::step_file::Generation,
+    ) -> anyhow::Result<crate::provision::sshd_task::WaitOutcome> {
+        self.handed(generation);
         self.call("wait", &self.wait)
     }
     fn report(&mut self) -> anyhow::Result<String> {
         self.call("report", &self.report)
-    }
-    fn step_error(&mut self) -> anyhow::Result<Option<String>> {
-        self.call("step error", &self.step_error)
-            .map(|kept| kept.map(str::to_owned))
     }
     fn remove(&mut self) -> anyhow::Result<()> {
         self.call("remove", &self.remove)

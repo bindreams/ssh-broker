@@ -2,8 +2,11 @@
 //! directory. Making it private to SYSTEM and Administrators needs an elevated administrator, and is reached by
 //! `tests/sshd_config_windows.rs`, which CI runs.
 use super::*;
+use crate::provision::sshd_task::KeptError;
 use crate::test_support::{NamedCopy, TempProfile};
 use std::time::UNIX_EPOCH;
+
+const OURS: Generation = Generation::from_u128(0xaa);
 
 fn full() -> StepFile {
     StepFile {
@@ -17,17 +20,21 @@ fn full() -> StepFile {
 #[test]
 fn the_step_file_is_read_back_through_its_lock_as_it_was_last_written() {
     let dir = TempProfile::new("step-file");
-    let path = dir.0.join("install-sshd.step");
+    let (_, path, error) = task_in(&dir.0);
     std::fs::write(&path, "").unwrap();
 
-    let mut held = LockedStepFile::existing(&path).unwrap().expect("the file is there");
+    let mut held = LockedStepFile::existing(&path, &error)
+        .unwrap()
+        .expect("the file is there");
     assert_eq!(held.read().unwrap(), StepFile::default());
     held.write(&full()).unwrap();
     assert_eq!(held.read().unwrap(), full());
     held.write(&StepFile::default()).unwrap();
     drop(held);
 
-    let mut next = LockedStepFile::existing(&path).unwrap().expect("the file is there");
+    let mut next = LockedStepFile::existing(&path, &error)
+        .unwrap()
+        .expect("the file is there");
     assert_eq!(next.read().unwrap(), StepFile::default());
     drop(next);
     assert_eq!(
@@ -41,16 +48,18 @@ fn the_step_file_is_read_back_through_its_lock_as_it_was_last_written() {
 #[test]
 fn only_install_s_side_says_how_to_remove_a_step_file_that_does_not_parse() {
     let dir = TempProfile::new("step-file-bad");
-    let path = dir.0.join("install-sshd.step");
+    let (_, path, error) = task_in(&dir.0);
     std::fs::write(&path, "x").unwrap();
 
-    let mut verb = LockedStepFile::existing(&path).unwrap().expect("the file is there");
+    let mut verb = LockedStepFile::existing(&path, &error)
+        .unwrap()
+        .expect("the file is there");
     let verb_err = format!("{:#}", verb.read().unwrap_err());
     drop(verb);
     assert!(verb_err.contains("which is not what the step file holds"), "{verb_err}");
     assert!(!verb_err.contains("Remove it"), "{verb_err}");
 
-    let mut install = LockedStepFile::for_install(&path, &mut || {}).unwrap();
+    let mut install = LockedStepFile::for_install(&path, &error, &mut || {}).unwrap();
     let install_err = format!("{:#}", install.read().unwrap_err());
     assert!(install_err.starts_with(&verb_err), "{install_err}");
     assert!(
@@ -63,8 +72,8 @@ fn only_install_s_side_says_how_to_remove_a_step_file_that_does_not_parse() {
 #[test]
 fn the_verb_finds_no_step_file_where_there_is_none_and_makes_none() {
     let dir = TempProfile::new("step-file-absent");
-    let path = dir.0.join("install-sshd.step");
-    assert!(LockedStepFile::existing(&path).unwrap().is_none());
+    let (_, path, error) = task_in(&dir.0);
+    assert!(LockedStepFile::existing(&path, &error).unwrap().is_none());
     assert!(!path.exists());
 }
 
@@ -90,8 +99,8 @@ fn install_s_withdrawal_and_wait_find_a_step_file_that_is_gone_an_error_and_make
         step: &step,
         error: &error,
     };
-    let withdrawn = task.withdraw(&mut || panic!("nothing holds the lock")).map(drop);
-    let waited = task.wait().map(drop);
+    let withdrawn = task.withdraw(OURS, &mut || panic!("nothing holds the lock")).map(drop);
+    let waited = task.wait(OURS).map(drop);
     for result in [withdrawn, waited] {
         let err = format!("{:#}", result.unwrap_err());
         assert!(err.contains(&format!("{} is not there", step.display())), "{err}");
@@ -106,7 +115,7 @@ fn the_wait_for_a_recorded_process_says_it_runs_and_returns_once_it_has_exited()
     let mut child = copy.spawn(&[]);
     let started = Process::open(child.id()).unwrap().unwrap().started().unwrap();
     let recorded = StepProcess::new(child.id(), started).unwrap();
-    // The child exits only once `running` has closed its stdin.
+    // The child exits only once the wait's call that says it runs has closed its stdin.
     let mut stdin = child.stdin.take();
     let mut said = false;
     wait_until_gone(&recorded, &mut || {
@@ -138,15 +147,15 @@ fn the_verb_s_record_of_itself_reads_back_as_this_process() {
     assert_eq!(read.started(), Process::open(pid).unwrap().unwrap().started().unwrap());
 }
 
-/// The verb's error goes to nobody but its own file, which `install` quotes: each failure replaces what the file
-/// held, a shorter text after a longer one included.
+/// The verb's error goes to nobody but the error file `install` made, which `install` quotes for its own generation:
+/// each failure replaces what the file held, a shorter text after a longer one included.
 #[test]
-fn a_run_that_fails_keeps_its_error_whole_for_install_and_the_next_failure_replaces_it() {
+fn a_run_that_fails_keeps_its_error_whole_with_its_generation_and_the_next_failure_replaces_it() {
     let dir = TempProfile::new("step-error");
     let layout = Layout { base: dir.0.clone() };
     let (report, step, error) = task_in(&dir.0);
-    let generation = Generation::from_u128(0xaa);
-    let fail = || run_sshd_step_in(&layout, made_here, generation, |_| panic!("no step")).unwrap_err();
+    std::fs::write(&error, "").unwrap();
+    let fail = || run_sshd_step_in(&layout, OURS, |_| panic!("no step")).unwrap_err();
 
     std::fs::write(&step, "x").unwrap();
     let parse = fail();
@@ -154,11 +163,11 @@ fn a_run_that_fails_keeps_its_error_whole_for_install_and_the_next_failure_repla
         format!("{parse:#}").contains("which is not what the step file holds"),
         "{parse:#}"
     );
-    assert_eq!(read_step_error(&error).unwrap(), Some(format!("{parse:#}")));
+    assert_eq!(std::fs::read_to_string(&error).unwrap(), format!("{OURS} {parse:#}"));
 
     // The run takes the ticket, and cannot create its report where a folder is.
     let ticket = StepFile {
-        ticket: Some(generation),
+        ticket: Some(OURS),
         record: None,
     };
     std::fs::write(&step, ticket.render()).unwrap();
@@ -166,20 +175,70 @@ fn a_run_that_fails_keeps_its_error_whole_for_install_and_the_next_failure_repla
     let no_report = fail();
     assert!(format!("{no_report:#}").contains("empty the report"), "{no_report:#}");
     assert!(format!("{no_report:#}").len() < format!("{parse:#}").len());
-    assert_eq!(read_step_error(&error).unwrap(), Some(format!("{no_report:#}")));
+    assert_eq!(
+        std::fs::read_to_string(&error).unwrap(),
+        format!("{OURS} {no_report:#}")
+    );
+}
+
+/// The verb never makes the error file: a run that fails where there is none says both errors, and leaves none.
+#[test]
+fn a_run_that_fails_with_no_error_file_says_so_and_makes_none() {
+    let dir = TempProfile::new("step-error-absent");
+    let layout = Layout { base: dir.0.clone() };
+    let (_, step, error) = task_in(&dir.0);
+    std::fs::write(&step, "x").unwrap();
+    let failed = format!(
+        "{:#}",
+        run_sshd_step_in(&layout, OURS, |_| panic!("no step")).unwrap_err()
+    );
+    assert!(failed.starts_with("keep the step's error ("), "{failed}");
+    assert!(
+        failed.ends_with(&format!("{} is not there", error.display())),
+        "{failed}"
+    );
+    assert!(!error.exists());
 }
 
 #[test]
 fn a_run_with_nothing_to_do_keeps_no_error() {
     let dir = TempProfile::new("step-no-error");
     let layout = Layout { base: dir.0.clone() };
-    run_sshd_step_in(&layout, made_here, Generation::from_u128(0xaa), |_| panic!("no step")).unwrap();
-    assert_eq!(read_step_error(&layout.install_sshd_error_path()).unwrap(), None);
+    run_sshd_step_in(&layout, OURS, |_| panic!("no step")).unwrap();
+    assert!(!layout.install_sshd_error_path().exists());
 }
 
-/// Stands in for making the file private to SYSTEM and Administrators, which needs an elevated administrator: makes
-/// it, or keeps it as it is.
-fn made_here(path: &Path) -> anyhow::Result<()> {
-    std::fs::OpenOptions::new().create(true).append(true).open(path)?;
-    Ok(())
+/// `install`'s wait reads the error file through the hold that ends it: a run of its generation that took the
+/// ticket, whose process has exited, and that left no report, ends the wait with the error it kept.
+#[test]
+fn install_s_wait_ends_with_the_error_its_run_kept() {
+    let dir = TempProfile::new("step-error-read");
+    let (report, step, error) = task_in(&dir.0);
+    let copy = NamedCopy::new("step-error-read");
+    let mut child = copy.spawn(&[]);
+    let started = Process::open(child.id()).unwrap().unwrap().started().unwrap();
+    let recorded = StepProcess::new(child.id(), started).unwrap();
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    let taken = StepFile {
+        ticket: None,
+        record: Some(recorded),
+    };
+    std::fs::write(&step, taken.render()).unwrap();
+    std::fs::write(&error, format!("{OURS} empty the report: access denied")).unwrap();
+
+    let mut task = SystemTask {
+        exe: Path::new("never-run.exe"),
+        report: &report,
+        step: &step,
+        error: &error,
+    };
+    let outcome = task.wait(OURS).unwrap();
+    let WaitOutcome::EndedWithoutReport {
+        error: KeptError::Kept(kept),
+    } = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(kept, "empty the report: access denied");
 }

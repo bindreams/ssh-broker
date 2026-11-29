@@ -260,7 +260,15 @@ fn install_s_sshd_step_adds_the_drop_in_and_the_include_above_the_first_match_an
     assert_restarted(true, &said);
     assert_no_sshd_task_is_left();
     assert_step_file_is_private_with_its_ticket_taken();
-    assert!(!step_error_path().exists(), "a run that worked keeps no error");
+    assert_eq!(
+        admin_only_file_problem(&step_error_path()).unwrap(),
+        None,
+        "install made the error file private to SYSTEM and Administrators"
+    );
+    assert!(
+        !stderr.contains("the step's error"),
+        "a run that worked keeps no error:\n{stderr}"
+    );
     assert_eq!(
         std::fs::read(config_path()).unwrap(),
         with_line(stock, INCLUDE_LINE).unwrap(),
@@ -1068,7 +1076,7 @@ fn an_install_ended_after_it_handed_over_the_sshd_step_leaves_sshd_running_with_
     run_install(&kit);
     let installed = canonical_exe();
     // sshd's files as stock again, and sshd not restarted: the `install` below has a change to make and a restart
-    // to do. The error an earlier run kept is not that run's.
+    // to do. The error file holds what no run of the `install` below wrote.
     reset();
     std::fs::write(step_error_path(), "an earlier run's error").unwrap();
 
@@ -1111,9 +1119,10 @@ fn an_install_ended_after_it_handed_over_the_sshd_step_leaves_sshd_running_with_
 
     // The wait the next `install` makes.
     sshd_task::wait_for_earlier_sshd_run(&mut || {}).expect("wait for the run of the sshd step");
-    assert!(
-        !step_error_path().exists(),
-        "install removed the error an earlier run kept"
+    assert_eq!(
+        std::fs::read_to_string(step_error_path()).unwrap(),
+        "an earlier run's error",
+        "install leaves another run's error, and a run that worked writes none"
     );
     let mut host = sshd_host_of_this_machine().expect("find the sshd service");
     assert_eq!(host.settled().expect("read the state"), ServiceState::Running);

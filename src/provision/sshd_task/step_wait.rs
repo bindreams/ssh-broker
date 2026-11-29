@@ -6,26 +6,51 @@
 //! wait that holds the lock also waits for the process the file records, that of the last run that took the lock, to
 //! be gone.
 
+use std::rc::Rc;
 use std::time::{Duration, Instant};
+
+use anyhow::Context;
 
 use super::step_file::{Generation, HeldStepFile, StepFile, StepProcess};
 
-/// The verb's turn, as the run of `generation`, whose process is `me`. `lock` takes the step file's lock, waiting
-/// for it with no bound; `None`: there is no step file, and nothing is done. Holding it, every run waits for the
-/// process the file records to be gone (`gone`, with no bound), then records itself, so the record is always the last
-/// process that may hold the installed exe. The run whose ticket is `generation` clears it in that same write, then
-/// runs `step`; any other run leaves the ticket as it found it. A record that cannot be waited for or written runs no
-/// step: `install` would not wait for it.
+/// The verb's turn, as the run of `generation`. `lock` takes the step file's lock, waiting for it with no bound;
+/// `None`: there is no step file, and nothing is done. Holding it, every run looks up its own process (`me`), waits
+/// for the process the file records to be gone (`gone`, with no bound), then records itself, so the record is always
+/// the last process that may hold the installed exe. The run whose ticket is `generation` clears it in that same
+/// write, then runs `step`; any other run leaves the ticket as it found it. A record that cannot be waited for or
+/// written runs no step: `install` would not wait for it.
+///
+/// Nobody reads the verb's output, so each failure from the moment it holds the lock is kept in the error file, with
+/// `generation`, before the lock is let go of; `install` reads it under the lock. A failure to take the lock is kept
+/// nowhere.
 pub fn take_turn<H: HeldStepFile>(
     lock: impl FnOnce() -> anyhow::Result<Option<H>>,
     generation: Generation,
-    me: StepProcess,
+    me: impl FnOnce() -> anyhow::Result<StepProcess>,
     gone: impl FnOnce(&StepProcess, &mut dyn FnMut()) -> anyhow::Result<()>,
     step: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let Some(mut held) = lock()? else {
         return Ok(());
     };
+    let result = turn(&mut held, generation, me, gone, step);
+    if let Err(e) = &result {
+        held.keep_error(&format!("{generation} {e:#}"))
+            .with_context(|| format!("keep the step's error ({e:#})"))?;
+    }
+    drop(held);
+    result
+}
+
+/// [`take_turn`] once the lock is held.
+fn turn(
+    held: &mut impl HeldStepFile,
+    generation: Generation,
+    me: impl FnOnce() -> anyhow::Result<StepProcess>,
+    gone: impl FnOnce(&StepProcess, &mut dyn FnMut()) -> anyhow::Result<()>,
+    step: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let me = me()?;
     let file = held.read()?;
     if let Some(process) = &file.record {
         gone(process, &mut || {})?;
@@ -38,7 +63,6 @@ pub fn take_turn<H: HeldStepFile>(
     if ours {
         step()?;
     }
-    drop(held);
     Ok(())
 }
 
@@ -51,38 +75,68 @@ pub fn issue_ticket(mut held: impl HeldStepFile, generation: Generation) -> anyh
     })
 }
 
+/// The error the run of `install`'s own generation kept, as `install` read it in the hold that decided how its wait
+/// or withdrawal went.
+#[derive(Debug, Clone)]
+pub enum KeptError {
+    /// The error file holds no error of this generation.
+    Nothing,
+    /// The whole chain of the run's error.
+    Kept(String),
+    /// The error file could not be read.
+    Unreadable(Rc<anyhow::Error>),
+}
+
 /// How [`withdraw_ticket`] went.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum WithdrawOutcome {
-    /// No run had taken the ticket, and it was cleared: a run that begins later changes nothing.
-    Withdrawn,
+    /// No run had taken the ticket, and it was cleared: a run that begins later changes nothing. A run that failed
+    /// before it took the ticket kept `error`.
+    Withdrawn { error: KeptError },
     /// A run had taken the ticket; its process may not be gone yet.
     Taken,
 }
 
-/// How [`wait_for_step`] went.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How [`wait_for_step`] went; `error` is what the run kept, if it failed.
+#[derive(Debug, Clone)]
 pub enum WaitOutcome {
     /// A run took the ticket, its process is gone, and the report is there.
-    Ended,
+    Ended { error: KeptError },
     /// A run took the ticket and its process is gone, and there is no report: it ended before it created the
     /// report, and the step runs only once the report is there, so nothing of sshd's was changed.
-    EndedWithoutReport,
+    EndedWithoutReport { error: KeptError },
     /// No run had taken the ticket `bound` after the task was started, and it was withdrawn: a run that begins
     /// later changes nothing.
-    Withdrawn { bound: Duration },
+    Withdrawn { bound: Duration, error: KeptError },
 }
 
-/// `install`'s withdrawal of its ticket, holding the lock `held`, after a start of the task that failed but may still
-/// have queued the run. The record stays.
-pub fn withdraw_ticket(mut held: impl HeldStepFile) -> anyhow::Result<WithdrawOutcome> {
+/// `install`'s withdrawal of the ticket `generation`, holding the lock `held`, after a start of the task that failed
+/// but may still have queued the run. The record stays.
+pub fn withdraw_ticket(mut held: impl HeldStepFile, generation: Generation) -> anyhow::Result<WithdrawOutcome> {
     let file = held.read()?;
     if file.ticket.is_none() {
         ensure_taken_by_a_run(&file)?;
         return Ok(WithdrawOutcome::Taken);
     }
     held.write(&StepFile { ticket: None, ..file })?;
-    Ok(WithdrawOutcome::Withdrawn)
+    Ok(WithdrawOutcome::Withdrawn {
+        error: kept_error(&mut held, generation),
+    })
+}
+
+/// The error the run of `generation` kept, read holding the lock `held`. The error file holds `<generation> <error>`
+/// as the verb wrote it last; anything else (another generation's, the empty file `install` makes) is not this run's.
+fn kept_error(held: &mut impl HeldStepFile, generation: Generation) -> KeptError {
+    match held.kept_error() {
+        Ok(text) => match text
+            .as_deref()
+            .and_then(|text| text.strip_prefix(&format!("{generation} ")))
+        {
+            Some(error) => KeptError::Kept(error.to_owned()),
+            None => KeptError::Nothing,
+        },
+        Err(e) => KeptError::Unreadable(Rc::new(e)),
+    }
 }
 
 /// `install`'s wait for the run it started, right after the start. Each look takes the lock with `lock`, waiting
@@ -94,7 +148,10 @@ pub fn withdraw_ticket(mut held: impl HeldStepFile) -> anyhow::Result<WithdrawOu
 ///   two looks (its expiry proves nothing, so it is no bound). That is waiting for an external event that may never
 ///   come, the task's launch of the run: once `bound` has passed on the clock `now` since the wait began, the ticket
 ///   is withdrawn under the lock, [`WaitOutcome::Withdrawn`], and a run that begins later changes nothing.
+///
+/// The hold that decides the end also reads the error the run of `generation` kept, which the end carries.
 pub fn wait_for_step<H: HeldStepFile>(
+    generation: Generation,
     bound: Duration,
     mut now: impl FnMut() -> Instant,
     mut lock: impl FnMut(&mut dyn FnMut()) -> anyhow::Result<H>,
@@ -107,15 +164,19 @@ pub fn wait_for_step<H: HeldStepFile>(
         let (mut held, file) = after_last_process(&mut lock, &mut gone, &mut || {})?;
         if file.ticket.is_none() {
             ensure_taken_by_a_run(&file)?;
+            let error = kept_error(&mut held, generation);
             return Ok(if reported()? {
-                WaitOutcome::Ended
+                WaitOutcome::Ended { error }
             } else {
-                WaitOutcome::EndedWithoutReport
+                WaitOutcome::EndedWithoutReport { error }
             });
         }
         if now().duration_since(since) >= bound {
             held.write(&StepFile { ticket: None, ..file })?;
-            return Ok(WaitOutcome::Withdrawn { bound });
+            return Ok(WaitOutcome::Withdrawn {
+                bound,
+                error: kept_error(&mut held, generation),
+            });
         }
         drop(held);
         pause();

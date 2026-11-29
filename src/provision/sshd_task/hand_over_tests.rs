@@ -2,7 +2,7 @@
 //! report. The real Task Scheduler is measured by `tests/sshd_config_windows.rs`, which CI runs.
 use super::*;
 use crate::provision::sshd_config::LineKind;
-use crate::provision::sshd_task::{REPORT_END, WithdrawOutcome, write_lines};
+use crate::provision::sshd_task::{KeptError, REPORT_END, WithdrawOutcome, write_lines};
 use crate::test_support::{FakeSshdTask, TaskLog};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -408,52 +408,84 @@ fn a_report_that_cannot_be_read_is_said_and_the_task_is_still_removed() {
              elevated by an administrator, says whether sshd accepts it, and `sc query sshd` shows whether sshd runs"
         )
     );
-    assert_eq!(
-        calls(&log),
-        ["register", "run", "wait", "report", "step error", "remove"]
-    );
+    assert_eq!(calls(&log), ["register", "run", "wait", "report", "remove"]);
 }
 
-/// The verb's error, which only its own file keeps (the task's run has no one to tell), is quoted after the warning
-/// of each end of the wait that may come of it.
+const KEPT: &str = "open C:\\ProgramData\\ssh-broker\\install-sshd.step: access denied";
+
+/// The verb's error, which only its own file keeps (the task's run has no one to tell), is quoted last, after the
+/// warning of each end that may come of a run that failed, and the task is removed.
 #[test]
-fn the_error_the_step_kept_is_said_after_the_warning_of_a_run_that_did_not_set_sshd_up() {
+fn the_error_the_run_kept_is_said_after_the_warning_of_each_end_that_did_not_set_sshd_up() {
     type End = fn(&mut FakeSshdTask);
-    let ends: [(&str, End); 3] = [
-        ("withdrawn", |fake| {
+    let ends: [(&str, End); 5] = [
+        ("withdrawn at the bound", |fake| {
             fake.wait = Ok(WaitOutcome::Withdrawn {
                 bound: std::time::Duration::from_secs(60),
+                error: KeptError::Kept(KEPT.to_owned()),
             })
         }),
-        ("without a report", |fake| {
-            fake.wait = Ok(WaitOutcome::EndedWithoutReport)
+        ("withdrawn after a failed start", |fake| {
+            fake.run = Err("the task is disabled");
+            fake.withdraw = Ok(WithdrawOutcome::Withdrawn {
+                error: KeptError::Kept(KEPT.to_owned()),
+            });
         }),
-        ("an unreadable report", |fake| fake.report = Err("access denied")),
+        ("without a report", |fake| {
+            fake.wait = Ok(WaitOutcome::EndedWithoutReport {
+                error: KeptError::Kept(KEPT.to_owned()),
+            })
+        }),
+        ("an incomplete report", |fake| {
+            fake.wait = Ok(WaitOutcome::Ended {
+                error: KeptError::Kept(KEPT.to_owned()),
+            });
+            fake.report = Ok(unclosed(&[(LineKind::Note, "restarting sshd")]));
+        }),
+        ("an unreadable report", |fake| {
+            fake.wait = Ok(WaitOutcome::Ended {
+                error: KeptError::Kept(KEPT.to_owned()),
+            });
+            fake.report = Err("access denied");
+        }),
     ];
     for (end, set) in ends {
         let log = new_log();
         let mut fake = FakeSshdTask::new(&log);
         set(&mut fake);
-        fake.step_error = Ok(Some(
-            "open C:\\ProgramData\\ssh-broker\\install-sshd.step: access denied",
-        ));
         let log = run(&mut fake);
         let said = said(&log);
-        assert_eq!(said.len(), 3, "{end}: {said:#?}");
+        let quoted = format!("Err: the step's error: {KEPT}");
+        assert_eq!(said.last(), Some(&quoted), "{end}: {said:#?}");
         assert_eq!(
-            said[2], "Err: the step's error: open C:\\ProgramData\\ssh-broker\\install-sshd.step: access denied",
-            "{end}"
+            said.iter().filter(|line| **line == quoted).count(),
+            1,
+            "{end}: {said:#?}"
         );
+        assert!(said[said.len() - 2].starts_with("Err: "), "{end}: {said:#?}");
         assert_eq!(calls(&log).last().unwrap(), "remove", "{end}");
     }
+}
+
+/// A run that ended with its report closed did its step: an error the outcome carries is not said.
+#[test]
+fn a_run_whose_report_is_complete_says_no_error() {
+    let log = new_log();
+    let mut fake = FakeSshdTask::new(&log);
+    fake.wait = Ok(WaitOutcome::Ended {
+        error: KeptError::Kept(KEPT.to_owned()),
+    });
+    let log = run(&mut fake);
+    assert_eq!(said(&log), [format!("Out: {STEP_LINE}")]);
 }
 
 #[test]
 fn an_error_of_the_step_that_cannot_be_read_is_said_so() {
     let log = new_log();
     let mut fake = FakeSshdTask::new(&log);
-    fake.wait = Ok(WaitOutcome::EndedWithoutReport);
-    fake.step_error = Err("access denied");
+    fake.wait = Ok(WaitOutcome::EndedWithoutReport {
+        error: KeptError::Unreadable(std::rc::Rc::new(anyhow::anyhow!("access denied"))),
+    });
     let log = run(&mut fake);
     assert_eq!(
         said(&log).last().unwrap(),
@@ -485,6 +517,7 @@ fn a_run_withdrawn_at_the_bound_is_said_to_change_nothing_and_the_task_is_remove
     let mut fake = FakeSshdTask::new(&log);
     fake.wait = Ok(WaitOutcome::Withdrawn {
         bound: std::time::Duration::from_secs(60),
+        error: KeptError::Nothing,
     });
     let log = run(&mut fake);
     assert_eq!(
@@ -498,11 +531,7 @@ fn a_run_withdrawn_at_the_bound_is_said_to_change_nothing_and_the_task_is_remove
             )
         ]
     );
-    assert_eq!(
-        calls(&log),
-        ["register", "run", "wait", "step error", "remove"],
-        "no report is read"
-    );
+    assert_eq!(calls(&log), ["register", "run", "wait", "remove"], "no report is read");
 }
 
 /// A run that ended before it created its report ran no step: it is said as a step that was not set up, and the
@@ -511,7 +540,9 @@ fn a_run_withdrawn_at_the_bound_is_said_to_change_nothing_and_the_task_is_remove
 fn a_run_that_ended_without_its_report_is_said_to_have_changed_nothing_and_the_task_is_removed() {
     let log = new_log();
     let mut fake = FakeSshdTask::new(&log);
-    fake.wait = Ok(WaitOutcome::EndedWithoutReport);
+    fake.wait = Ok(WaitOutcome::EndedWithoutReport {
+        error: KeptError::Nothing,
+    });
     let log = run(&mut fake);
     assert_eq!(
         said(&log),
@@ -524,7 +555,7 @@ fn a_run_that_ended_without_its_report_is_said_to_have_changed_nothing_and_the_t
             )
         ]
     );
-    assert_eq!(calls(&log), ["register", "run", "wait", "step error", "remove"]);
+    assert_eq!(calls(&log), ["register", "run", "wait", "remove"]);
 }
 
 /// A wait that fails leaves the task registered: the warning says what the next install does with it and how to

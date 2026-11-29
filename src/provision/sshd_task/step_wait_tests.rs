@@ -48,24 +48,38 @@ fn log(events: &Events, event: &str) {
     events.borrow_mut().push(event.to_owned());
 }
 
-/// One hold of the lock: its read answers `content`, its write answers `write`; both are logged, and so is the
-/// release. A write is kept in `written`, when there is one, for the test to hand on.
+/// What the error file holds, as its read answers: no file, by default.
+type Kept = Result<Option<&'static str>, &'static str>;
+
+/// One hold of the lock: its read answers `content`, its write answers `write`, its keeping of an error `keep` and
+/// its read of the error file `kept`; each is logged, and so is the release. A write is kept in `written`, when there
+/// is one, for the test to hand on.
 struct Held<'a> {
     events: &'a Events,
     content: StepFile,
     write: Result<(), &'static str>,
     written: Option<&'a Cell<Option<StepFile>>>,
+    keep: Result<(), &'static str>,
+    kept: Kept,
 }
 
 impl<'a> Held<'a> {
+    /// The hold with the defaults; set a field on it rather than build one with `..Held::of(..)`, whose temporary
+    /// would be dropped, and log a release, at once.
     fn of(events: &'a Events, content: StepFile) -> Held<'a> {
         Held {
             events,
             content,
             write: Ok(()),
             written: None,
+            keep: Ok(()),
+            kept: Ok(None),
         }
     }
+}
+
+fn fails(cause: &'static str) -> anyhow::Error {
+    anyhow::anyhow!("{cause}")
 }
 
 impl HeldStepFile for Held<'_> {
@@ -79,7 +93,17 @@ impl HeldStepFile for Held<'_> {
         if let Some(written) = self.written {
             written.set(Some(*file));
         }
-        self.write.map_err(|cause| anyhow::anyhow!("{cause}"))
+        self.write.map_err(fails)
+    }
+
+    fn keep_error(&mut self, text: &str) -> anyhow::Result<()> {
+        log(self.events, &format!("keep error {text}"));
+        self.keep.map_err(fails)
+    }
+
+    fn kept_error(&mut self) -> anyhow::Result<Option<String>> {
+        log(self.events, "read error");
+        self.kept.map(|text| text.map(str::to_owned)).map_err(fails)
     }
 }
 
@@ -96,17 +120,24 @@ struct Look {
     content: StepFile,
 }
 
-/// The lock over `looks`, one per call; a call past them fails the test, and so does a look not taken.
+/// The lock over `looks`, one per call; a call past them fails the test, and so does a look not taken. Every hold
+/// reads `kept` of the error file.
 struct Script<'a> {
     events: &'a Events,
     looks: RefCell<VecDeque<Look>>,
+    kept: Kept,
 }
 
 impl<'a> Script<'a> {
     fn new(events: &'a Events, looks: Vec<Look>) -> Script<'a> {
+        Script::kept(events, looks, Ok(None))
+    }
+
+    fn kept(events: &'a Events, looks: Vec<Look>, kept: Kept) -> Script<'a> {
         Script {
             events,
             looks: RefCell::new(looks.into()),
+            kept,
         }
     }
 
@@ -121,7 +152,9 @@ impl<'a> Script<'a> {
             on_wait();
         }
         log(self.events, "lock");
-        Ok(Held::of(self.events, look.content))
+        let mut held = Held::of(self.events, look.content);
+        held.kept = self.kept;
+        Ok(held)
     }
 
     fn assert_read_to_its_end(&self) {
@@ -155,7 +188,7 @@ fn the_run_whose_generation_is_the_ticket_waits_for_the_recorded_process_then_ta
     take_turn(
         || Ok(Some(Held::of(&events, file(Some(OURS), Some(earlier()))))),
         OURS,
-        me(),
+        || Ok(me()),
         gone(&events, &[1111]),
         || {
             log(&events, "step");
@@ -189,7 +222,7 @@ fn a_late_run_waits_for_the_recorded_process_and_records_itself_and_does_nothing
         take_turn(
             || Ok(Some(Held::of(&events, file(ticket, Some(earlier()))))),
             OURS,
-            me(),
+            || Ok(me()),
             gone(&events, &[1111]),
             || panic!("no step is run without the ticket"),
         )
@@ -209,13 +242,12 @@ fn a_later_install_waits_for_a_late_run_that_came_after_the_taker() {
     let written = Cell::new(None);
     take_turn(
         || {
-            Ok(Some(Held {
-                written: Some(&written),
-                ..Held::of(&events, file(None, Some(earlier())))
-            }))
+            let mut held = Held::of(&events, file(None, Some(earlier())));
+            held.written = Some(&written);
+            Ok(Some(held))
         },
         OURS,
-        me(),
+        || Ok(me()),
         gone(&events, &[]),
         || panic!("no step is run without the ticket"),
     )
@@ -239,46 +271,92 @@ fn with_no_step_file_the_verb_does_nothing() {
     take_turn::<Held>(
         || Ok(None),
         OURS,
-        me(),
+        || panic!("the verb's own process is looked up only under the lock"),
         |_, _| panic!("no process is waited for without the file"),
         || panic!("no step is run without the file"),
     )
     .unwrap();
 }
 
-/// The step runs only once the run is recorded: otherwise `install` would not wait for its process.
+/// Nobody reads the verb's own output, so each failure from the moment it holds the lock is kept in the error file,
+/// with the verb's generation, before the lock is let go of: `install`, which reads it under the lock, never reads
+/// it half written or before it is there. Each row is where the run fails, and what it did before. A run that is not
+/// recorded runs no step (`install` would not wait for its process), and one whose recorded process cannot be waited
+/// for writes nothing to the step file (that process may still hold the exe).
 #[test]
-fn a_run_that_cannot_record_itself_does_no_step() {
+fn a_run_that_fails_holding_the_lock_keeps_its_error_with_its_generation_before_it_lets_go() {
+    #[derive(PartialEq)]
+    enum At {
+        Me,
+        Gone,
+        Write,
+        Step,
+    }
+    let rows: [(At, &str, &[&str]); 4] = [
+        (At::Me, "its own process cannot be opened", &[]),
+        (
+            At::Gone,
+            "the recorded process cannot be waited for",
+            &["read", "gone? 1111"],
+        ),
+        (
+            At::Write,
+            "disk full",
+            &["read", "gone? 1111", "write ticket none, record 4242"],
+        ),
+        (
+            At::Step,
+            "the report cannot be created",
+            &["read", "gone? 1111", "write ticket none, record 4242", "step"],
+        ),
+    ];
+    for (at, cause, before) in rows {
+        let events = Events::default();
+        let result = take_turn(
+            || {
+                let mut held = Held::of(&events, file(Some(OURS), Some(earlier())));
+                held.write = if at == At::Write { Err(cause) } else { Ok(()) };
+                Ok(Some(held))
+            },
+            OURS,
+            || if at == At::Me { Err(fails(cause)) } else { Ok(me()) },
+            |process, _| {
+                log(&events, &format!("gone? {}", process.pid()));
+                if at == At::Gone { Err(fails(cause)) } else { Ok(()) }
+            },
+            || {
+                log(&events, "step");
+                assert!(at == At::Step, "no step is run after a failure");
+                Err(fails(cause))
+            },
+        );
+        assert_eq!(format!("{:#}", result.unwrap_err()), cause, "{cause}");
+        let mut expected: Vec<String> = before.iter().map(|e| (*e).to_owned()).collect();
+        expected.push(format!("keep error {OURS} {cause}"));
+        expected.push("unlock".to_owned());
+        assert_eq!(events.into_inner(), expected, "{cause}");
+    }
+}
+
+/// A run that cannot keep its error says both errors, for whoever reads its exit.
+#[test]
+fn a_run_that_cannot_keep_its_error_names_both() {
     let events = Events::default();
     let result = take_turn(
         || {
-            Ok(Some(Held {
-                write: Err("disk full"),
-                ..Held::of(&events, file(Some(OURS), None))
-            }))
+            let mut held = Held::of(&events, file(Some(OURS), Some(earlier())));
+            held.keep = Err("the error file is not there");
+            Ok(Some(held))
         },
         OURS,
-        me(),
-        gone(&events, &[]),
-        || panic!("no step is run without the record"),
-    );
-    assert!(result.is_err());
-}
-
-/// A recorded process that cannot be waited for may still hold the exe: the run does not replace its record, and so
-/// does no step.
-#[test]
-fn a_run_whose_recorded_process_cannot_be_waited_for_writes_nothing_and_does_no_step() {
-    let events = Events::default();
-    let result = take_turn(
-        || Ok(Some(Held::of(&events, file(Some(OURS), Some(earlier()))))),
-        OURS,
-        me(),
+        || Ok(me()),
         |_, _| anyhow::bail!("access denied"),
         || panic!("no step is run before the recorded process is gone"),
     );
-    assert!(result.is_err());
-    assert_eq!(events.into_inner(), ["read", "unlock"], "nothing is written");
+    assert_eq!(
+        format!("{:#}", result.unwrap_err()),
+        "keep the step's error (access denied): the error file is not there"
+    );
 }
 
 // install's ticket =====
@@ -298,20 +376,46 @@ fn install_s_ticket_replaces_any_other_and_keeps_the_record() {
 #[test]
 fn a_ticket_no_run_has_taken_is_withdrawn_and_the_record_kept() {
     let events = Events::default();
-    let outcome = withdraw_ticket(Held::of(&events, file(Some(OURS), Some(earlier())))).unwrap();
-    assert_eq!(outcome, WithdrawOutcome::Withdrawn);
+    let outcome = withdraw_ticket(Held::of(&events, file(Some(OURS), Some(earlier()))), OURS).unwrap();
+    assert!(
+        matches!(
+            outcome,
+            WithdrawOutcome::Withdrawn {
+                error: KeptError::Nothing
+            }
+        ),
+        "{outcome:?}"
+    );
     assert_eq!(
         events.into_inner(),
-        ["read", "write ticket none, record 1111", "unlock"]
+        ["read", "write ticket none, record 1111", "read error", "unlock"]
     );
+}
+
+/// A run of this generation that failed before it took the ticket kept its error, which the withdrawal reads in the
+/// same hold; another generation's is not this run's.
+#[test]
+fn a_withdrawal_carries_the_error_the_run_of_its_generation_kept() {
+    let ours = format!("{OURS} access denied");
+    let other = format!("{OTHER} access denied");
+    for (kept, quoted) in [(ours.as_str(), Some("access denied")), (other.as_str(), None)] {
+        let events = Events::default();
+        let mut held = Held::of(&events, file(Some(OURS), None));
+        held.kept = Ok(Some(kept.to_owned().leak()));
+        let outcome = withdraw_ticket(held, OURS).unwrap();
+        let WithdrawOutcome::Withdrawn { error } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(quoted_of(&error), quoted, "{kept}");
+    }
 }
 
 /// A run took the ticket before the withdrawal got the lock: it did the step, and nothing is written.
 #[test]
 fn a_ticket_a_run_has_taken_is_not_withdrawn() {
     let events = Events::default();
-    let outcome = withdraw_ticket(Held::of(&events, file(None, Some(me())))).unwrap();
-    assert_eq!(outcome, WithdrawOutcome::Taken);
+    let outcome = withdraw_ticket(Held::of(&events, file(None, Some(me()))), OURS).unwrap();
+    assert!(matches!(outcome, WithdrawOutcome::Taken), "{outcome:?}");
     assert_eq!(events.into_inner(), ["read", "unlock"]);
 }
 
@@ -320,12 +424,21 @@ fn a_ticket_a_run_has_taken_is_not_withdrawn() {
 #[test]
 fn a_withdrawal_that_finds_neither_ticket_nor_record_is_an_error() {
     let events = Events::default();
-    let result = withdraw_ticket(Held::of(&events, file(None, None)));
+    let result = withdraw_ticket(Held::of(&events, file(None, None)), OURS);
     assert!(result.is_err(), "{result:?}");
     assert_eq!(events.into_inner(), ["read", "unlock"], "nothing is written");
 }
 
 // install's own wait =====
+
+/// The error text of a kept error, `None` for none; an unreadable file fails the test.
+fn quoted_of(error: &KeptError) -> Option<&str> {
+    match error {
+        KeptError::Nothing => None,
+        KeptError::Kept(text) => Some(text),
+        KeptError::Unreadable(e) => panic!("the error file was read: {e:#}"),
+    }
+}
 
 fn own_wait(
     bound: Duration,
@@ -334,8 +447,21 @@ fn own_wait(
     report: bool,
     events: &Events,
 ) -> anyhow::Result<WaitOutcome> {
-    let script = Script::new(events, looks);
+    own_wait_kept(bound, looks, running, report, Ok(None), events)
+}
+
+/// [`own_wait`] over an error file that holds `kept`.
+fn own_wait_kept(
+    bound: Duration,
+    looks: Vec<Look>,
+    running: &[u32],
+    report: bool,
+    kept: Kept,
+    events: &Events,
+) -> anyhow::Result<WaitOutcome> {
+    let script = Script::kept(events, looks, kept);
     let outcome = wait_for_step(
+        OURS,
         bound,
         Instant::now,
         |on_wait| script.lock(on_wait),
@@ -365,9 +491,15 @@ fn a_run_that_takes_the_ticket_is_waited_for_until_its_process_is_gone_and_its_r
             content: file(None, Some(me())),
         },
     ];
-    assert_eq!(
-        own_wait(NO_BOUND, looks, &[4242], true, &events).unwrap(),
-        WaitOutcome::Ended
+    let outcome = own_wait(NO_BOUND, looks, &[4242], true, &events).unwrap();
+    assert!(
+        matches!(
+            outcome,
+            WaitOutcome::Ended {
+                error: KeptError::Nothing
+            }
+        ),
+        "{outcome:?}"
     );
     assert_eq!(
         events.into_inner(),
@@ -382,6 +514,7 @@ fn a_run_that_takes_the_ticket_is_waited_for_until_its_process_is_gone_and_its_r
             "read",
             "gone? 4242",
             "waited for 4242",
+            "read error",
             "report present",
             "unlock",
         ]
@@ -395,9 +528,15 @@ fn a_run_that_took_the_ticket_and_left_no_report_ended_without_it() {
         held: false,
         content: file(None, Some(me())),
     }];
-    assert_eq!(
-        own_wait(Duration::ZERO, looks, &[], false, &events).unwrap(),
-        WaitOutcome::EndedWithoutReport
+    let outcome = own_wait(Duration::ZERO, looks, &[], false, &events).unwrap();
+    assert!(
+        matches!(
+            outcome,
+            WaitOutcome::EndedWithoutReport {
+                error: KeptError::Nothing
+            }
+        ),
+        "{outcome:?}"
     );
 }
 
@@ -410,14 +549,97 @@ fn a_ticket_no_run_has_taken_for_the_bound_is_withdrawn() {
         held: false,
         content: file(Some(OURS), Some(earlier())),
     }];
-    assert_eq!(
-        own_wait(Duration::ZERO, looks, &[], true, &events).unwrap(),
-        WaitOutcome::Withdrawn { bound: Duration::ZERO }
+    let outcome = own_wait(Duration::ZERO, looks, &[], true, &events).unwrap();
+    assert!(
+        matches!(
+            outcome,
+            WaitOutcome::Withdrawn {
+                bound: Duration::ZERO,
+                error: KeptError::Nothing
+            }
+        ),
+        "{outcome:?}"
     );
     assert_eq!(
         events.into_inner(),
-        ["lock", "read", "gone? 1111", "write ticket none, record 1111", "unlock"]
+        [
+            "lock",
+            "read",
+            "gone? 1111",
+            "write ticket none, record 1111",
+            "read error",
+            "unlock"
+        ]
     );
+}
+
+/// The error the run of this generation kept is read in the hold that decides each end, and carried by it: under the
+/// lock, so it is never half written, and never missed by a run that failed holding it.
+#[test]
+fn each_end_of_the_wait_carries_the_error_the_run_of_its_generation_kept() {
+    let kept: Kept = Ok(Some(format!("{OURS} the report cannot be created").leak()));
+    let ends = [
+        ("ended", file(None, Some(me())), true),
+        ("ended without a report", file(None, Some(me())), false),
+        ("withdrawn", file(Some(OURS), None), true),
+    ];
+    for (end, content, report) in ends {
+        let events = Events::default();
+        let looks = vec![Look { held: false, content }];
+        let outcome = own_wait_kept(Duration::ZERO, looks, &[], report, kept, &events).unwrap();
+        let error = match (&outcome, end) {
+            (WaitOutcome::Ended { error }, "ended")
+            | (WaitOutcome::EndedWithoutReport { error }, "ended without a report")
+            | (WaitOutcome::Withdrawn { error, .. }, "withdrawn") => error,
+            _ => panic!("{end}: {outcome:?}"),
+        };
+        assert_eq!(quoted_of(error), Some("the report cannot be created"), "{end}");
+        let events = events.into_inner();
+        assert!(events.contains(&"read error".to_owned()), "{end}: {events:?}");
+    }
+}
+
+/// What the error file holds is quoted only when it is the run of this generation's: an earlier run's error, the
+/// empty file `install` makes, no file, and a text that is no kept error are none.
+#[test]
+fn an_error_that_is_not_the_run_of_this_generation_s_is_not_carried() {
+    let other = format!("{OTHER} an earlier run's error");
+    for kept in [Some(other.as_str()), Some(""), None, Some("an earlier run's error")] {
+        let events = Events::default();
+        let looks = vec![Look {
+            held: false,
+            content: file(None, Some(me())),
+        }];
+        let held: Kept = Ok(kept.map(|text| &*text.to_owned().leak()));
+        let outcome = own_wait_kept(NO_BOUND, looks, &[], true, held, &events).unwrap();
+        assert!(
+            matches!(
+                outcome,
+                WaitOutcome::Ended {
+                    error: KeptError::Nothing
+                }
+            ),
+            "{kept:?}: {outcome:?}"
+        );
+    }
+}
+
+/// An error file that cannot be read does not undo what the hold decided: the end stands, and carries the failure.
+#[test]
+fn an_error_file_that_cannot_be_read_is_carried_by_the_end_it_does_not_change() {
+    let events = Events::default();
+    let looks = vec![Look {
+        held: false,
+        content: file(None, Some(me())),
+    }];
+    let outcome = own_wait_kept(NO_BOUND, looks, &[], false, Err("access denied"), &events).unwrap();
+    let WaitOutcome::EndedWithoutReport {
+        error: KeptError::Unreadable(e),
+    } = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(format!("{e:#}"), "access denied");
 }
 
 /// The bound is for a run that never takes the ticket, not for one that holds the lock or has taken it: a zero
@@ -429,10 +651,8 @@ fn a_run_under_way_is_waited_for_whatever_the_bound() {
         held: true,
         content: file(None, Some(me())),
     }];
-    assert_eq!(
-        own_wait(Duration::ZERO, looks, &[4242], true, &events).unwrap(),
-        WaitOutcome::Ended
-    );
+    let outcome = own_wait(Duration::ZERO, looks, &[4242], true, &events).unwrap();
+    assert!(matches!(outcome, WaitOutcome::Ended { .. }), "{outcome:?}");
 }
 
 #[test]
@@ -448,10 +668,8 @@ fn an_untaken_ticket_is_looked_at_again_with_no_count_of_looks() {
         held: false,
         content: file(None, Some(me())),
     });
-    assert_eq!(
-        own_wait(NO_BOUND, looks, &[], true, &events).unwrap(),
-        WaitOutcome::Ended
-    );
+    let outcome = own_wait(NO_BOUND, looks, &[], true, &events).unwrap();
+    assert!(matches!(outcome, WaitOutcome::Ended { .. }), "{outcome:?}");
     let events = events.into_inner();
     assert_eq!(events.iter().filter(|e| *e == "pause").count(), 1000);
     assert!(
@@ -475,6 +693,7 @@ fn looks_that_together_pass_the_bound_end_in_the_withdrawal() {
     let start = Instant::now();
     let reads = Cell::new(0);
     let outcome = wait_for_step(
+        OURS,
         Duration::from_secs(3),
         || {
             reads.set(reads.get() + 1);
@@ -487,11 +706,9 @@ fn looks_that_together_pass_the_bound_end_in_the_withdrawal() {
     )
     .unwrap();
     script.assert_read_to_its_end();
-    assert_eq!(
-        outcome,
-        WaitOutcome::Withdrawn {
-            bound: Duration::from_secs(3)
-        }
+    assert!(
+        matches!(outcome, WaitOutcome::Withdrawn { bound, .. } if bound == Duration::from_secs(3)),
+        "{outcome:?}"
     );
     assert_eq!(events.into_inner().iter().filter(|e| *e == "pause").count(), 2);
 }
@@ -513,6 +730,7 @@ fn a_look_that_finds_neither_ticket_nor_record_is_an_error_and_never_an_end() {
 #[test]
 fn a_lock_that_cannot_be_taken_is_an_error_and_never_an_end() {
     let result = wait_for_step::<Held>(
+        OURS,
         NO_BOUND,
         Instant::now,
         |_| anyhow::bail!("access denied"),
@@ -527,6 +745,7 @@ fn a_lock_that_cannot_be_taken_is_an_error_and_never_an_end() {
 fn a_recorded_process_whose_wait_fails_is_an_error_and_the_ticket_is_not_decided() {
     let events = Events::default();
     let result = wait_for_step(
+        OURS,
         Duration::ZERO,
         Instant::now,
         |_| Ok(Held::of(&events, file(Some(OURS), Some(earlier())))),

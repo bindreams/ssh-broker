@@ -3,7 +3,8 @@
 
 use std::path::Path;
 
-use super::{Report, WaitOutcome, WithdrawOutcome};
+use super::step_file::Generation;
+use super::{KeptError, Report, WaitOutcome, WithdrawOutcome};
 use crate::provision::schtasks::{INSTALL_SSHD_TASK, end_and_remove_install_sshd_task};
 use crate::provision::sshd_config::CHECK_SSHD;
 use crate::provision::{Say, Stream};
@@ -11,20 +12,19 @@ use crate::provision::{Say, Stream};
 /// What the hand-over needs of the Task Scheduler and the report.
 pub trait SshdTask {
     /// Register the task, replacing a copy an earlier `install` left behind, with a fresh ticket for its run, and
-    /// clear the report of an earlier run and the error it kept.
-    fn register(&mut self) -> anyhow::Result<()>;
+    /// clear the report of an earlier run. Returns the generation of the ticket.
+    fn register(&mut self) -> anyhow::Result<Generation>;
     /// Start the task and return without waiting for it.
     fn run(&mut self) -> anyhow::Result<()>;
-    /// Withdraw the ticket of the run after a [`run`](SshdTask::run) that failed (see
+    /// Withdraw the ticket `generation` after a [`run`](SshdTask::run) that failed (see
     /// [`withdraw_ticket`](super::withdraw_ticket)), taking the step file's lock; `on_wait` is called once before it
     /// waits for a run that holds it.
-    fn withdraw(&mut self, on_wait: &mut dyn FnMut()) -> anyhow::Result<WithdrawOutcome>;
-    /// Wait for the run that [`run`](SshdTask::run) started to end (see [`wait_for_step`](super::wait_for_step)).
-    fn wait(&mut self) -> anyhow::Result<WaitOutcome>;
+    fn withdraw(&mut self, generation: Generation, on_wait: &mut dyn FnMut()) -> anyhow::Result<WithdrawOutcome>;
+    /// Wait for the run of `generation` that [`run`](SshdTask::run) started to end (see
+    /// [`wait_for_step`](super::wait_for_step)).
+    fn wait(&mut self, generation: Generation) -> anyhow::Result<WaitOutcome>;
     /// The report the verb wrote.
     fn report(&mut self) -> anyhow::Result<String>;
-    /// The error a run of the verb kept when it failed; `None` if no run of this task did.
-    fn step_error(&mut self) -> anyhow::Result<Option<String>>;
     /// Delete the task.
     fn remove(&mut self) -> anyhow::Result<()>;
 }
@@ -58,29 +58,33 @@ pub fn step_line(report: &Path) -> String {
 ///
 /// Its own failures are warnings on stderr and never fail `install`. When it cannot tell the run has ended (a failed
 /// wait or withdrawal), the task stays registered and the warning says how to end and remove it; otherwise the task
-/// is removed. The warning of a run that changed nothing, or whose report cannot be read, is followed by the error a
-/// run of the verb kept, if one did.
+/// is removed. The warning of a run that changed nothing, or whose report has no closing line or cannot be read, is
+/// followed by the error the run of this `install`'s generation kept, if it kept one.
 pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut Say<'_>) {
-    if let Err(e) = task.register() {
-        say(
-            Stream::Err,
-            &not_set_up(&format!("the task {INSTALL_SSHD_TASK} could not be registered: {e:#}")),
-        );
-        return;
-    }
+    let generation = match task.register() {
+        Ok(generation) => generation,
+        Err(e) => {
+            say(
+                Stream::Err,
+                &not_set_up(&format!("the task {INSTALL_SSHD_TASK} could not be registered: {e:#}")),
+            );
+            return;
+        }
+    };
     let mut step_said = false;
     if let Err(start) = task.run() {
         // The start may have queued the run all the same; a run that took its turn first did the step.
-        let withdrawn = task.withdraw(&mut || {
+        let withdrawn = task.withdraw(generation, &mut || {
             say(Stream::Out, &step_line(report));
             step_said = true;
         });
         match withdrawn {
-            Ok(WithdrawOutcome::Withdrawn) => {
+            Ok(WithdrawOutcome::Withdrawn { error }) => {
                 say(
                     Stream::Err,
                     &not_set_up(&format!("the task {INSTALL_SSHD_TASK} could not be started: {start:#}")),
                 );
+                say_step_error(&error, say);
                 remove(task, say);
                 return;
             }
@@ -105,25 +109,25 @@ pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut S
     }
     let mut warn = |text: &str| say(Stream::Err, text);
 
-    match task.wait() {
-        Ok(WaitOutcome::Ended) => {}
-        Ok(WaitOutcome::EndedWithoutReport) => {
+    let error = match task.wait(generation) {
+        Ok(WaitOutcome::Ended { error }) => error,
+        Ok(WaitOutcome::EndedWithoutReport { error }) => {
             warn(&not_set_up(&format!(
                 "the run of the task {INSTALL_SSHD_TASK} ended without creating its report, {}, and its step runs \
                  only once the report is there",
                 report.display()
             )));
-            say_step_error(task, say);
+            say_step_error(&error, say);
             remove(task, say);
             return;
         }
-        Ok(WaitOutcome::Withdrawn { bound }) => {
+        Ok(WaitOutcome::Withdrawn { bound, error }) => {
             warn(&not_set_up(&format!(
                 "no run of the task {INSTALL_SSHD_TASK} took its turn within {} s of the task being started; its turn \
                  was withdrawn, so a run that starts later changes nothing",
                 bound.as_secs()
             )));
-            say_step_error(task, say);
+            say_step_error(&error, say);
             remove(task, say);
             return;
         }
@@ -134,7 +138,7 @@ pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut S
             ));
             return;
         }
-    }
+    };
 
     // A process that ends before the step (a panic, `schtasks /End`) leaves no closing line.
     match task.report() {
@@ -156,6 +160,7 @@ pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut S
                 for line in &report_read.lines {
                     warn(&line.text);
                 }
+                say_step_error(&error, say);
             }
         }
         // The wait ended with the report there.
@@ -167,18 +172,18 @@ pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut S
                 report.display(),
                 exe.display()
             ));
-            say_step_error(task, say);
+            say_step_error(&error, say);
         }
     }
     remove(task, say);
 }
 
-/// The error a run of the verb kept, if one did, on stderr after the warning of what came of the run.
-fn say_step_error(task: &mut dyn SshdTask, say: &mut Say<'_>) {
-    match task.step_error() {
-        Ok(Some(error)) => say(Stream::Err, &format!("the step's error: {error}")),
-        Ok(None) => {}
-        Err(e) => say(Stream::Err, &format!("the step's error could not be read ({e:#})")),
+/// The error the run kept, if it kept one, on stderr after the warning of what came of the run.
+fn say_step_error(error: &KeptError, say: &mut Say<'_>) {
+    match error {
+        KeptError::Nothing => {}
+        KeptError::Kept(error) => say(Stream::Err, &format!("the step's error: {error}")),
+        KeptError::Unreadable(e) => say(Stream::Err, &format!("the step's error could not be read ({e:#})")),
     }
 }
 

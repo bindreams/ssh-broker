@@ -182,11 +182,17 @@ fn find_step_processes() -> String {
     )
 }
 
-/// The step file, held under its lock: the lock is let go of when this is dropped.
+/// The step file, held under its lock: the lock is let go of when this is dropped. The error file beside it, which has
+/// no lock of its own, is read and written only through this hold.
 pub trait HeldStepFile {
     fn read(&mut self) -> anyhow::Result<StepFile>;
     /// Replace what the file holds, in one write.
     fn write(&mut self, file: &StepFile) -> anyhow::Result<()>;
+    /// Replace what the error file holds with `text`: one write, then the file cut to its length. The file is never
+    /// made here: `install` made it.
+    fn keep_error(&mut self, text: &str) -> anyhow::Result<()>;
+    /// What the error file holds; `None` if there is no such file.
+    fn kept_error(&mut self) -> anyhow::Result<Option<String>>;
 }
 
 #[cfg(test)]
