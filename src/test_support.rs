@@ -52,6 +52,7 @@ pub struct FakeSshdTask {
     pub log: TaskLog,
     pub register: Result<(), &'static str>,
     pub run: Result<(), &'static str>,
+    pub withdraw: Result<crate::provision::sshd_task::WithdrawOutcome, &'static str>,
     pub wait: Result<crate::provision::schtasks::WaitOutcome, &'static str>,
     pub report: Result<String, &'static str>,
     pub remove: Result<(), &'static str>,
@@ -64,6 +65,7 @@ impl FakeSshdTask {
             log: std::rc::Rc::clone(log),
             register: Ok(()),
             run: Ok(()),
+            withdraw: Ok(crate::provision::sshd_task::WithdrawOutcome::Withdrawn),
             wait: Ok(crate::provision::schtasks::WaitOutcome::Ended),
             report: Ok(format!(
                 "sshd restarted; it accepts SSH_BROKER_ELEVATION\r\n{}\r\n",
@@ -85,6 +87,9 @@ impl crate::provision::sshd_task::SshdTask for FakeSshdTask {
     }
     fn run(&mut self) -> anyhow::Result<()> {
         self.call("run", &self.run)
+    }
+    fn withdraw(&mut self) -> anyhow::Result<crate::provision::sshd_task::WithdrawOutcome> {
+        self.call("withdraw", &self.withdraw)
     }
     fn wait(&mut self) -> anyhow::Result<crate::provision::schtasks::WaitOutcome> {
         self.call("wait", &self.wait)

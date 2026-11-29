@@ -214,6 +214,28 @@ fn install_s_ticket_replaces_any_other_and_keeps_the_record() {
     );
 }
 
+/// A start that failed may still have queued the run: a ticket no run has taken is cleared, so that run changes
+/// nothing, and the record stays.
+#[test]
+fn a_ticket_no_run_has_taken_is_withdrawn_and_the_record_kept() {
+    let events = Events::default();
+    let outcome = withdraw_ticket(Held::of(&events, file(Some(OURS), Some(earlier())))).unwrap();
+    assert_eq!(outcome, WithdrawOutcome::Withdrawn);
+    assert_eq!(
+        events.into_inner(),
+        ["read", "write ticket none, record 1111", "unlock"]
+    );
+}
+
+/// A run took the ticket before the withdrawal got the lock: it did the step, and nothing is written.
+#[test]
+fn a_ticket_a_run_has_taken_is_not_withdrawn() {
+    let events = Events::default();
+    let outcome = withdraw_ticket(Held::of(&events, file(None, Some(me())))).unwrap();
+    assert_eq!(outcome, WithdrawOutcome::Taken);
+    assert_eq!(events.into_inner(), ["read", "unlock"]);
+}
+
 // install's own wait =====
 
 fn own_wait(

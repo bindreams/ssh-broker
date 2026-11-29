@@ -45,6 +45,26 @@ pub fn issue_ticket(mut held: impl HeldStepFile, generation: Generation) -> anyh
     })
 }
 
+/// How [`withdraw_ticket`] went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WithdrawOutcome {
+    /// No run had taken the ticket, and it was cleared: a run that begins later changes nothing.
+    Withdrawn,
+    /// A run had taken the ticket: it did the step, or is about to have done it once its process is gone.
+    Taken,
+}
+
+/// `install`'s withdrawal of its ticket, holding the lock `held`, after a start of the task that failed but may still
+/// have queued the run. The record stays.
+pub fn withdraw_ticket(mut held: impl HeldStepFile) -> anyhow::Result<WithdrawOutcome> {
+    let file = held.read()?;
+    if file.ticket.is_none() {
+        return Ok(WithdrawOutcome::Taken);
+    }
+    held.write(&StepFile { ticket: None, ..file })?;
+    Ok(WithdrawOutcome::Withdrawn)
+}
+
 /// `install`'s wait for the run it started, right after the start. Each look takes the lock with `lock`, waiting
 /// while the verb holds it, reads the file, and waits for the process it records with `gone` (with no bound). Then:
 ///

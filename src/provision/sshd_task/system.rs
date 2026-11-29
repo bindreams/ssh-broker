@@ -10,7 +10,10 @@ use std::time::Duration;
 use anyhow::Context;
 
 use super::step_file::{Generation, HeldStepFile, StepFile, StepProcess};
-use super::{SshdTask, hand_over, issue_ticket, take_turn, wait_for_earlier_step, wait_for_step, write_report};
+use super::{
+    SshdTask, WithdrawOutcome, hand_over, issue_ticket, take_turn, wait_for_earlier_step, wait_for_step,
+    withdraw_ticket, write_report,
+};
 use crate::agent_lock::UserLock;
 use crate::provision::Say;
 use crate::provision::layout::Layout;
@@ -125,6 +128,10 @@ impl SshdTask for SystemTask<'_> {
 
     fn run(&mut self) -> anyhow::Result<()> {
         taskscheduler::run_task(INSTALL_SSHD_TASK)
+    }
+
+    fn withdraw(&mut self) -> anyhow::Result<WithdrawOutcome> {
+        withdraw_ticket(LockedStepFile::ensure(self.step, &mut || {})?)
     }
 
     fn wait(&mut self) -> anyhow::Result<WaitOutcome> {

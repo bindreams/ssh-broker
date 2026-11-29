@@ -2,7 +2,7 @@
 //! report. The real Task Scheduler is measured by `tests/sshd_config_windows.rs`, which CI runs.
 use super::*;
 use crate::provision::sshd_config::LineKind;
-use crate::provision::sshd_task::{REPORT_END, write_lines};
+use crate::provision::sshd_task::{REPORT_END, WithdrawOutcome, write_lines};
 use crate::test_support::{FakeSshdTask, TaskLog};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -271,7 +271,58 @@ fn a_task_that_cannot_be_started_is_said_so_and_removed_and_says_no_step_line() 
              started: the task is disabled. Nothing of sshd's was changed; `ssh-broker elevate` works without it."
         ]
     );
-    assert_eq!(calls(&log), ["register", "run", "remove"]);
+    assert_eq!(
+        calls(&log),
+        ["register", "run", "withdraw", "remove"],
+        "the turn of a run the start may still have queued is withdrawn before anything is said"
+    );
+}
+
+/// A start that failed may still have queued the run, and that run took its turn before the withdrawal: it did the
+/// step, so the hand-over goes on as for a started run, and the start's error is not said.
+#[test]
+fn a_task_whose_start_failed_but_whose_run_took_its_turn_is_waited_for_and_its_report_said() {
+    let log = new_log();
+    let mut fake = FakeSshdTask::new(&log);
+    fake.run = Err("the RPC server is unavailable");
+    fake.withdraw = Ok(WithdrawOutcome::Taken);
+    fake.report = Ok(closed(&[(LineKind::Warning, "a warning")]));
+    let log = run(&mut fake);
+    assert_eq!(
+        *log.borrow(),
+        [
+            "task: register",
+            "task: run",
+            "task: withdraw",
+            &format!("said Out: {STEP_LINE}"),
+            "task: wait",
+            "task: report",
+            "said Err: a warning",
+            "task: remove",
+        ]
+    );
+}
+
+/// A start that failed and a turn that could not be withdrawn leave a run that may still do the step: it is said as
+/// a wait that failed, and the task is left registered.
+#[test]
+fn a_task_whose_start_failed_and_whose_turn_cannot_be_withdrawn_is_said_as_a_failed_wait() {
+    let log = new_log();
+    let mut fake = FakeSshdTask::new(&log);
+    fake.run = Err("the RPC server is unavailable");
+    fake.withdraw = Err("access denied");
+    let log = run(&mut fake);
+    assert_eq!(
+        said(&log),
+        [format!(
+            "Err: waiting for the task {TASK} failed (access denied); it may still run. Its report is {REPORT}. The \
+             next install waits for the task's run to end and then replaces the task. End and remove the task \
+             (`schtasks /End /TN {TASK}`, then `schtasks /Delete /TN {TASK} /F`, elevated) when it is not wanted; if \
+             the step has started meanwhile, ending it can leave sshd stopped. Check sshd at this PC: `sc query \
+             sshd`; start it with `net start sshd` if it is stopped."
+        )]
+    );
+    assert_eq!(calls(&log), ["register", "run", "withdraw"]);
 }
 
 /// What is said of a task that could not be removed: it runs nothing by itself, and the next install replaces it.
