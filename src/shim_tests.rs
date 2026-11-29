@@ -1050,18 +1050,20 @@ fn a_connection_that_ends_without_the_exit_status_after_the_agent_spoke_is_said_
             failed("protocol error: an undecodable DATA frame: unknown stream tag 9"),
         ),
         (
-            "the shim's own output broke",
+            "the shim's own output broke, or it refused the agent's frame",
             Err(PumpError::Sink(anyhow::anyhow!("stdout is closed"))),
             true,
             254,
-            String::new(),
+            "ssh-broker: the agent's answer could not be relayed (sink failed: stdout is closed); whether what it \
+             was running finished is not known\n"
+                .to_owned(),
         ),
         (
             "handed back",
             Ok(Outcome::HandedBack("why".into())),
             true,
             254,
-            String::new(),
+            "ssh-broker: the agent handed the request back, which it never does: why\n".to_owned(),
         ),
     ];
     for (name, outcome, heard, code, line) in cases {

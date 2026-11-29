@@ -44,7 +44,8 @@ fn the_agents_reply_goes_to_stderr_and_its_exit_code_is_ours() {
     assert_eq!(err, "desktop\r\n");
 }
 
-/// A logout is not answered `Serving`: an agent that does is a failure, and its text is not shown.
+/// A logout is not answered `Serving`: an agent that does is a failure, its text is not shown, and the line says
+/// why.
 #[test]
 fn a_reply_that_begins_with_the_answer_serving_is_a_failure() {
     let mut server_says = Vec::new();
@@ -52,7 +53,10 @@ fn a_reply_that_begins_with_the_answer_serving_is_a_failure() {
     server_says.extend(reply("bye\r\n", 0));
     let (code, err, _) = logout(server_says);
     assert_eq!(code, 254);
-    assert_eq!(err, "");
+    assert!(
+        err.starts_with("ssh-broker: the agent's answer could not be relayed (") && err.contains("Serving"),
+        "{err}"
+    );
 }
 
 /// A logout is never handed back: an agent that does fails it with 254, and the line says so and why.

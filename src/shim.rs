@@ -161,12 +161,13 @@ impl Pumped {
         }
     }
 
-    /// The client's exit code (see [`map_outcome`]), after a line on `stderr` when the connection ended without an
-    /// exit status: the agent closed it ([`text::agent_closed_without_exit_status`]), or the connection or the
-    /// protocol failed ([`text::agent_connection_failed`], with the error's whole chain). A [`PumpError::Sink`] and a
-    /// hand-back get no line; a `Sink` error is the client's own output failing or the sink refusing a frame the
-    /// agent sent (a `Serving` or a consent frame it does not take). A line that cannot be written leaves the code as
-    /// it is.
+    /// The client's exit code (see [`map_outcome`]), after a line on `stderr` for every end but the command's exit
+    /// status: the agent closed the connection ([`text::agent_closed_without_exit_status`]); the connection or the
+    /// protocol failed ([`text::agent_connection_failed`]); the sink failed ([`text::agent_answer_not_relayed`]: the
+    /// client's own output failing, or the sink refusing a frame the agent sent, such as a `Serving` or a consent frame
+    /// it does not take); or the agent handed back what only a session may be handed back
+    /// ([`text::request_handed_back`]; the clients of a session take a hand-back before they ask for a code). Errors
+    /// carry their whole chain. A line that cannot be written leaves the code as it is.
     ///
     /// For a connection that ended without a byte from the agent, the caller says [`text::agent_ended_unanswered`]
     /// instead ([`Pumped::no_answer`]).
@@ -174,7 +175,9 @@ impl Pumped {
         let line = match &self.outcome {
             Ok(Outcome::PeerClosed) => Some(text::agent_closed_without_exit_status().to_owned()),
             Err(e) if e.peer_gone() => Some(text::agent_connection_failed(&error_chain(e))),
-            _ => None,
+            Err(e) => Some(text::agent_answer_not_relayed(&error_chain(e))),
+            Ok(Outcome::HandedBack(cause)) => Some(text::request_handed_back(cause)),
+            Ok(Outcome::Exited(_)) => None,
         };
         if let Some(line) = line {
             let _ = writeln!(stderr, "{line}");
@@ -566,7 +569,7 @@ pub fn map_outcome(outcome: Result<Outcome, crate::relay::PumpError>) -> i32 {
         }
         // The callers that can run the session themselves take a hand-back before they ask for a code.
         Ok(Outcome::HandedBack(cause)) => {
-            tracing::error!("agent handed the session back, which this caller cannot run itself: {cause}");
+            tracing::error!("agent handed the session or request back, which this caller cannot run itself: {cause}");
             PROTOCOL_VIOLATION_CODE
         }
         Err(e) => {
