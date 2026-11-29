@@ -338,6 +338,42 @@ fn a_run_that_fails_holding_the_lock_keeps_its_error_with_its_generation_before_
     }
 }
 
+/// A run whose generation is not the ticket it read does nothing, so a failure after that read changes nothing: it
+/// keeps no error, and the error file still holds what the run of `install`'s own generation kept.
+#[test]
+fn a_run_that_fails_after_reading_another_generation_s_ticket_keeps_no_error() {
+    #[derive(PartialEq)]
+    enum At {
+        Gone,
+        Write,
+    }
+    for ticket in [Some(OTHER), None] {
+        for (at, cause) in [
+            (At::Gone, "the recorded process cannot be waited for"),
+            (At::Write, "disk full"),
+        ] {
+            let events = Events::default();
+            let result = take_turn(
+                || {
+                    let mut held = Held::of(&events, file(ticket, Some(earlier())));
+                    held.write = if at == At::Write { Err(cause) } else { Ok(()) };
+                    Ok(Some(held))
+                },
+                OURS,
+                || Ok(me()),
+                |_, _| if at == At::Gone { Err(fails(cause)) } else { Ok(()) },
+                || panic!("no step is run without the ticket"),
+            );
+            assert_eq!(format!("{:#}", result.unwrap_err()), cause, "{ticket:?}: {cause}");
+            let events = events.into_inner();
+            assert!(
+                !events.iter().any(|e| e.starts_with("keep error")),
+                "{ticket:?}: {cause}: {events:?}"
+            );
+        }
+    }
+}
+
 /// A run that cannot keep its error says both errors, for whoever reads its exit.
 #[test]
 fn a_run_that_cannot_keep_its_error_names_both() {

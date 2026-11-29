@@ -22,7 +22,8 @@ use super::step_file::{Generation, HeldStepFile, StepFile, StepProcess};
 ///
 /// Nobody reads the verb's output, so each failure from the moment it holds the lock is kept in the error file, with
 /// `generation`, before the lock is let go of; `install` reads it under the lock. A failure to take the lock is kept
-/// nowhere.
+/// nowhere, and neither is one after the run has read a ticket that is not `generation`: that run does nothing, and
+/// the file keeps the error of the run `install` waits for.
 pub fn take_turn<H: HeldStepFile>(
     lock: impl FnOnce() -> anyhow::Result<Option<H>>,
     generation: Generation,
@@ -33,13 +34,24 @@ pub fn take_turn<H: HeldStepFile>(
     let Some(mut held) = lock()? else {
         return Ok(());
     };
-    let result = turn(&mut held, generation, me, gone, step);
-    if let Err(e) = &result {
-        held.keep_error(&format!("{generation} {e:#}"))
-            .with_context(|| format!("keep the step's error ({e:#})"))?;
+    match turn(&mut held, generation, me, gone, step) {
+        Ok(()) => Ok(()),
+        Err(TurnError::Stale(e)) => Err(e),
+        Err(TurnError::Kept(e)) => {
+            held.keep_error(&format!("{generation} {e:#}"))
+                .with_context(|| format!("keep the step's error ({e:#})"))?;
+            drop(held);
+            Err(e)
+        }
     }
-    drop(held);
-    result
+}
+
+/// How a failed [`turn`] is told apart: whether its error is kept.
+enum TurnError {
+    /// Before the step file was read, or in the run whose generation is the ticket.
+    Kept(anyhow::Error),
+    /// In a run whose generation is not the ticket, which does nothing.
+    Stale(anyhow::Error),
 }
 
 /// [`take_turn`] once the lock is held.
@@ -49,19 +61,21 @@ fn turn(
     me: impl FnOnce() -> anyhow::Result<StepProcess>,
     gone: impl FnOnce(&StepProcess, &mut dyn FnMut()) -> anyhow::Result<()>,
     step: impl FnOnce() -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    let me = me()?;
-    let file = held.read()?;
-    if let Some(process) = &file.record {
-        gone(process, &mut || {})?;
-    }
+) -> Result<(), TurnError> {
+    let me = me().map_err(TurnError::Kept)?;
+    let file = held.read().map_err(TurnError::Kept)?;
     let ours = file.ticket == Some(generation);
+    let failed: fn(anyhow::Error) -> TurnError = if ours { TurnError::Kept } else { TurnError::Stale };
+    if let Some(process) = &file.record {
+        gone(process, &mut || {}).map_err(failed)?;
+    }
     held.write(&StepFile {
         ticket: if ours { None } else { file.ticket },
         record: Some(me),
-    })?;
+    })
+    .map_err(failed)?;
     if ours {
-        step()?;
+        step().map_err(failed)?;
     }
     Ok(())
 }

@@ -251,7 +251,8 @@ pub fn wait_for_earlier_sshd_run(waiting: &mut dyn FnMut()) -> anyhow::Result<()
 
 /// The verb's side, the run of `generation`: [`take_turn`] over the production step file, whose step is `step`,
 /// written to the production report ([`write_report`]). Its failure once it holds the step file's lock is kept in
-/// the error file `install` made, for `install` to quote. A run that cannot open or lock the step file keeps no error:
+/// the error file `install` made, for `install` to quote, unless the ticket it read is another generation's (it does
+/// nothing then). A run that cannot open or lock the step file keeps no error:
 /// it changed nothing of sshd's, `install`'s warning says so, and `install` run again starts a new run.
 pub fn run_sshd_step(generation: Generation, step: impl FnOnce(&mut dyn FnMut(LineKind, &str))) -> anyhow::Result<()> {
     run_sshd_step_in(&Layout::production(), generation, step)
