@@ -1131,6 +1131,23 @@ fn a_connection_that_ends_without_the_exit_status_after_the_agent_spoke_is_said_
     }
 }
 
+/// The line starts with a line break only after the agent has sent something, which may have left the terminal
+/// mid-line: before a byte it is the first thing on stderr.
+#[test]
+fn the_line_follows_a_line_break_only_after_the_agent_sent_something() {
+    let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    let line = format!(
+        "ssh-broker: the connection to the agent failed (transport read failed: {denied}); whether what it was \
+         running finished is not known\n"
+    );
+    for (heard, said) in [(false, line.clone()), (true, format!("\n{line}"))] {
+        let outcome = Err(PumpError::Transport(std::io::ErrorKind::PermissionDenied.into()));
+        let mut err = Vec::new();
+        assert_eq!(Pumped { outcome, heard }.finish(&mut err, None), 254, "heard: {heard}");
+        assert_eq!(String::from_utf8(err).unwrap(), said, "heard: {heard}");
+    }
+}
+
 /// A line that cannot be written does not change the exit code.
 #[test]
 fn a_broken_stderr_does_not_change_the_code_of_a_connection_that_ended() {

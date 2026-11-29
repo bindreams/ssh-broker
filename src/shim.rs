@@ -166,8 +166,8 @@ impl Pumped {
     /// cannot be written leaves the code as it is. Take a session's hand-back ([`Pumped::handed_back`]) before
     /// calling this, and an unanswered connection that is to be tried again.
     ///
-    /// `input_failure`: the client's own input failed with this and shut the connection down, so a close or a failed
-    /// read, which that shutdown gives, is named as the input's failure.
+    /// `input_failure`: the client's own input failed with this and shut the connection down, so a close, a failed
+    /// read or a cut frame, which that shutdown gives, is named as the input's failure.
     pub fn finish(self, stderr: &mut dyn Write, input_failure: Option<&anyhow::Error>) -> i32 {
         if self.no_answer() {
             let _ = writeln!(stderr, "{}", text::agent_ended_unanswered());
@@ -175,7 +175,7 @@ impl Pumped {
         }
         let line = match (&self.outcome, input_failure) {
             (Ok(Outcome::Exited(_)), _) => None,
-            (Ok(Outcome::PeerClosed) | Err(PumpError::Transport(_)), Some(failure)) => {
+            (Ok(Outcome::PeerClosed) | Err(PumpError::Transport(_) | PumpError::Protocol(_)), Some(failure)) => {
                 Some(text::session_input_failed(&format!("{failure:#}")))
             }
             (Ok(Outcome::PeerClosed), None) => Some(text::agent_closed_without_exit_status().to_owned()),
@@ -184,7 +184,8 @@ impl Pumped {
             (Ok(Outcome::HandedBack(cause)), _) => Some(text::request_handed_back(cause)),
         };
         if let Some(line) = line {
-            let _ = write!(stderr, "\n{line}\n");
+            let brk = if self.heard { "\n" } else { "" };
+            let _ = writeln!(stderr, "{brk}{line}");
         }
         map_outcome(self.outcome)
     }

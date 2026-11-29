@@ -1506,9 +1506,9 @@ fn a_session_with_a_terminal_whose_connection_ends_after_the_answer_says_why_aft
 }
 
 /// A session with a terminal whose input worker failed on its own shut the connection down itself, so an end of the
-/// pump that the shutdown gives (a close or a failed read) says nothing of the agent: the line names the input's
-/// failure, and the code is the pump's. An end the shutdown cannot give gets its own line; an exit status that came
-/// first is the code, with no line.
+/// pump that the shutdown gives (a close, a failed read, or a frame it cut) says nothing of the agent: the line names
+/// the input's failure, and the code is the pump's. An end the shutdown cannot give gets its own line; an exit status
+/// that came first is the code, with no line.
 #[test]
 fn a_session_whose_input_failed_says_so_and_not_that_the_agent_did() {
     use super::Interactive;
@@ -1516,7 +1516,6 @@ fn a_session_whose_input_failed_says_so_and_not_that_the_agent_did() {
     use crate::shim::Pumped;
     let input_line = "ssh-broker: the session's input failed (the console's input could not be read: the cause); \
                       whether what it was running finished is not known\n";
-    let protocol_line = failed_line("protocol error: stream truncated");
     let sink_line = "ssh-broker: the agent's answer could not be relayed (sink failed: stdout is closed); whether \
                      what it was running finished is not known\n";
     type End = fn() -> Result<Outcome, PumpError>;
@@ -1530,7 +1529,7 @@ fn a_session_whose_input_failed_says_so_and_not_that_the_agent_did() {
         (
             || Err(PumpError::Protocol(anyhow::anyhow!("stream truncated"))),
             254,
-            &protocol_line,
+            input_line,
         ),
         (
             || Err(PumpError::Sink(anyhow::anyhow!("stdout is closed"))),
@@ -1850,7 +1849,7 @@ fn a_withdrawal_of_another_question_leaves_the_open_one_open() {
 fn the_size_is_sent_before_the_answer_and_both_are_whole_frames() {
     for answer in [ConsentAnswer::Allow, ConsentAnswer::Refuse] {
         let mut wire = Vec::new();
-        send_outcome(&mut wire, Some(ConsentReply { id: 7, answer }), (100, 40)).unwrap();
+        send_outcome(&mut wire, Some(ConsentReply { id: 7, answer }), (100, 40), None).unwrap();
         let mut frames = FrameReader::new();
         frames.push(&wire);
         let first = frames.next_frame().unwrap().expect("the size");
@@ -1873,13 +1872,29 @@ fn the_size_is_sent_before_the_answer_and_both_are_whole_frames() {
 #[test]
 fn a_withdrawn_question_sends_the_size_and_no_answer() {
     let mut wire = Vec::new();
-    send_outcome(&mut wire, None, (100, 40)).unwrap();
+    send_outcome(&mut wire, None, (100, 40), None).unwrap();
     let mut frames = FrameReader::new();
     frames.push(&wire);
     let only = frames.next_frame().unwrap().expect("the size");
     assert_eq!(only.kind, FrameKind::Resize);
     assert_eq!(Resize::decode(&only.payload).unwrap(), Resize { cols: 100, rows: 40 });
     assert!(frames.next_frame().unwrap().is_none(), "nothing else was sent");
+}
+
+/// A question whose typed-ahead keys could not be relayed was never shown, and the connection is broken: nothing is
+/// sent for it, neither the size nor the answer, and the error is the relay's failure.
+#[test]
+fn a_question_the_relay_failed_before_sends_nothing() {
+    let mut wire = Vec::new();
+    let failure = send_outcome(
+        &mut wire,
+        reply(7, ConsentAnswer::Refuse),
+        (100, 40),
+        Some(anyhow::anyhow!("the relay's failure")),
+    )
+    .unwrap_err();
+    assert_eq!(format!("{failure:#}"), "the relay's failure");
+    assert!(wire.is_empty(), "sent {} bytes", wire.len());
 }
 
 /// What was typed ahead of a question could not be relayed: the worker ends with that write's failure, not with the

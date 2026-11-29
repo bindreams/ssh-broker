@@ -224,7 +224,7 @@ enum Interactive {
     /// The relay ran; see [`Pumped`].
     Pumped(Pumped),
     /// The relay ran, and its input worker failed on its own ([`InputEnd::Failed`]) and shut the connection down, so
-    /// a close or a failed read at the pump's end says nothing of the agent.
+    /// a close, a failed read or a cut frame at the pump's end says nothing of the agent.
     InputFailed(Pumped, anyhow::Error),
     /// There is no console to relay: fail open.
     NoConsole,
@@ -1224,32 +1224,35 @@ fn ask_person_on(
         tracing::warn!("the consent question could not be put on the console, so it is refused: {e}");
         ConsentAnswer::Refuse
     });
-    let sent = send_outcome(
+    send_outcome(
         &mut *relay.tx,
         consent.finish(request.id, answer),
         console_size(relay.stdout),
+        relay_failure,
     )
-    .map_err(|e| e.context("the consent question's outcome could not be sent"));
-    match relay_failure {
-        Some(e) => Err(e),
-        None => sent,
-    }
 }
 
 /// Send the console's size, and then the answer if there is one. The question's own resize records were taken from the
 /// console's queue, so the size the agent has may be stale; it is given before the answer, so that the command an
 /// `Allow` starts is started at the size the person has, and the session is repainted at it. A question the agent
 /// withdrew has no answer, and took the resize records all the same.
+///
+/// `relay_failure`: the records drained before the question could not be relayed, so the question was never shown
+/// and the connection is broken. Nothing is sent, and that failure is the error.
 fn send_outcome(
     tx: &mut impl std::io::Write,
     reply: Option<ConsentReply>,
     (cols, rows): (u16, u16),
+    relay_failure: Option<anyhow::Error>,
 ) -> anyhow::Result<()> {
-    write_frame(tx, FrameKind::Resize, &size_to_resize(cols, rows).encode())?;
-    match reply {
+    if let Some(e) = relay_failure {
+        return Err(e);
+    }
+    let sent = write_frame(tx, FrameKind::Resize, &size_to_resize(cols, rows).encode()).and_then(|()| match reply {
         Some(reply) => write_frame(tx, FrameKind::ConsentAnswer, &reply.encode()?),
         None => Ok(()),
-    }
+    });
+    sent.map_err(|e| e.context("the consent question's outcome could not be sent"))
 }
 
 /// Wake a parked `ReadConsoleInputW` by injecting one MENU record, which the console queues as it is written and
