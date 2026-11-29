@@ -80,17 +80,34 @@ pub fn end_and_remove_install_sshd_task() -> String {
     format!("(`schtasks /End /TN {INSTALL_SSHD_TASK}`, then `schtasks /Delete /TN {INSTALL_SSHD_TASK} /F`, elevated)")
 }
 
+/// What the Task Scheduler says of a registered task's runs: its `State`, and the `LastTaskResult` once no run is
+/// queued or running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunState {
+    /// A run was asked for and the service has not started it.
+    Queued,
+    /// A run has started and its process has not exited.
+    Running,
+    /// No run is queued or running; `last_result` is the exit code of the last one, or the service's code for why
+    /// it did not start (`0x80070002`: its exe is missing).
+    Ready { last_result: u32 },
+    /// The task is disabled, which says nothing of a run.
+    Disabled,
+    /// The service does not know.
+    Unknown,
+}
+
 /// How a wait for a run of the sshd step ended (see `sshd_task::wait_for_step`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitOutcome {
-    /// The run has ended: the step's recorded process is gone and its report is there.
+    /// The run has ended: the task reads ready and the report is there, or the task is not registered.
     Ended,
-    /// The step's recorded process is gone and there is no report: it ended before it created the report, and the
-    /// step runs only once the report is there, so nothing of sshd's was changed.
-    EndedWithoutReport,
-    /// For as long as the failure bound `bound` there was no record of the step's process. That proves nothing of
-    /// what the task does afterwards: it may still start the step.
-    NothingSeen { bound: std::time::Duration },
+    /// The task reads ready and there is no report: the run ended before it created the report, and the step runs
+    /// only once the report is there, so nothing of sshd's was changed. `last_result` is the task's last result.
+    EndedWithoutReport { last_result: u32 },
+    /// For as long as the failure bound `bound` the task read queued. That proves nothing of what the task does
+    /// afterwards: it may still start the step.
+    StillQueued { bound: std::time::Duration },
 }
 
 /// SYSTEM.

@@ -1,58 +1,72 @@
-//! provision::sshd_task::step_wait — the wait for a run of the sshd step, over what the machine shows.
+//! provision::sshd_task::step_wait — the wait for a run of the sshd step, over what the Task Scheduler says of the
+//! task.
 
 use std::time::{Duration, Instant};
 
-use super::record::StepProcess;
-use crate::provision::schtasks::WaitOutcome;
+use crate::provision::schtasks::{RunState, WaitOutcome};
 
-/// Return once the run of the sshd step has ended, or proved it never will run the step.
+/// Return once the task's run of the sshd step has ended, or has read queued for the failure bound.
 ///
-/// The verb records its process (its pid and creation time) before it creates the report, and the task's
-/// registration deletes both. Each look calls `recorded`:
+/// Each look calls `state`, the task's state (`None`: not registered). The service marks a run running before
+/// `Run` returns and before the run's process exists, and ready only once that process has exited (measured on
+/// Windows 10.0.26100, for a SYSTEM task):
 ///
-/// - a record: `gone` returns once the process it names is gone, and calls the function it is handed, before it
-///   waits, when the process runs; it is waited for with no bound. Then `reported` is called, once: a report is
-///   [`WaitOutcome::Ended`]; none means the process ended before it created the report, so it ran no step,
-///   [`WaitOutcome::EndedWithoutReport`]. The report is read only once the process is gone, so what it says is
-///   all the step will say;
-/// - no record: the Task Scheduler creates the run's process only after `Run` has returned, so this is looked at
-///   again after `pause`, the pause between two looks (its expiry proves nothing, so it is no bound). That is
-///   waiting for an external event that may never come: once looks have found no record for `bound`, counted from
-///   the first, the wait is [`WaitOutcome::NothingSeen`], which proves nothing of what the task does afterwards.
+/// - not registered: [`WaitOutcome::Ended`]. The `install` that registered the task removes it only once its run
+///   has ended;
+/// - ready: the run is over, and `reported` is called, once: a report is [`WaitOutcome::Ended`]; none means the run
+///   ended before it created the report, so it ran no step, [`WaitOutcome::EndedWithoutReport`] with the task's
+///   last result. The report is read only once the run is over, so what it says is all the step will say;
+/// - running: looked at again after `pause`, the pause between two looks (its expiry proves nothing, so it is no
+///   bound), with no bound;
+/// - queued: looked at again after `pause`. That is waiting for an external event that may never come: once looks
+///   have read queued for `bound`, counted from the first queued look since the run was last seen running, the
+///   wait is [`WaitOutcome::StillQueued`], which proves nothing of what the task does afterwards;
+/// - disabled or unknown: an error, since that does not say whether a run has ended.
 ///
-/// `waiting` is called once, on the first look that finds the run not ended.
+/// `waiting` is called once, on the first look that finds the run queued or running.
 pub fn wait_for_step(
     bound: Duration,
-    mut recorded: impl FnMut() -> anyhow::Result<Option<StepProcess>>,
-    gone: impl FnOnce(&StepProcess, &mut dyn FnMut()) -> anyhow::Result<()>,
+    mut state: impl FnMut() -> anyhow::Result<Option<RunState>>,
     reported: impl FnOnce() -> anyhow::Result<bool>,
     mut pause: impl FnMut(),
     waiting: &mut dyn FnMut(),
 ) -> anyhow::Result<WaitOutcome> {
     let mut said = false;
-    let mut say_waiting = || {
-        if !std::mem::replace(&mut said, true) {
-            waiting();
-        }
-    };
-    let mut nothing_since: Option<Instant> = None;
-    let process = loop {
-        if let Some(process) = recorded()? {
-            break process;
-        }
-        say_waiting();
-        let since = *nothing_since.get_or_insert_with(Instant::now);
-        if since.elapsed() >= bound {
-            return Ok(WaitOutcome::NothingSeen { bound });
+    let mut queued_since: Option<Instant> = None;
+    loop {
+        match state()? {
+            None => return Ok(WaitOutcome::Ended),
+            Some(RunState::Ready { last_result }) => {
+                return Ok(if reported()? {
+                    WaitOutcome::Ended
+                } else {
+                    WaitOutcome::EndedWithoutReport { last_result }
+                });
+            }
+            Some(RunState::Running) => {
+                queued_since = None;
+                if !std::mem::replace(&mut said, true) {
+                    waiting();
+                }
+            }
+            Some(RunState::Queued) => {
+                if !std::mem::replace(&mut said, true) {
+                    waiting();
+                }
+                let since = *queued_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= bound {
+                    return Ok(WaitOutcome::StillQueued { bound });
+                }
+            }
+            Some(RunState::Disabled) => {
+                anyhow::bail!("the task is disabled, which does not say whether a run of it has ended")
+            }
+            Some(RunState::Unknown) => {
+                anyhow::bail!("the task's state is unknown, which does not say whether a run of it has ended")
+            }
         }
         pause();
-    };
-    gone(&process, &mut say_waiting)?;
-    Ok(if reported()? {
-        WaitOutcome::Ended
-    } else {
-        WaitOutcome::EndedWithoutReport
-    })
+    }
 }
 
 #[cfg(test)]

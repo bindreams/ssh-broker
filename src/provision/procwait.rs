@@ -1,5 +1,4 @@
-//! provision::procwait — wait for processes to be gone: the agents of a stopped task, and the sshd step's process
-//! ([`wait_until_gone`]).
+//! provision::procwait — wait for the agent processes of a stopped task to be gone.
 //!
 //! `IRegisteredTask::Stop` ends a process with `TerminateProcess`, which returns before the
 //! process is gone: its image stays mapped and its handles stay open until teardown ends. Anything
@@ -36,9 +35,9 @@ use crate::winutil::{FileId, OwnedHandle};
 
 /// The failure bound of two external events that may never come. A stopped agent's exit: it is the kernel's to
 /// finish and nothing here can hurry it, so this bounds a process that never ends (a wedged driver), and the stop
-/// is reported as failed, naming it. A task's launch of the sshd step: the Task Scheduler starts it when it does,
-/// and the wait that has found no record of the step's process for this long says so, and that the step may still
-/// start. Neither expiry proves anything about the state.
+/// is reported as failed, naming it. A task's launch of the sshd step: the Task Scheduler starts a queued run when
+/// it does, and the wait that has read the task queued for this long says so, and that the step may still start.
+/// Neither expiry proves anything about the state.
 pub const EXIT_BOUND: Duration = Duration::from_secs(60);
 
 /// An open handle on a process, which stays the same process even if its PID is reused.
@@ -125,20 +124,6 @@ impl Process {
         // SAFETY: a live process handle with the right to terminate.
         unsafe { TerminateProcess(handle.0, 1) }.with_context(|| format!("end process {}", self.pid))
     }
-}
-
-/// Return once the process that has `pid` and was created at `started` is gone: at once if no process has `pid`,
-/// if the one that has it was created at another time (the pid was given to another process after it exited), or
-/// if it has exited; otherwise `running` is called and the process is waited for, with no bound.
-pub fn wait_until_gone(pid: u32, started: SystemTime, running: &mut dyn FnMut()) -> anyhow::Result<()> {
-    let Some(process) = Process::open(pid)? else {
-        return Ok(());
-    };
-    if process.started()? != started || has_exited(&process.handle) {
-        return Ok(());
-    }
-    running();
-    process.wait_for_exit()
 }
 
 /// Whether the process held by `handle` has ended. It can still be listed while some handle on it

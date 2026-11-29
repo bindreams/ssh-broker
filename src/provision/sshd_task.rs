@@ -19,14 +19,13 @@ use anyhow::Context;
 use super::sshd_config::LineKind;
 
 mod hand_over;
-pub mod record;
 mod step_wait;
 #[cfg(windows)]
 mod system;
 pub use hand_over::{HANDED_OVER_PREFIX, SshdTask, hand_over, step_line};
 pub use step_wait::wait_for_step;
 #[cfg(windows)]
-pub use system::{hand_over_sshd_step, record_this_process, report_path, wait_for_registered_sshd_step};
+pub use system::{hand_over_sshd_step, report_path, wait_for_registered_sshd_step};
 
 /// The last line of a report whose step ended; its absence means the step did not finish. [`render`] never
 /// produces it for a line of the step.
@@ -128,17 +127,12 @@ fn append(out: &mut impl std::io::Write, line: &str) -> std::io::Result<()> {
     out.flush()
 }
 
-/// The verb's side: write the record of this process with `record`, empty the report at `path`, then run `step`,
-/// whose every line is appended to the report and is in the file when `say` returns. When `step` has returned and
-/// every line was written, [`REPORT_END`] is appended: a report that is missing a line never closes. Without the
-/// record or without a report to write to nothing is run: `install` waits for the recorded process to be gone and
-/// then reads the report ([`wait_for_step`]), and the words of a step with no report would be lost.
-pub fn write_report(
-    path: &Path,
-    record: impl FnOnce() -> anyhow::Result<()>,
-    step: impl FnOnce(&mut dyn FnMut(LineKind, &str)),
-) -> anyhow::Result<()> {
-    record()?;
+/// The verb's side: empty the report at `path`, then run `step`, whose every line is appended to the report and
+/// is in the file when `say` returns. When `step` has returned and every line was written, [`REPORT_END`] is
+/// appended: a report that is missing a line never closes. Without a report to write to nothing is run: its
+/// words would be lost, and the `install` that waits for the task finds no report once the run has ended
+/// ([`wait_for_step`]), which it says changed nothing.
+pub fn write_report(path: &Path, step: impl FnOnce(&mut dyn FnMut(LineKind, &str))) -> anyhow::Result<()> {
     let mut file = std::fs::File::create(path).with_context(|| format!("empty the report {}", path.display()))?;
     write_lines(&mut file, step).with_context(|| format!("write the report {}", path.display()))
 }

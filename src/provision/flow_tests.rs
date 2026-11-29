@@ -1,4 +1,5 @@
 use super::*;
+use crate::provision::schtasks::RunState;
 use crate::provision::sshd_config::LineKind;
 use crate::provision::sshd_task::{REPORT_END, hand_over, render};
 use crate::test_support::{FakeSshdTask, Said, recording, silent};
@@ -131,11 +132,28 @@ fn an_earlier_sshd_step_is_said_once_and_waited_for() {
     );
 }
 
-/// An earlier run that ended before it created its report ran no step: it has ended, and install goes on.
+/// A task left registered that reads ready with no report (its `install` was ended between registering and
+/// starting it, or its run ended before it created the report) has no run to wait for: install goes on, and its
+/// own registration replaces the task.
 #[test]
-fn an_earlier_sshd_step_that_ended_without_its_report_lets_install_go_on() {
-    let (_, result) = wait_for_earlier(true, Ok(WaitOutcome::EndedWithoutReport));
-    result.unwrap();
+fn a_registered_task_that_reads_ready_with_no_report_lets_install_go_on() {
+    let mut said = Vec::new();
+    let mut looks = 0;
+    wait_for_earlier_sshd_step(&mut |_, line| said.push(line.to_owned()), |waiting| {
+        crate::provision::sshd_task::wait_for_step(
+            std::time::Duration::ZERO,
+            || {
+                looks += 1;
+                Ok(Some(RunState::Ready { last_result: 0x41303 }))
+            },
+            || Ok(false),
+            || panic!("a task that reads ready is not looked at again"),
+            waiting,
+        )
+    })
+    .unwrap();
+    assert_eq!(looks, 1);
+    assert!(said.is_empty(), "nothing is waited for: {said:?}");
 }
 
 #[test]
@@ -145,24 +163,24 @@ fn nothing_is_said_when_no_earlier_sshd_step_runs() {
     assert_eq!(events, ["look for the sshd step", "wait for the sshd step"]);
 }
 
-/// The expiry says what was seen, claims nothing of the task, and names the command that removes it: a task left
-/// registered with no record of its step's process stops every install until it is removed.
+/// The expiry says what was seen, claims nothing of the task, and names the commands that end and remove it:
+/// nothing goes on beside a run that may still start.
 #[test]
-fn an_earlier_sshd_step_with_no_record_of_its_process_for_the_bound_stops_install() {
+fn an_earlier_sshd_step_that_reads_queued_for_the_bound_stops_install() {
     let (_, result) = wait_for_earlier(
         true,
-        Ok(WaitOutcome::NothingSeen {
+        Ok(WaitOutcome::StillQueued {
             bound: std::time::Duration::from_secs(60),
         }),
     );
     let text = format!("{:#}", result.unwrap_err());
     assert_eq!(
         text,
-        "the task ssh-broker-install-sshd is registered, and for 60 s there was no record of the step's process, so \
-         install went no further. The task may still start the step and do it. End and remove the task (`schtasks \
-         /End /TN ssh-broker-install-sshd`, then `schtasks /Delete /TN ssh-broker-install-sshd /F`, elevated) when it \
-         is not wanted; if the step has started meanwhile, ending it can leave sshd stopped. Check sshd at this PC: \
-         `sc query sshd`; start it with `net start sshd` if it is stopped. Then run install again"
+        "the task ssh-broker-install-sshd is registered and read queued for 60 s, so install went no further. The \
+         task may still start the step and do it. End and remove the task (`schtasks /End /TN \
+         ssh-broker-install-sshd`, then `schtasks /Delete /TN ssh-broker-install-sshd /F`, elevated) when it is not \
+         wanted; if the step has started meanwhile, ending it can leave sshd stopped. Check sshd at this PC: `sc \
+         query sshd`; start it with `net start sshd` if it is stopped. Then run install again"
     );
 }
 

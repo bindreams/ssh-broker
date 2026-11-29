@@ -8,9 +8,6 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::time::Duration;
 use windows::Win32::Foundation::SCHED_E_SERVICE_NOT_RUNNING;
-use windows::Win32::System::TaskScheduler::{
-    TASK_STATE_DISABLED, TASK_STATE_QUEUED, TASK_STATE_READY, TASK_STATE_RUNNING,
-};
 
 /// A task with no trigger that runs a process forever as SYSTEM, so it can be started on demand
 /// and has a running instance to stop. SYSTEM so that it needs no logged-on user and shows no
@@ -31,15 +28,6 @@ const FOREVER_TASK_XML: &str = r#"<?xml version="1.0" encoding="UTF-16"?>
 /// What [`FOREVER_TASK_XML`] runs.
 fn forever_image() -> PathBuf {
     PathBuf::from(r"C:\Windows\System32\PING.EXE")
-}
-
-fn state_of(name: &str) -> i32 {
-    let _com = Com::init().unwrap();
-    let service = connect().unwrap();
-    let task = registered_task(&service, name)
-        .unwrap()
-        .expect("the task is registered");
-    unsafe { task.State() }.unwrap().0
 }
 
 /// Start `name` and return once its instance is visible as a process of `image`.
@@ -87,6 +75,12 @@ fn enabling_a_task_that_does_not_exist_is_not_an_error() {
 fn task_xml_is_none_for_a_task_that_does_not_exist() {
     let name = format!("ssh-broker-test-absent-{}", std::process::id());
     assert_eq!(task_xml(&name).unwrap(), None);
+}
+
+#[test]
+fn a_task_that_does_not_exist_has_no_state() {
+    let name = format!("ssh-broker-test-absent-{}", std::process::id());
+    assert_eq!(run_state(&name).unwrap(), None);
 }
 
 #[test]
@@ -323,9 +317,44 @@ fn an_instance_that_ended_while_it_was_listed_is_not_an_error() {
 fn stop_instances_succeeds_for_a_task_that_is_not_running() {
     let task = ThrowawayTask::new("stop-idle");
     task.register(FOREVER_TASK_XML);
-    assert_eq!(state_of(&task.0), TASK_STATE_READY.0, "control: nothing is running");
+    assert!(
+        matches!(run_state(&task.0).unwrap(), Some(RunState::Ready { .. })),
+        "control: nothing is running"
+    );
 
     stop_instances(&task.0, &forever_image()).unwrap();
+}
+
+// The state of a real task (Elevated, CI only) -----
+
+/// The wait for the sshd step rests on this order: the service marks a run running before `Run` returns, so the
+/// first look after `Run` never reads the ready state the task had before it.
+///
+/// Elevated (CI only).
+#[test]
+fn a_task_reads_running_as_soon_as_run_returns_and_disabled_once_stopped() {
+    let task = ThrowawayTask::new("state-running");
+    task.register(FOREVER_TASK_XML);
+    run_task(&task.0).unwrap();
+    assert_eq!(run_state(&task.0).unwrap(), Some(RunState::Running));
+    stop_instances(&task.0, &forever_image()).unwrap();
+    assert_eq!(run_state(&task.0).unwrap(), Some(RunState::Disabled));
+}
+
+/// A run whose exe is missing is over when `Run` returns: the task reads ready with the code that says why.
+///
+/// Elevated (CI only).
+#[test]
+fn a_task_whose_exe_is_missing_reads_ready_with_file_not_found_as_soon_as_run_returns() {
+    let task = ThrowawayTask::new("state-no-exe");
+    task.register(&FOREVER_TASK_XML.replace("PING.EXE", "ssh-broker-test-no-such.exe"));
+    run_task(&task.0).unwrap();
+    assert_eq!(
+        run_state(&task.0).unwrap(),
+        Some(RunState::Ready {
+            last_result: 0x8007_0002
+        })
+    );
 }
 
 /// Elevated (CI only).
@@ -335,10 +364,10 @@ fn stop_instances_returns_after_the_instance_process_has_exited_and_leaves_the_t
     task.register(FOREVER_TASK_XML);
     let image = forever_image();
     let processes = start_and_find(&task.0, &image);
-    let started = state_of(&task.0);
+    let started = run_state(&task.0).unwrap();
     assert!(
-        started == TASK_STATE_RUNNING.0 || started == TASK_STATE_QUEUED.0,
-        "control: the task was started (state {started})"
+        matches!(started, Some(RunState::Running | RunState::Queued)),
+        "control: the task was started ({started:?})"
     );
 
     stop_instances(&task.0, &image).unwrap();
@@ -346,8 +375,8 @@ fn stop_instances_returns_after_the_instance_process_has_exited_and_leaves_the_t
     // The wait inside `stop_instances` is the property: a zero bound only reads the state.
     wait_all_exited(&processes, Duration::ZERO).expect("the process had exited when stop_instances returned");
     assert_eq!(
-        state_of(&task.0),
-        TASK_STATE_DISABLED.0,
+        run_state(&task.0).unwrap(),
+        Some(RunState::Disabled),
         "left disabled so a logon cannot start an agent before the caller resumes it"
     );
 
@@ -359,7 +388,10 @@ fn stop_instances_returns_after_the_instance_process_has_exited_and_leaves_the_t
     );
 
     set_enabled(&task.0, true).unwrap();
-    assert_eq!(state_of(&task.0), TASK_STATE_READY.0, "resumed");
+    assert!(
+        matches!(run_state(&task.0).unwrap(), Some(RunState::Ready { .. })),
+        "resumed"
+    );
     let enabled_xml = task_xml(&task.0).unwrap().unwrap();
     assert!(
         !crate::provision::schtasks::xml_is_disabled(&enabled_xml),

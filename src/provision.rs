@@ -302,17 +302,12 @@ mod imp {
         )
     }
 
-    /// `install-sshd`: see [`super::install_sshd`]. The step never fails; what fails is the record of its process or
-    /// the report, and then nothing is run.
+    /// `install-sshd`: see [`super::install_sshd`]. The step never fails; what fails is the report.
     pub fn install_sshd() -> anyhow::Result<()> {
-        let layout = Layout::production();
-        sshd_task::write_report(
-            &layout.install_sshd_report_path(),
-            || sshd_task::record_this_process(&layout.install_sshd_record_path()),
-            |say| {
-                sshd_config::machine::configure_this_machine(say);
-            },
-        )
+        let report = Layout::production().install_sshd_report_path();
+        sshd_task::write_report(&report, |say| {
+            sshd_config::machine::configure_this_machine(say);
+        })
     }
 
     /// Append the install directory to the machine's `PATH`, so that a session finds `ssh-broker` by name.

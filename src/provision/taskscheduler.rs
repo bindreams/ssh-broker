@@ -24,13 +24,15 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::TaskScheduler::{
     IRegisteredTask, ITaskService, TASK_CREATE_OR_UPDATE, TASK_LOGON_PASSWORD, TASK_LOGON_SERVICE_ACCOUNT,
-    TASK_RUN_USE_SESSION_ID, TaskScheduler,
+    TASK_RUN_USE_SESSION_ID, TASK_STATE_DISABLED, TASK_STATE_QUEUED, TASK_STATE_READY, TASK_STATE_RUNNING,
+    TASK_STATE_UNKNOWN, TaskScheduler,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{BSTR, HRESULT, Interface};
 
 use super::password_variant::PasswordVariant;
 use super::procwait::{self, Process};
+use super::schtasks::RunState;
 use super::session_task::TaskState;
 use crate::password_entry::Password;
 
@@ -451,6 +453,30 @@ pub fn task_state(name: &str) -> anyhow::Result<Option<TaskState>> {
                 .with_context(|| format!("read the last result of the task {name}"))? as u32,
         }))
     }
+}
+
+/// What the service says of the runs of the task `name` (see [`RunState`]); `None` if there is no such task. The
+/// last result is read after the state, so a run started between the two reads can show in it.
+pub fn run_state(name: &str) -> anyhow::Result<Option<RunState>> {
+    let _com = Com::init()?;
+    let service = connect()?;
+    let Some(task) = registered_task(&service, name)? else {
+        return Ok(None);
+    };
+    // SAFETY: `task` is a live interface on this thread.
+    let state = unsafe { task.State() }.with_context(|| format!("read the state of the task {name}"))?;
+    Ok(Some(match state {
+        TASK_STATE_QUEUED => RunState::Queued,
+        TASK_STATE_RUNNING => RunState::Running,
+        TASK_STATE_READY => RunState::Ready {
+            // SAFETY: as above.
+            last_result: unsafe { task.LastTaskResult() }
+                .with_context(|| format!("read the last result of the task {name}"))? as u32,
+        },
+        TASK_STATE_DISABLED => RunState::Disabled,
+        TASK_STATE_UNKNOWN => RunState::Unknown,
+        other => anyhow::bail!("the task {name} reads the undocumented state {}", other.0),
+    }))
 }
 
 /// Start the task `name` now, without waiting for it.

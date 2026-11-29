@@ -41,11 +41,6 @@ impl Layout {
         self.base.join("install-sshd.log")
     }
 
-    /// The record of the sshd step's process, written before its report; see [`super::sshd_task::record`].
-    pub fn install_sshd_record_path(&self) -> PathBuf {
-        self.base.join("install-sshd.pid")
-    }
-
     /// The system layer of the shell configuration; see [`crate::shell`].
     pub fn system_config_path(&self) -> PathBuf {
         self.base.join("config.yaml")

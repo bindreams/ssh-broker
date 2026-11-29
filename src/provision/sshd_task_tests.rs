@@ -243,63 +243,13 @@ fn a_report_that_ends_with_the_closing_line_is_complete_and_the_closing_line_is_
 
 // the report file =====
 
-/// The record of the step's process for a test that is not about it.
-fn record_nothing() -> anyhow::Result<()> {
-    Ok(())
-}
-
-/// `install` waits for the process the record names and then reads the report once: the record is written before
-/// the report is created, so the process `install` waits for is the one that writes the report.
-#[test]
-fn the_verb_records_its_process_before_it_creates_the_report() {
-    let dir = std::env::temp_dir().join(format!("sb-report-record-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("install-sshd.log");
-    let events = std::cell::RefCell::new(Vec::new());
-
-    write_report(
-        &path,
-        || {
-            events
-                .borrow_mut()
-                .push(format!("recorded; report there: {}", path.exists()));
-            Ok(())
-        },
-        |say| {
-            events.borrow_mut().push("step".to_owned());
-            say(LineKind::Note, "restarting sshd");
-        },
-    )
-    .unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-
-    assert_eq!(events.into_inner(), ["recorded; report there: false", "step"]);
-}
-
-/// With no record `install` cannot tell when the process has ended, so nothing is made that it would wait for.
-#[test]
-fn a_process_that_cannot_be_recorded_is_an_error_and_neither_the_report_nor_the_step_is_made() {
-    let dir = std::env::temp_dir().join(format!("sb-report-no-record-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("install-sshd.log");
-    let mut ran = false;
-
-    let err = write_report(&path, || anyhow::bail!("access denied"), |_| ran = true).unwrap_err();
-    let report_made = path.exists();
-    let _ = std::fs::remove_dir_all(&dir);
-
-    assert_eq!(format!("{err:#}"), "access denied");
-    assert!(!ran, "the step does not run without the record");
-    assert!(!report_made, "no report is made without the record");
-}
-
 #[test]
 fn the_report_file_holds_notes_and_warnings_as_plain_lines() {
     let dir = std::env::temp_dir().join(format!("sb-report-plain-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("install-sshd.log");
 
-    write_report(&path, record_nothing, |say| {
+    write_report(&path, |say| {
         say(LineKind::Note, "restarting sshd");
         say(LineKind::Warning, "sshd is NOT running");
         say(LineKind::Note, "sshd restarted");
@@ -322,7 +272,7 @@ fn the_verb_writes_each_line_to_the_report_whole_before_it_goes_on() {
     std::fs::write(&path, "left from an earlier run\r\n").unwrap();
 
     let mut seen_by_a_reader = Vec::new();
-    write_report(&path, record_nothing, |say| {
+    write_report(&path, |say| {
         say(LineKind::Note, "first");
         seen_by_a_reader.push(std::fs::read_to_string(&path).unwrap());
         say(LineKind::Warning, "second");
@@ -345,7 +295,7 @@ fn the_closing_line_is_written_only_after_the_step_has_returned() {
     let path = dir.join("install-sshd.log");
 
     let mut inside = None;
-    write_report(&path, record_nothing, |say| {
+    write_report(&path, |say| {
         say(LineKind::Warning, "first");
         inside = Some(Report::parse(&std::fs::read_to_string(&path).unwrap()));
     })
@@ -478,7 +428,7 @@ fn a_report_that_cannot_be_written_is_an_error_and_the_step_does_not_run() {
         .join(format!("sb-no-such-dir-{}", std::process::id()))
         .join("install-sshd.log");
     let mut ran = false;
-    let err = write_report(&missing, record_nothing, |_| ran = true).unwrap_err();
+    let err = write_report(&missing, |_| ran = true).unwrap_err();
     assert!(
         !ran,
         "no report to write to, so nothing is run that nobody could read about"

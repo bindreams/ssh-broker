@@ -1,34 +1,19 @@
-//! Host tests for the wait for a run of the sshd step, over a script of what the machine shows: whether there is a
-//! record of the step's process, whether that process runs, and whether the report is there. The real record,
-//! process and report are reached by `tests/sshd_config_windows.rs`, which CI runs.
+//! Host tests for the wait for a run of the sshd step, over a script of what the Task Scheduler says of the task
+//! at each look and whether the report is there. The real task is reached by `tests/sshd_config_windows.rs`, which
+//! CI runs.
 use super::*;
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::time::UNIX_EPOCH;
 
 /// Longer than any test takes: a bound that does not expire.
 const NO_BOUND: Duration = Duration::from_secs(3600);
 
-/// The step's process the record names.
-const STEP: StepProcess = StepProcess {
-    pid: 4242,
-    started: UNIX_EPOCH,
-};
+/// `LastTaskResult` of a run whose action's exe is missing (`ERROR_FILE_NOT_FOUND`).
+const EXE_MISSING: u32 = 0x8007_0002;
 
-/// What the process the record names is when the wait looks at it.
-#[derive(Debug, Clone, Copy)]
-enum Process {
-    /// It runs; the wait for it returns when it has exited.
-    Running,
-    /// It has exited, or the pid names a process created at another time.
-    Gone,
-}
-
-/// What the machine shows: the looks at the record (`None`: no record) until one finds it, what the process it
-/// names is, and whether the report is there once that process is gone.
+/// What the task reads at each look (`None`: not registered), and whether the report is there when it is read.
 struct Script {
-    records: Vec<Option<StepProcess>>,
-    process: Process,
+    looks: Vec<Option<RunState>>,
     report: bool,
 }
 
@@ -36,32 +21,20 @@ struct Script {
 /// events are the calls, in order.
 fn run_wait(bound: Duration, script: Script, events: &RefCell<Vec<String>>) -> anyhow::Result<WaitOutcome> {
     let log = |e: &str| events.borrow_mut().push(e.to_owned());
-    let records = RefCell::new(VecDeque::from(script.records));
+    let looks = RefCell::new(VecDeque::from(script.looks));
     let outcome = wait_for_step(
         bound,
         || {
-            let record = records
-                .borrow_mut()
-                .pop_front()
-                .expect("the wait looked past the script");
-            log(if record.is_some() {
-                "record present"
-            } else {
-                "record absent"
+            let look = looks.borrow_mut().pop_front().expect("the wait looked past the script");
+            log(match look {
+                None => "not registered",
+                Some(RunState::Queued) => "queued",
+                Some(RunState::Running) => "running",
+                Some(RunState::Ready { .. }) => "ready",
+                Some(RunState::Disabled) => "disabled",
+                Some(RunState::Unknown) => "unknown",
             });
-            Ok(record)
-        },
-        |process, running| {
-            assert_eq!(*process, STEP, "the process waited for is the one the record names");
-            match script.process {
-                Process::Running => {
-                    log("process running");
-                    running();
-                    log("process exited");
-                }
-                Process::Gone => log("process gone"),
-            }
-            Ok(())
+            Ok(look)
         },
         || {
             log(if script.report {
@@ -75,148 +48,150 @@ fn run_wait(bound: Duration, script: Script, events: &RefCell<Vec<String>>) -> a
         &mut || log("waiting"),
     );
     assert!(
-        records.borrow().is_empty(),
+        looks.borrow().is_empty(),
         "the script was not read to its end: {:?}",
-        records.borrow()
+        looks.borrow()
     );
     outcome
 }
 
 #[test]
-fn a_step_that_has_not_started_then_runs_has_ended_once_its_process_has_exited_and_its_report_is_read_after() {
-    // The look right after the task was started finds no record: the Task Scheduler creates the run's process only
-    // after `Run` has returned.
+fn a_running_run_has_ended_once_the_task_reads_ready_and_its_report_is_read_after() {
     let events = RefCell::new(Vec::new());
     let script = Script {
-        records: vec![None, Some(STEP)],
-        process: Process::Running,
+        looks: vec![Some(RunState::Running), Some(RunState::Ready { last_result: 0 })],
         report: true,
     };
-    let outcome = run_wait(NO_BOUND, script, &events).unwrap();
-    assert_eq!(outcome, WaitOutcome::Ended);
+    assert_eq!(run_wait(NO_BOUND, script, &events).unwrap(), WaitOutcome::Ended);
     assert_eq!(
         events.into_inner(),
-        [
-            "record absent",
-            "waiting",
-            "pause",
-            "record present",
-            "process running",
-            "process exited",
-            "report present",
-        ]
+        ["running", "waiting", "pause", "ready", "report present"]
     );
 }
 
+/// The Task Scheduler marks the run running before `Run` returns, and ready only after its process has exited:
+/// a task that reads ready with no report right after `Run` (its exe is missing) has ended without it, at once.
 #[test]
-fn a_recorded_process_that_is_gone_with_its_report_there_is_the_end_and_nothing_is_waited_for() {
+fn a_task_that_reads_ready_with_no_report_right_after_run_has_ended_without_it_at_once() {
     let events = RefCell::new(Vec::new());
     let script = Script {
-        records: vec![Some(STEP)],
-        process: Process::Gone,
-        report: true,
-    };
-    let outcome = run_wait(Duration::ZERO, script, &events).unwrap();
-    assert_eq!(outcome, WaitOutcome::Ended);
-    assert_eq!(
-        events.into_inner(),
-        ["record present", "process gone", "report present"]
-    );
-}
-
-/// A process of the step that is gone with no report (it could not create it, or it was ended) has run and
-/// ended, and the step runs only once the report is there: the wait says so at once, not after the bound.
-#[test]
-fn a_recorded_process_that_is_gone_with_no_report_has_ended_without_one_at_once() {
-    let events = RefCell::new(Vec::new());
-    let script = Script {
-        records: vec![Some(STEP)],
-        process: Process::Running,
+        looks: vec![Some(RunState::Ready {
+            last_result: EXE_MISSING,
+        })],
         report: false,
     };
-    let outcome = run_wait(Duration::ZERO, script, &events).unwrap();
-    assert_eq!(outcome, WaitOutcome::EndedWithoutReport);
+    assert_eq!(
+        run_wait(Duration::ZERO, script, &events).unwrap(),
+        WaitOutcome::EndedWithoutReport {
+            last_result: EXE_MISSING
+        }
+    );
+    assert_eq!(events.into_inner(), ["ready", "report absent"]);
+}
+
+#[test]
+fn a_task_that_reads_ready_with_its_report_there_has_ended_and_nothing_is_waited_for() {
+    let events = RefCell::new(Vec::new());
+    let script = Script {
+        looks: vec![Some(RunState::Ready { last_result: 0 })],
+        report: true,
+    };
+    assert_eq!(run_wait(Duration::ZERO, script, &events).unwrap(), WaitOutcome::Ended);
+    assert_eq!(events.into_inner(), ["ready", "report present"]);
+}
+
+/// The `install` that registered the task removes it only once its run has ended.
+#[test]
+fn a_task_that_is_not_registered_has_no_run_to_wait_for() {
+    let events = RefCell::new(Vec::new());
+    let script = Script {
+        looks: vec![None],
+        report: false,
+    };
+    assert_eq!(run_wait(Duration::ZERO, script, &events).unwrap(), WaitOutcome::Ended);
+    assert_eq!(events.into_inner(), ["not registered"]);
+}
+
+#[test]
+fn a_task_that_reads_queued_for_the_whole_bound_is_still_queued_and_not_an_end() {
+    // With a zero bound the first queued look is past it. The expiry is the failure bound of an external event
+    // that may never come, and says nothing of what the task does afterwards.
+    let events = RefCell::new(Vec::new());
+    let script = Script {
+        looks: vec![Some(RunState::Queued)],
+        report: true,
+    };
+    assert_eq!(
+        run_wait(Duration::ZERO, script, &events).unwrap(),
+        WaitOutcome::StillQueued { bound: Duration::ZERO }
+    );
+    assert_eq!(
+        events.into_inner(),
+        ["queued", "waiting"],
+        "the report is not read while a run is queued"
+    );
+}
+
+#[test]
+fn a_queued_run_that_starts_is_waited_for_until_the_task_reads_ready() {
+    let events = RefCell::new(Vec::new());
+    let script = Script {
+        looks: vec![
+            Some(RunState::Queued),
+            Some(RunState::Running),
+            Some(RunState::Ready { last_result: 0 }),
+        ],
+        report: true,
+    };
+    assert_eq!(run_wait(NO_BOUND, script, &events).unwrap(), WaitOutcome::Ended);
     assert_eq!(
         events.into_inner(),
         [
-            "record present",
-            "process running",
+            "queued",
             "waiting",
-            "process exited",
-            "report absent"
+            "pause",
+            "running",
+            "pause",
+            "ready",
+            "report present"
         ]
     );
 }
 
 #[test]
-fn no_record_for_the_whole_bound_is_nothing_seen_and_not_an_end() {
-    // With a zero bound the first look that finds no record is past it. The expiry is the failure bound of an
-    // external event that may never come, and says nothing of what the task does afterwards.
+fn a_running_run_is_looked_at_again_with_no_bound_and_no_count_of_looks() {
+    // The bound is for a run that is never started, not for one that runs: a zero bound does not cut the wait.
     let events = RefCell::new(Vec::new());
-    let script = Script {
-        records: vec![None],
-        process: Process::Gone,
-        report: true,
-    };
-    let outcome = run_wait(Duration::ZERO, script, &events).unwrap();
-    assert_eq!(outcome, WaitOutcome::NothingSeen { bound: Duration::ZERO });
-    assert_eq!(
-        events.into_inner(),
-        ["record absent", "waiting"],
-        "neither the process nor the report is looked at without a record"
-    );
-}
-
-#[test]
-fn a_step_that_has_not_started_is_looked_at_again_with_no_count_of_looks() {
-    let events = RefCell::new(Vec::new());
-    let mut records = vec![None; 1000];
-    records.push(Some(STEP));
-    let script = Script {
-        records,
-        process: Process::Running,
-        report: true,
-    };
-    let outcome = run_wait(NO_BOUND, script, &events).unwrap();
-    assert_eq!(outcome, WaitOutcome::Ended);
+    let mut looks = vec![Some(RunState::Running); 1000];
+    looks.push(Some(RunState::Ready { last_result: 0 }));
+    let script = Script { looks, report: true };
+    assert_eq!(run_wait(Duration::ZERO, script, &events).unwrap(), WaitOutcome::Ended);
     let events = events.into_inner();
     assert_eq!(events.iter().filter(|e| *e == "pause").count(), 1000);
     assert_eq!(events.iter().filter(|e| *e == "waiting").count(), 1, "said once");
 }
 
+/// A disabled task, or one whose state the service does not know, does not say whether a run of it has ended.
 #[test]
-fn a_running_step_is_waited_for_with_no_bound_however_long_the_bound_is_past() {
-    // The bound is for a step that never launches, not for one that runs: a zero bound does not cut the wait for
-    // its process.
-    let events = RefCell::new(Vec::new());
-    let script = Script {
-        records: vec![Some(STEP)],
-        process: Process::Running,
-        report: true,
-    };
-    assert_eq!(run_wait(Duration::ZERO, script, &events).unwrap(), WaitOutcome::Ended);
+fn a_task_that_reads_disabled_or_unknown_is_an_error_and_never_an_end() {
+    for state in [RunState::Disabled, RunState::Unknown] {
+        let events = RefCell::new(Vec::new());
+        let script = Script {
+            looks: vec![Some(state)],
+            report: true,
+        };
+        let err = run_wait(NO_BOUND, script, &events).unwrap_err();
+        assert!(format!("{err:#}").contains("whether a run of it has ended"), "{err:#}");
+        assert_eq!(events.into_inner().len(), 1, "nothing but the look: {state:?}");
+    }
 }
 
 #[test]
-fn a_record_that_cannot_be_read_is_an_error_and_is_not_looked_past() {
+fn a_state_that_cannot_be_read_is_an_error_and_is_not_looked_past() {
     let result = wait_for_step(
         NO_BOUND,
         || anyhow::bail!("access denied"),
-        |_, _| panic!("no process is waited for without a record"),
-        || panic!("no report is read without a record"),
-        || panic!("nothing is paused for"),
-        &mut || {},
-    );
-    assert!(result.is_err());
-}
-
-#[test]
-fn a_wait_for_the_process_that_fails_is_an_error_and_the_report_is_not_read() {
-    let result = wait_for_step(
-        NO_BOUND,
-        || Ok(Some(STEP)),
-        |_, _| anyhow::bail!("open process 4242"),
-        || panic!("no report is read before the process is gone"),
+        || panic!("no report is read without the task's state"),
         || panic!("nothing is paused for"),
         &mut || {},
     );
@@ -227,8 +202,7 @@ fn a_wait_for_the_process_that_fails_is_an_error_and_the_report_is_not_read() {
 fn a_report_whose_presence_cannot_be_told_is_an_error_and_never_an_end() {
     let result = wait_for_step(
         NO_BOUND,
-        || Ok(Some(STEP)),
-        |_, _| Ok(()),
+        || Ok(Some(RunState::Ready { last_result: 0 })),
         || anyhow::bail!("access denied"),
         || panic!("nothing is paused for"),
         &mut || {},
