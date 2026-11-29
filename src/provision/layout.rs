@@ -41,10 +41,9 @@ impl Layout {
         self.base.join("install-sshd.log")
     }
 
-    /// The file whose lock the sshd step holds while it runs, from before it creates its report until it exits; see
-    /// [`super::sshd_task::write_report`]. Private to SYSTEM and Administrators, as the install lock is.
-    pub fn install_sshd_lock_path(&self) -> PathBuf {
-        self.base.join("install-sshd.lock")
+    /// The record of the sshd step's process, written before its report; see [`super::sshd_task::record`].
+    pub fn install_sshd_record_path(&self) -> PathBuf {
+        self.base.join("install-sshd.pid")
     }
 
     /// The system layer of the shell configuration; see [`crate::shell`].

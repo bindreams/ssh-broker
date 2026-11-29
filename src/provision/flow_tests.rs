@@ -106,18 +106,14 @@ fn agents_survive_a_failed_stop_in_the_sessions_the_start_is_told_to_leave_alone
 fn wait_for_earlier(found: bool, waited: anyhow::Result<WaitOutcome>) -> (Vec<String>, anyhow::Result<()>) {
     let events = RefCell::new(Vec::new());
     let log = |event: &str| events.borrow_mut().push(event.to_owned());
-    let result = wait_for_earlier_sshd_step(
-        &mut |stream, line| log(&format!("say {stream:?}: {line}")),
-        Path::new(REPORT),
-        |waiting| {
-            log("look for the sshd step");
-            if found {
-                waiting();
-            }
-            log("wait for the sshd step");
-            waited
-        },
-    );
+    let result = wait_for_earlier_sshd_step(&mut |stream, line| log(&format!("say {stream:?}: {line}")), |waiting| {
+        log("look for the sshd step");
+        if found {
+            waiting();
+        }
+        log("wait for the sshd step");
+        waited
+    });
     (events.into_inner(), result)
 }
 
@@ -150,9 +146,9 @@ fn nothing_is_said_when_no_earlier_sshd_step_runs() {
 }
 
 /// The expiry says what was seen, claims nothing of the task, and names the command that removes it: a task left
-/// registered with no report stops every install until it is removed.
+/// registered with no record of its step's process stops every install until it is removed.
 #[test]
-fn an_earlier_sshd_step_with_no_report_and_no_process_for_the_bound_stops_install() {
+fn an_earlier_sshd_step_with_no_record_of_its_process_for_the_bound_stops_install() {
     let (_, result) = wait_for_earlier(
         true,
         Ok(WaitOutcome::NothingSeen {
@@ -162,14 +158,11 @@ fn an_earlier_sshd_step_with_no_report_and_no_process_for_the_bound_stops_instal
     let text = format!("{:#}", result.unwrap_err());
     assert_eq!(
         text,
-        format!(
-            "the task ssh-broker-install-sshd is registered, and for 60 s there was no report at {REPORT} and the \
-             step's lock was never held, so install went no further. The task may still start the step and do it. End and \
-             remove the task (`schtasks /End /TN ssh-broker-install-sshd`, then `schtasks /Delete /TN \
-             ssh-broker-install-sshd /F`, elevated) when it is not wanted; if the step has started meanwhile, ending \
-             it can leave sshd stopped. Check sshd at this PC: `sc query sshd`; start it with `net start sshd` if it \
-             is stopped. Then run install again"
-        )
+        "the task ssh-broker-install-sshd is registered, and for 60 s there was no record of the step's process, so \
+         install went no further. The task may still start the step and do it. End and remove the task (`schtasks \
+         /End /TN ssh-broker-install-sshd`, then `schtasks /Delete /TN ssh-broker-install-sshd /F`, elevated) when it \
+         is not wanted; if the step has started meanwhile, ending it can leave sshd stopped. Check sshd at this PC: \
+         `sc query sshd`; start it with `net start sshd` if it is stopped. Then run install again"
     );
 }
 
@@ -909,7 +902,7 @@ fn what_a_troubled_install_says() -> Said {
                 waiting();
                 Ok(())
             })?;
-            wait_for_earlier_sshd_step(say, Path::new(REPORT), |waiting| {
+            wait_for_earlier_sshd_step(say, |waiting| {
                 waiting();
                 Ok(WaitOutcome::Ended)
             })?;

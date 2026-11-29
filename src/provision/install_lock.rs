@@ -4,9 +4,6 @@
 //! two can be run at once; an `auto-login` command that registers a task, or deletes one, in the
 //! middle of an `install` would have it stop or start a session that command is changing. The lock
 //! is held for the whole run of each; the system releases it with its process.
-//!
-//! The sshd step's lock is one of these on a file of its own ([`super::layout::Layout::install_sshd_lock_path`]):
-//! the verb holds it while it runs, and `install` waits for it (see [`super::sshd_task::wait_for_step`]).
 
 use std::path::Path;
 

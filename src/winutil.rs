@@ -320,6 +320,16 @@ pub fn start_error_of_create(
     }
 }
 
+/// A `FILETIME` (100 ns ticks since 1601) as a `SystemTime`; a time before 1970 is an error.
+pub fn system_time(filetime: windows::Win32::Foundation::FILETIME) -> anyhow::Result<std::time::SystemTime> {
+    const TICKS_AT_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
+    const TICKS_PER_SECOND: u64 = 10_000_000;
+    let ticks = (u64::from(filetime.dwHighDateTime) << 32) | u64::from(filetime.dwLowDateTime);
+    let since = ticks.checked_sub(TICKS_AT_UNIX_EPOCH).context("a time before 1970")?;
+    Ok(std::time::UNIX_EPOCH
+        + std::time::Duration::new(since / TICKS_PER_SECOND, (since % TICKS_PER_SECOND) as u32 * 100))
+}
+
 /// The Win32 error code an HRESULT carries: the low word of one `HRESULT_FROM_WIN32` made (severity bit and
 /// facility 7); `None` for any other HRESULT.
 pub fn win32_code(hresult: windows::core::HRESULT) -> Option<u32> {

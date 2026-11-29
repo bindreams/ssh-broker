@@ -10,8 +10,8 @@ use crate::provision::{Say, Stream};
 
 /// What the hand-over needs of the Task Scheduler and the report.
 pub trait SshdTask {
-    /// Register the task, replacing a copy an earlier `install` left behind, and clear the report of an earlier
-    /// run.
+    /// Register the task, replacing a copy an earlier `install` left behind, and clear the record of the step's
+    /// process and the report of an earlier run.
     fn register(&mut self) -> anyhow::Result<()>;
     /// Start the task and return without waiting for it.
     fn run(&mut self) -> anyhow::Result<()>;
@@ -84,12 +84,11 @@ pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut S
         }
         Ok(WaitOutcome::NothingSeen { bound }) => {
             warn(&format!(
-                "the task {INSTALL_SSHD_TASK} was started, and for {} s there was no report at {} and the step's \
-                 lock was never held; the task may still start the step and do it, and nothing is known of what it does. \
+                "the task {INSTALL_SSHD_TASK} was started, and for {} s there was no record of the step's process; \
+                 the task may still start the step and do it, and nothing is known of what it does. \
                  {BLOCKS_THE_NEXT_INSTALL} End and remove the task {} when it is not wanted; if the step has started \
                  meanwhile, ending it can leave sshd stopped. {CHECK_SSHD}",
                 bound.as_secs(),
-                report.display(),
                 end_and_remove_install_sshd_task()
             ));
             return;
@@ -140,10 +139,10 @@ pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut S
     remove(task, say);
 }
 
-/// What a task left registered with no report costs: the next `install` waits for it, under the failure bound, and
-/// stops when nothing of the step shows (see `flow::wait_for_earlier_sshd_step`).
-const BLOCKS_THE_NEXT_INSTALL: &str =
-    "While the task is registered and its report is not there, the next install stops at its wait for it.";
+/// What a task left registered with no record of its step's process costs: the next `install` waits for it, under
+/// the failure bound, and stops when no record shows (see `flow::wait_for_earlier_sshd_step`).
+const BLOCKS_THE_NEXT_INSTALL: &str = "While the task is registered and there is no record of its step's process, the \
+     next install stops at its wait for it.";
 
 /// The warning of a step that did not change sshd, `why` being what happened to the task.
 fn not_set_up(why: &str) -> String {
@@ -160,8 +159,8 @@ fn remove(task: &mut dyn SshdTask, say: &mut Say<'_>) {
             Stream::Err,
             &format!(
                 "the task {INSTALL_SSHD_TASK} could not be removed ({e:#}); it has no trigger and runs nothing by \
-                 itself. While it is registered and its report is not there, the next install stops at its wait for \
-                 it: remove it with `schtasks /Delete /TN {INSTALL_SSHD_TASK} /F`, elevated"
+                 itself. While it is registered and there is no record of its step's process, the next install stops \
+                 at its wait for it: remove it with `schtasks /Delete /TN {INSTALL_SSHD_TASK} /F`, elevated"
             ),
         );
     }

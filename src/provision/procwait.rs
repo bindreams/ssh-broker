@@ -1,4 +1,5 @@
-//! provision::procwait — wait for the agent processes of a stopped task to be gone.
+//! provision::procwait — wait for processes to be gone: the agents of a stopped task, and the sshd step's process
+//! ([`wait_until_gone`]).
 //!
 //! `IRegisteredTask::Stop` ends a process with `TerminateProcess`, which returns before the
 //! process is gone: its image stays mapped and its handles stay open until teardown ends. Anything
@@ -8,7 +9,7 @@
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
 use windows::Wdk::System::SystemServices::PROCESS_EXTENDED_BASIC_INFORMATION;
@@ -16,15 +17,15 @@ use windows::Wdk::System::Threading::{
     NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation, ProcessImageFileNameWin32,
 };
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, HANDLE, NTSTATUS, STATUS_PROCESS_IS_TERMINATING, STILL_ACTIVE,
-    UNICODE_STRING, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, NTSTATUS, STATUS_PROCESS_IS_TERMINATING,
+    STILL_ACTIVE, UNICODE_STRING, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
 use windows::core::{HRESULT, PWSTR};
@@ -36,8 +37,8 @@ use crate::winutil::{FileId, OwnedHandle};
 /// The failure bound of two external events that may never come. A stopped agent's exit: it is the kernel's to
 /// finish and nothing here can hurry it, so this bounds a process that never ends (a wedged driver), and the stop
 /// is reported as failed, naming it. A task's launch of the sshd step: the Task Scheduler starts it when it does,
-/// and the wait that has seen neither the step's report nor its process holding the step's lock for this long says
-/// so, and that the step may still start. Neither expiry proves anything about the state.
+/// and the wait that has found no record of the step's process for this long says so, and that the step may still
+/// start. Neither expiry proves anything about the state.
 pub const EXIT_BOUND: Duration = Duration::from_secs(60);
 
 /// An open handle on a process, which stays the same process even if its PID is reused.
@@ -71,6 +72,20 @@ impl Process {
             std::io::Error::last_os_error()
         );
         Ok(())
+    }
+
+    /// When the process was created; with its pid, it names the process for as long as the machine runs.
+    pub fn started(&self) -> anyhow::Result<SystemTime> {
+        let (mut created, mut exited, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        // SAFETY: the handle is open with the right to query for the life of `self`; the out-pointers are locals.
+        unsafe { GetProcessTimes(self.handle.0, &mut created, &mut exited, &mut kernel, &mut user) }
+            .with_context(|| format!("read when process {} was created", self.pid))?;
+        crate::winutil::system_time(created)
     }
 
     /// The exit code of the process once it has exited; `Err` while it runs, and when the code cannot be read.
@@ -110,6 +125,20 @@ impl Process {
         // SAFETY: a live process handle with the right to terminate.
         unsafe { TerminateProcess(handle.0, 1) }.with_context(|| format!("end process {}", self.pid))
     }
+}
+
+/// Return once the process that has `pid` and was created at `started` is gone: at once if no process has `pid`,
+/// if the one that has it was created at another time (the pid was given to another process after it exited), or
+/// if it has exited; otherwise `running` is called and the process is waited for, with no bound.
+pub fn wait_until_gone(pid: u32, started: SystemTime, running: &mut dyn FnMut()) -> anyhow::Result<()> {
+    let Some(process) = Process::open(pid)? else {
+        return Ok(());
+    };
+    if process.started()? != started || has_exited(&process.handle) {
+        return Ok(());
+    }
+    running();
+    process.wait_for_exit()
 }
 
 /// Whether the process held by `handle` has ended. It can still be listed while some handle on it

@@ -87,6 +87,48 @@ fn a_wait_with_no_bound_returns_when_the_process_has_exited() {
     );
 }
 
+// a recorded process -----
+
+#[test]
+fn a_recorded_process_that_runs_is_said_to_run_and_waited_for_until_it_has_exited() {
+    let mut child = child_until_stdin_closes();
+    let started = Process::open(child.id()).unwrap().unwrap().started().unwrap();
+    // The child exits only once `running` has closed its stdin: a wait that did not call it would never return.
+    let mut stdin = child.stdin.take();
+    wait_until_gone(child.id(), started, &mut || drop(stdin.take())).unwrap();
+    assert!(
+        child.try_wait().unwrap().is_some(),
+        "the process had exited when the wait returned"
+    );
+}
+
+/// The pid of a process that has exited can be given to another; the creation time tells them apart.
+#[test]
+fn a_recorded_pid_that_names_a_process_created_at_another_time_is_gone_at_once() {
+    let mut child = child_until_stdin_closes();
+    let started = Process::open(child.id()).unwrap().unwrap().started().unwrap();
+    for other in [started + Duration::from_nanos(100), started - Duration::from_nanos(100)] {
+        wait_until_gone(child.id(), other, &mut || panic!("another process is not waited for")).unwrap();
+    }
+    assert!(child.try_wait().unwrap().is_none(), "the child still runs");
+    end(child);
+}
+
+#[test]
+fn a_recorded_pid_that_names_no_process_is_gone_at_once() {
+    wait_until_gone(u32::MAX - 1, std::time::UNIX_EPOCH, &mut || panic!("nothing runs")).unwrap();
+}
+
+#[test]
+fn a_recorded_process_that_has_exited_and_is_still_held_is_gone_and_not_said_to_run() {
+    let mut child = child_exiting_with(0);
+    let process = Process::open(child.id()).unwrap().unwrap();
+    process.wait_for_exit().unwrap();
+    let started = process.started().unwrap();
+    wait_until_gone(child.id(), started, &mut || panic!("an exited process does not run")).unwrap();
+    child.wait().unwrap();
+}
+
 /// A `cmd.exe` that exits with `code` at once.
 fn child_exiting_with(code: u32) -> Child {
     Command::new(cmd_exe())

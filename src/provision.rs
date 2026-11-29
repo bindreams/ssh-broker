@@ -248,11 +248,7 @@ mod imp {
                 })?;
                 // An earlier `install`'s sshd step is the rest of its run, and outlives its process: it is waited
                 // for before this run touches anything.
-                flow::wait_for_earlier_sshd_step(
-                    say,
-                    &layout.install_sshd_report_path(),
-                    sshd_task::wait_for_registered_sshd_step,
-                )?;
+                flow::wait_for_earlier_sshd_step(say, sshd_task::wait_for_registered_sshd_step)?;
                 let exe = flow::run(
                     say,
                     || {
@@ -306,13 +302,13 @@ mod imp {
         )
     }
 
-    /// `install-sshd`: see [`super::install_sshd`]. The step never fails; what fails is the step's lock or the
-    /// report, and then nothing is run.
+    /// `install-sshd`: see [`super::install_sshd`]. The step never fails; what fails is the record of its process or
+    /// the report, and then nothing is run.
     pub fn install_sshd() -> anyhow::Result<()> {
         let layout = Layout::production();
         sshd_task::write_report(
             &layout.install_sshd_report_path(),
-            || install_lock::acquire(&layout.install_sshd_lock_path(), || {}),
+            || sshd_task::record_this_process(&layout.install_sshd_record_path()),
             |say| {
                 sshd_config::machine::configure_this_machine(say);
             },
