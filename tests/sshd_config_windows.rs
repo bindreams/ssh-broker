@@ -265,6 +265,10 @@ fn install_s_sshd_step_adds_the_drop_in_and_the_include_above_the_first_match_an
         None,
         "install made the error file private to SYSTEM and Administrators"
     );
+    assert!(
+        !stderr.contains("the step's error"),
+        "a run that worked keeps no error:\n{stderr}"
+    );
     // `Install::capture` found no install directory, so the error file is the empty one this install made.
     assert_eq!(
         std::fs::read_to_string(step_error_path()).unwrap(),

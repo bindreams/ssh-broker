@@ -52,16 +52,28 @@ pub struct FakeSshdTask {
     pub log: TaskLog,
     pub register: Result<crate::provision::sshd_task::step_file::Generation, &'static str>,
     pub run: Result<(), &'static str>,
-    pub withdraw: Result<crate::provision::sshd_task::WithdrawOutcome, &'static str>,
+    /// A failure is as [`wait`](FakeSshdTask::wait)'s.
+    pub withdraw: Result<crate::provision::sshd_task::WithdrawOutcome, FakeWaitFailure>,
     /// The withdrawal finds the step file's lock held, and waits for it (logged as `withdraw waited`).
     pub withdraw_waits: bool,
-    /// A failure is the cause and, when the wait failed holding the lock, what the run kept (`None`: it never held it).
-    pub wait: Result<
-        crate::provision::sshd_task::WaitOutcome,
-        (&'static str, Option<crate::provision::sshd_task::KeptError>),
-    >,
+    pub wait: Result<crate::provision::sshd_task::WaitOutcome, FakeWaitFailure>,
     pub report: Result<String, &'static str>,
     pub remove: Result<(), &'static str>,
+}
+
+/// A failed withdrawal or wait of [`FakeSshdTask`]: the cause and, when it failed holding the lock, what the run kept
+/// (`None`: it never held it).
+pub type FakeWaitFailure = (&'static str, Option<crate::provision::sshd_task::KeptError>);
+
+/// The failure `failure` states, as the task's withdrawal or wait returns it.
+fn wait_error(failure: FakeWaitFailure) -> crate::provision::sshd_task::WaitError {
+    use crate::provision::sshd_task::WaitError;
+    let (cause, error) = failure;
+    let cause = anyhow::anyhow!("{cause}");
+    match error {
+        None => WaitError::Lock(cause),
+        Some(error) => WaitError::Held { cause, error },
+    }
 }
 
 /// The generation [`FakeSshdTask::register`] answers by default, which its withdrawal and wait are handed back.
@@ -116,9 +128,10 @@ impl crate::provision::sshd_task::SshdTask for FakeSshdTask {
         &mut self,
         generation: crate::provision::sshd_task::step_file::Generation,
         on_wait: &mut dyn FnMut(),
-    ) -> anyhow::Result<crate::provision::sshd_task::WithdrawOutcome> {
+    ) -> Result<crate::provision::sshd_task::WithdrawOutcome, crate::provision::sshd_task::WaitError> {
         self.handed(generation);
-        let answer = self.call("withdraw", &self.withdraw);
+        self.log.borrow_mut().push("task: withdraw".to_owned());
+        let answer = self.withdraw.clone().map_err(wait_error);
         if self.withdraw_waits {
             on_wait();
             self.log.borrow_mut().push("task: withdraw waited".to_owned());
@@ -129,16 +142,9 @@ impl crate::provision::sshd_task::SshdTask for FakeSshdTask {
         &mut self,
         generation: crate::provision::sshd_task::step_file::Generation,
     ) -> Result<crate::provision::sshd_task::WaitOutcome, crate::provision::sshd_task::WaitError> {
-        use crate::provision::sshd_task::WaitError;
         self.handed(generation);
         self.log.borrow_mut().push("task: wait".to_owned());
-        self.wait.clone().map_err(|(cause, error)| {
-            let cause = anyhow::anyhow!("{cause}");
-            match error {
-                None => WaitError::Lock(cause),
-                Some(error) => WaitError::Held { cause, error },
-            }
-        })
+        self.wait.clone().map_err(wait_error)
     }
     fn report(&mut self) -> anyhow::Result<String> {
         self.call("report", &self.report)

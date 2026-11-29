@@ -470,8 +470,52 @@ fn a_ticket_a_run_has_taken_is_not_withdrawn() {
 fn a_withdrawal_that_finds_neither_ticket_nor_record_is_an_error() {
     let events = Events::default();
     let result = withdraw_ticket(Held::of(&events, file(None, None)), OURS);
-    assert!(result.is_err(), "{result:?}");
-    assert_eq!(events.into_inner(), ["read", "unlock"], "nothing is written");
+    assert!(matches!(result, Err(WaitError::Held { .. })), "{result:?}");
+    assert_eq!(
+        events.into_inner(),
+        ["read", "read error", "unlock"],
+        "nothing is written"
+    );
+}
+
+/// A withdrawal that fails holding the lock reads, in that hold, the error the run of its generation kept, and its
+/// failure carries it: `install` quotes it after saying the task may still run. Each row is where it fails.
+#[test]
+fn a_withdrawal_that_fails_holding_the_lock_carries_the_error_the_run_of_its_generation_kept() {
+    #[derive(PartialEq)]
+    enum At {
+        Read,
+        Taken,
+        Write,
+    }
+    let rows = [
+        (At::Read, file(Some(OURS), Some(earlier())), "access denied"),
+        (
+            At::Taken,
+            file(None, None),
+            "the step file holds neither the ticket this install wrote nor the record of a run that took it",
+        ),
+        (At::Write, file(Some(OURS), Some(earlier())), "disk full"),
+    ];
+    for (at, content, cause) in rows {
+        let events = Events::default();
+        let mut held = Held::of(&events, content);
+        held.kept = Ok(Some(format!("{OURS} the report cannot be created").leak()));
+        held.read = if at == At::Read { Err(cause) } else { Ok(()) };
+        held.write = if at == At::Write { Err(cause) } else { Ok(()) };
+        let result = withdraw_ticket(held, OURS);
+        let Err(WaitError::Held { cause: e, error }) = result else {
+            panic!("{cause}: {result:?}");
+        };
+        assert_eq!(format!("{e:#}"), cause);
+        assert_eq!(quoted_of(&error), Some("the report cannot be created"), "{cause}");
+        let events = events.into_inner();
+        assert_eq!(
+            events.iter().rev().nth(1).map(String::as_str),
+            Some("read error"),
+            "{cause}: {events:?}"
+        );
+    }
 }
 
 // install's own wait =====
@@ -646,12 +690,13 @@ fn each_end_of_the_wait_carries_the_error_the_run_of_its_generation_kept() {
 
 /// What the error file holds is quoted only when it is the run of this generation's: an earlier run's error, the
 /// empty file `install` makes, no file, a text that is no kept error, and the generation of a write cut short before
-/// the space after it are none.
+/// or after the space after it are none.
 #[test]
 fn an_error_that_is_not_the_run_of_this_generation_s_is_not_carried() {
     let other = format!("{OTHER} an earlier run's error");
     let ours = OURS.to_string();
-    let cut_short = [Some(ours.as_str()), Some(&ours[..10])];
+    let ours_and_space = format!("{OURS} ");
+    let cut_short = [Some(ours.as_str()), Some(&ours[..10]), Some(ours_and_space.as_str())];
     let not_kept = [Some(other.as_str()), Some(""), None, Some("an earlier run's error")];
     for kept in not_kept.into_iter().chain(cut_short) {
         let events = Events::default();

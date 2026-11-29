@@ -99,11 +99,15 @@ fn install_s_withdrawal_and_wait_find_a_step_file_that_is_gone_an_error_and_make
         step: &step,
         error: &error,
     };
-    let withdrawn = task.withdraw(OURS, &mut || panic!("nothing holds the lock")).map(drop);
-    let waited = task.wait(OURS).map(drop).map_err(|e| match e {
+    let no_lock = |e: WaitError| match e {
         WaitError::Lock(e) => e,
-        held => panic!("the wait held no lock: {held:?}"),
-    });
+        held => panic!("nothing held the lock: {held:?}"),
+    };
+    let withdrawn = task
+        .withdraw(OURS, &mut || panic!("nothing holds the lock"))
+        .map(drop)
+        .map_err(no_lock);
+    let waited = task.wait(OURS).map(drop).map_err(no_lock);
     for result in [withdrawn, waited] {
         let err = format!("{:#}", result.unwrap_err());
         assert!(err.contains(&format!("{} is not there", step.display())), "{err}");

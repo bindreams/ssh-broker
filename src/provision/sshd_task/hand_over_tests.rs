@@ -310,18 +310,35 @@ fn a_task_whose_start_failed_and_whose_turn_cannot_be_withdrawn_names_both_error
     let log = new_log();
     let mut fake = FakeSshdTask::new(&log);
     fake.run = Err("the RPC server is unavailable");
-    fake.withdraw = Err("access denied");
+    fake.withdraw = Err(("access denied", None));
+    let log = run(&mut fake);
+    assert_eq!(said(&log), [not_withdrawn_said()]);
+    assert_eq!(calls(&log), ["register", "run", "withdraw"]);
+}
+
+/// What is said of a start that failed and a turn that could not be withdrawn.
+fn not_withdrawn_said() -> String {
+    format!(
+        "Err: the task {TASK} could not be started (the RPC server is unavailable) and its turn could not be \
+         withdrawn (access denied); it may still run. Its report is {REPORT}. The next install waits for the task's \
+         run to end and then replaces the task. End and remove the task (`schtasks /End /TN {TASK}`, then `schtasks \
+         /Delete /TN {TASK} /F`, elevated) when it is not wanted; if the step has started meanwhile, ending it can \
+         leave sshd stopped. Check sshd at this PC: `sc query sshd`; start it with `net start sshd` if it is stopped."
+    )
+}
+
+/// A withdrawal that fails holding the step file's lock read the error the run of this generation kept in that hold:
+/// it is quoted after the warning that the task may still run, and the task stays.
+#[test]
+fn a_withdrawal_that_fails_holding_the_lock_says_the_error_the_run_kept_after_it_may_still_run() {
+    let log = new_log();
+    let mut fake = FakeSshdTask::new(&log);
+    fake.run = Err("the RPC server is unavailable");
+    fake.withdraw = Err(("access denied", Some(KeptError::Kept(KEPT.to_owned()))));
     let log = run(&mut fake);
     assert_eq!(
         said(&log),
-        [format!(
-            "Err: the task {TASK} could not be started (the RPC server is unavailable) and its turn could not be \
-             withdrawn (access denied); it may still run. Its report is {REPORT}. The next install waits for the \
-             task's run to end and then replaces the task. End and remove the task (`schtasks /End /TN {TASK}`, then \
-             `schtasks /Delete /TN {TASK} /F`, elevated) when it is not wanted; if the step has started meanwhile, \
-             ending it can leave sshd stopped. Check sshd at this PC: `sc query sshd`; start it with `net start \
-             sshd` if it is stopped."
-        )]
+        [not_withdrawn_said(), format!("Err: the step's error: {KEPT}")]
     );
     assert_eq!(calls(&log), ["register", "run", "withdraw"]);
 }

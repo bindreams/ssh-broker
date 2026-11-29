@@ -19,7 +19,7 @@ pub trait SshdTask {
     /// Withdraw the ticket `generation` after a [`run`](SshdTask::run) that failed (see
     /// [`withdraw_ticket`](super::withdraw_ticket)), taking the step file's lock; `on_wait` is called once before it
     /// waits for a run that holds it.
-    fn withdraw(&mut self, generation: Generation, on_wait: &mut dyn FnMut()) -> anyhow::Result<WithdrawOutcome>;
+    fn withdraw(&mut self, generation: Generation, on_wait: &mut dyn FnMut()) -> Result<WithdrawOutcome, WaitError>;
     /// Wait for the run of `generation` that [`run`](SshdTask::run) started to end (see
     /// [`wait_for_step`](super::wait_for_step)).
     fn wait(&mut self, generation: Generation) -> Result<WaitOutcome, WaitError>;
@@ -59,8 +59,8 @@ pub fn step_line(report: &Path) -> String {
 /// Its own failures are warnings on stderr and never fail `install`. When it cannot tell the run has ended (a failed
 /// wait or withdrawal), the task stays registered and the warning says how to end and remove it; otherwise the task
 /// is removed. The warning of a run that changed nothing, or whose report has no closing line or cannot be read, and
-/// that of a wait that failed holding the step file's lock, is followed by the error the run of this `install`'s
-/// generation kept, if it kept one.
+/// that of a wait or withdrawal that failed holding the step file's lock, is followed by the error the run of this
+/// `install`'s generation kept, if it kept one.
 pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut Say<'_>) {
     let generation = match task.register() {
         Ok(generation) => generation,
@@ -90,7 +90,8 @@ pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut S
                 return;
             }
             Ok(WithdrawOutcome::Taken) => {}
-            Err(withdraw) => {
+            Err(failed) => {
+                let (WaitError::Lock(withdraw) | WaitError::Held { cause: withdraw, .. }) = &failed;
                 say(
                     Stream::Err,
                     &may_still_run(
@@ -101,6 +102,9 @@ pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut S
                         report,
                     ),
                 );
+                if let WaitError::Held { error, .. } = &failed {
+                    say_step_error(error, say);
+                }
                 return;
             }
         }

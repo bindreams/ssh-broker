@@ -125,40 +125,54 @@ pub enum WaitOutcome {
     Withdrawn { bound: Duration, error: KeptError },
 }
 
-/// How [`wait_for_step`] failed.
+/// How [`wait_for_step`] or [`withdraw_ticket`] failed.
 #[derive(Debug)]
 pub enum WaitError {
     /// The step file's lock could not be taken, so the error file was not read.
     Lock(anyhow::Error),
-    /// A look failed holding the lock; `error` is what the run of `install`'s generation kept, read in that hold.
+    /// A look or write failed holding the lock; `error` is what the run of `install`'s generation kept, read in that
+    /// hold.
     Held { cause: anyhow::Error, error: KeptError },
 }
 
 /// `install`'s withdrawal of the ticket `generation`, holding the lock `held`, after a start of the task that failed
-/// but may still have queued the run. The record stays.
-pub fn withdraw_ticket(mut held: impl HeldStepFile, generation: Generation) -> anyhow::Result<WithdrawOutcome> {
+/// but may still have queued the run. The record stays. A failure carries the error the run of `generation` kept, read
+/// in the same hold ([`WaitError::Held`]).
+pub fn withdraw_ticket(mut held: impl HeldStepFile, generation: Generation) -> Result<WithdrawOutcome, WaitError> {
+    match clear_ticket(&mut held) {
+        Ok(true) => Ok(WithdrawOutcome::Withdrawn {
+            error: kept_error(&mut held, generation),
+        }),
+        Ok(false) => Ok(WithdrawOutcome::Taken),
+        Err(cause) => Err(WaitError::Held {
+            cause,
+            error: kept_error(&mut held, generation),
+        }),
+    }
+}
+
+/// [`withdraw_ticket`]'s read and write: `false` when a run had taken the ticket, and nothing was written.
+fn clear_ticket(held: &mut impl HeldStepFile) -> anyhow::Result<bool> {
     let file = held.read()?;
     if file.ticket.is_none() {
         ensure_taken_by_a_run(&file)?;
-        return Ok(WithdrawOutcome::Taken);
+        return Ok(false);
     }
     held.write(&StepFile { ticket: None, ..file })?;
-    Ok(WithdrawOutcome::Withdrawn {
-        error: kept_error(&mut held, generation),
-    })
+    Ok(true)
 }
 
 /// The error the run of `generation` kept, read holding the lock `held`. The error file holds `<generation> <error>`
 /// as the verb wrote it last; anything else (another generation's, the empty file `install` makes, a write cut short
-/// before the space after the generation) is not this run's.
+/// before the error) is not this run's.
 fn kept_error(held: &mut impl HeldStepFile, generation: Generation) -> KeptError {
     match held.kept_error() {
         Ok(text) => match text
             .as_deref()
             .and_then(|text| text.strip_prefix(&format!("{generation} ")))
         {
-            Some(error) => KeptError::Kept(error.to_owned()),
-            None => KeptError::Nothing,
+            Some(error) if !error.is_empty() => KeptError::Kept(error.to_owned()),
+            _ => KeptError::Nothing,
         },
         Err(e) => KeptError::Unreadable(Rc::new(e)),
     }

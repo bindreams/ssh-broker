@@ -192,8 +192,11 @@ impl SshdTask for SystemTask<'_> {
         taskscheduler::run_task(INSTALL_SSHD_TASK)
     }
 
-    fn withdraw(&mut self, generation: Generation, on_wait: &mut dyn FnMut()) -> anyhow::Result<WithdrawOutcome> {
-        withdraw_ticket(LockedStepFile::for_install(self.step, self.error, on_wait)?, generation)
+    fn withdraw(&mut self, generation: Generation, on_wait: &mut dyn FnMut()) -> Result<WithdrawOutcome, WaitError> {
+        withdraw_ticket(
+            LockedStepFile::for_install(self.step, self.error, on_wait).map_err(WaitError::Lock)?,
+            generation,
+        )
     }
 
     fn wait(&mut self, generation: Generation) -> Result<WaitOutcome, WaitError> {
