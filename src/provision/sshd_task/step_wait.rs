@@ -9,14 +9,13 @@
 use std::time::{Duration, Instant};
 
 use super::step_file::{Generation, HeldStepFile, StepFile, StepProcess};
-use crate::provision::schtasks::WaitOutcome;
 
 /// The verb's turn, as the run of `generation`, whose process is `me`. `lock` takes the step file's lock, waiting
 /// for it with no bound; `None`: there is no step file, and nothing is done. Holding it, every run waits for the
 /// process the file records to be gone (`gone`, with no bound), then records itself, so the record is always the last
 /// process that may hold the installed exe. The run whose ticket is `generation` clears it in that same write, then
-/// runs `step`; any other run leaves the ticket as it found it. The lock is let go of once `step` has returned. A
-/// record that cannot be waited for or written runs no step: `install` would not wait for it.
+/// runs `step`; any other run leaves the ticket as it found it. A record that cannot be waited for or written runs no
+/// step: `install` would not wait for it.
 pub fn take_turn<H: HeldStepFile>(
     lock: impl FnOnce() -> anyhow::Result<Option<H>>,
     generation: Generation,
@@ -57,8 +56,21 @@ pub fn issue_ticket(mut held: impl HeldStepFile, generation: Generation) -> anyh
 pub enum WithdrawOutcome {
     /// No run had taken the ticket, and it was cleared: a run that begins later changes nothing.
     Withdrawn,
-    /// A run had taken the ticket: it did the step, or is about to have done it once its process is gone.
+    /// A run had taken the ticket; its process may not be gone yet.
     Taken,
+}
+
+/// How [`wait_for_step`] went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitOutcome {
+    /// A run took the ticket, its process is gone, and the report is there.
+    Ended,
+    /// A run took the ticket and its process is gone, and there is no report: it ended before it created the
+    /// report, and the step runs only once the report is there, so nothing of sshd's was changed.
+    EndedWithoutReport,
+    /// No run had taken the ticket `bound` after the task was started, and it was withdrawn: a run that begins
+    /// later changes nothing.
+    Withdrawn { bound: Duration },
 }
 
 /// `install`'s withdrawal of its ticket, holding the lock `held`, after a start of the task that failed but may still
@@ -66,6 +78,7 @@ pub enum WithdrawOutcome {
 pub fn withdraw_ticket(mut held: impl HeldStepFile) -> anyhow::Result<WithdrawOutcome> {
     let file = held.read()?;
     if file.ticket.is_none() {
+        ensure_taken_by_a_run(&file)?;
         return Ok(WithdrawOutcome::Taken);
     }
     held.write(&StepFile { ticket: None, ..file })?;
@@ -75,30 +88,32 @@ pub fn withdraw_ticket(mut held: impl HeldStepFile) -> anyhow::Result<WithdrawOu
 /// `install`'s wait for the run it started, right after the start. Each look takes the lock with `lock`, waiting
 /// while the verb holds it, reads the file, and waits for the process it records with `gone` (with no bound). Then:
 ///
-/// - the ticket was taken: the run has ended. `reported` is called once, and a report is [`WaitOutcome::Ended`];
-///   none means the run ended before it created the report, so it ran no step, [`WaitOutcome::EndedWithoutReport`];
+/// - the ticket was taken: the run has ended. `reported` is called once: `true` is [`WaitOutcome::Ended`]; `false`
+///   means the run ended before it created the report, so it ran no step, [`WaitOutcome::EndedWithoutReport`];
 /// - the ticket is still there: the lock is let go of, and the file looked at again after `pause`, the pause between
 ///   two looks (its expiry proves nothing, so it is no bound). That is waiting for an external event that may never
-///   come, the task's launch of the run: once `bound` has passed since the wait began, the ticket is withdrawn under
-///   the lock, [`WaitOutcome::Withdrawn`], and a run that begins later changes nothing.
+///   come, the task's launch of the run: once `bound` has passed on the clock `now` since the wait began, the ticket
+///   is withdrawn under the lock, [`WaitOutcome::Withdrawn`], and a run that begins later changes nothing.
 pub fn wait_for_step<H: HeldStepFile>(
     bound: Duration,
+    mut now: impl FnMut() -> Instant,
     mut lock: impl FnMut(&mut dyn FnMut()) -> anyhow::Result<H>,
     mut gone: impl FnMut(&StepProcess, &mut dyn FnMut()) -> anyhow::Result<()>,
     reported: impl FnOnce() -> anyhow::Result<bool>,
     mut pause: impl FnMut(),
 ) -> anyhow::Result<WaitOutcome> {
-    let since = Instant::now();
+    let since = now();
     loop {
         let (mut held, file) = after_last_process(&mut lock, &mut gone, &mut || {})?;
         if file.ticket.is_none() {
+            ensure_taken_by_a_run(&file)?;
             return Ok(if reported()? {
                 WaitOutcome::Ended
             } else {
                 WaitOutcome::EndedWithoutReport
             });
         }
-        if since.elapsed() >= bound {
+        if now().duration_since(since) >= bound {
             held.write(&StepFile { ticket: None, ..file })?;
             return Ok(WaitOutcome::Withdrawn { bound });
         }
@@ -141,6 +156,16 @@ fn after_last_process<H: HeldStepFile>(
         gone(process, waiting)?;
     }
     Ok((held, file))
+}
+
+/// Check a `file` that no longer holds the ticket `install` wrote: a run takes the ticket and records itself in one
+/// write, so the file must hold a record.
+fn ensure_taken_by_a_run(file: &StepFile) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        file.record.is_some(),
+        "the step file holds neither the ticket this install wrote nor the record of a run that took it"
+    );
+    Ok(())
 }
 
 #[cfg(test)]

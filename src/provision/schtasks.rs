@@ -81,19 +81,6 @@ pub fn end_and_remove_install_sshd_task() -> String {
     format!("(`schtasks /End /TN {INSTALL_SSHD_TASK}`, then `schtasks /Delete /TN {INSTALL_SSHD_TASK} /F`, elevated)")
 }
 
-/// How `install`'s wait for its run of the sshd step ended (see `sshd_task::wait_for_step`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WaitOutcome {
-    /// A run took the ticket, its process is gone, and the report is there.
-    Ended,
-    /// A run took the ticket and its process is gone, and there is no report: it ended before it created the
-    /// report, and the step runs only once the report is there, so nothing of sshd's was changed.
-    EndedWithoutReport,
-    /// No run had taken the ticket `bound` after the task was started, and it was withdrawn: a run that begins
-    /// later changes nothing.
-    Withdrawn { bound: std::time::Duration },
-}
-
 /// SYSTEM.
 pub const SYSTEM_SID: &str = "S-1-5-18";
 

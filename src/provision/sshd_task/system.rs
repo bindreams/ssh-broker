@@ -5,20 +5,20 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 
 use super::step_file::{Generation, HeldStepFile, StepFile, StepProcess, with_removal_advice};
 use super::{
-    SshdTask, WithdrawOutcome, hand_over, issue_ticket, take_turn, wait_for_earlier_step, wait_for_step,
+    SshdTask, WaitOutcome, WithdrawOutcome, hand_over, issue_ticket, take_turn, wait_for_earlier_step, wait_for_step,
     withdraw_ticket, write_report,
 };
 use crate::agent_lock::UserLock;
 use crate::provision::Say;
 use crate::provision::layout::Layout;
 use crate::provision::procwait::{self, Process};
-use crate::provision::schtasks::{INSTALL_SSHD_TASK, WaitOutcome, install_sshd_task_xml};
+use crate::provision::schtasks::{INSTALL_SSHD_TASK, install_sshd_task_xml};
 use crate::provision::sshd_config::LineKind;
 use crate::provision::taskscheduler;
 
@@ -41,19 +41,26 @@ struct LockedStepFile {
 /// Which side holds the step file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Holder {
-    /// `install`, which every later `install` repeats: a file that does not parse is said with how to remove it.
+    /// `install`: its error for a file that does not parse says how to remove it, since every later `install` would
+    /// stop on it.
     Install,
-    /// The verb, run by the task, which nobody reads at once.
+    /// The verb, run by the task: nobody sees its error as it happens, so no advice is added.
     Verb,
 }
 
 impl LockedStepFile {
-    /// `install`'s side: make the file private to SYSTEM and Administrators, or check that it is, then take its lock,
-    /// waiting while another holds it (`on_wait` is called first, once). A file a standard user could open could be
-    /// held by one for ever.
+    /// `install`'s side before it writes its ticket: make the file private to SYSTEM and Administrators, or check
+    /// that it is, then [`for_install`](LockedStepFile::for_install). A file a standard user could open could be held
+    /// by one for ever.
     fn ensure(path: &Path, on_wait: &mut dyn FnMut()) -> anyhow::Result<LockedStepFile> {
         crate::acl::ensure_admin_only_file(path)?;
-        let file = open_existing(path)?.with_context(|| format!("{} was removed as it was opened", path.display()))?;
+        LockedStepFile::for_install(path, on_wait)
+    }
+
+    /// `install`'s side of the file that is there: its lock, waiting while another holds it (`on_wait` is called
+    /// first, once). A file that is not there is an error, and none is made.
+    fn for_install(path: &Path, on_wait: &mut dyn FnMut()) -> anyhow::Result<LockedStepFile> {
+        let file = open_existing(path)?.with_context(|| format!("{} is not there", path.display()))?;
         LockedStepFile::lock(file, path, Holder::Install, on_wait)
     }
 
@@ -113,22 +120,25 @@ impl HeldStepFile for LockedStepFile {
     }
 }
 
-/// The Task Scheduler's task, run from `exe`, with its report at `report` and its step file at `step`.
+/// The Task Scheduler's task, run from `exe`, with its report at `report`, its step file at `step` and the error of
+/// a failed run at `error`.
 struct SystemTask<'a> {
     exe: &'a Path,
     report: &'a Path,
     step: &'a Path,
+    error: &'a Path,
 }
 
 impl SshdTask for SystemTask<'_> {
     fn register(&mut self) -> anyhow::Result<()> {
-        // What an earlier run reported is not this run's.
-        match std::fs::remove_file(self.report) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(e)
-                    .with_context(|| format!("remove the report of an earlier run, {}", self.report.display()));
+        // What an earlier run reported, or the error it kept, is not this run's.
+        for (path, what) in [(self.report, "report"), (self.error, "error")] {
+            match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(e).with_context(|| format!("remove the {what} of an earlier run, {}", path.display()));
+                }
+                _ => {}
             }
-            _ => {}
         }
         let generation = Generation::from_u128(
             windows::core::GUID::new()
@@ -145,14 +155,15 @@ impl SshdTask for SystemTask<'_> {
     }
 
     fn withdraw(&mut self, on_wait: &mut dyn FnMut()) -> anyhow::Result<WithdrawOutcome> {
-        withdraw_ticket(LockedStepFile::ensure(self.step, on_wait)?)
+        withdraw_ticket(LockedStepFile::for_install(self.step, on_wait)?)
     }
 
     fn wait(&mut self) -> anyhow::Result<WaitOutcome> {
         let report = self.report;
         wait_for_step(
             procwait::EXIT_BOUND,
-            |on_wait| LockedStepFile::ensure(self.step, on_wait),
+            Instant::now,
+            |on_wait| LockedStepFile::for_install(self.step, on_wait),
             wait_until_gone,
             || {
                 report
@@ -168,6 +179,10 @@ impl SshdTask for SystemTask<'_> {
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
+    fn step_error(&mut self) -> anyhow::Result<Option<String>> {
+        read_step_error(self.error)
+    }
+
     fn remove(&mut self) -> anyhow::Result<()> {
         taskscheduler::delete_task(INSTALL_SSHD_TASK).map(drop)
     }
@@ -178,10 +193,12 @@ impl SshdTask for SystemTask<'_> {
 pub fn hand_over_sshd_step(layout: &Layout, exe: &Path, say: &mut Say<'_>) {
     let report = layout.install_sshd_report_path();
     let step = layout.install_sshd_step_path();
+    let error = layout.install_sshd_error_path();
     let mut task = SystemTask {
         exe,
         report: &report,
         step: &step,
+        error: &error,
     };
     hand_over(&mut task, &report, exe, say);
 }
@@ -197,17 +214,78 @@ pub fn wait_for_earlier_sshd_run(waiting: &mut dyn FnMut()) -> anyhow::Result<()
 }
 
 /// The verb's side, the run of `generation`: [`take_turn`] over the production step file, whose step is `step`,
-/// written to the production report ([`write_report`]).
+/// written to the production report ([`write_report`]). Its error, if it fails, is also kept for `install` to quote
+/// ([`read_step_error`]): nobody reads the task's own output.
 pub fn run_sshd_step(generation: Generation, step: impl FnOnce(&mut dyn FnMut(LineKind, &str))) -> anyhow::Result<()> {
-    let layout = Layout::production();
-    let path = layout.install_sshd_step_path();
-    take_turn(
-        || LockedStepFile::existing(&path),
+    run_sshd_step_in(
+        &Layout::production(),
+        crate::acl::ensure_admin_only_file,
         generation,
-        this_process()?,
-        wait_until_gone,
-        || write_report(&layout.install_sshd_report_path(), step),
+        step,
     )
+}
+
+/// [`run_sshd_step`] in `layout`, with the making of the error file private to SYSTEM and Administrators as a
+/// parameter, so a test needs no elevation.
+fn run_sshd_step_in(
+    layout: &Layout,
+    make_private: impl FnOnce(&Path) -> anyhow::Result<()>,
+    generation: Generation,
+    step: impl FnOnce(&mut dyn FnMut(LineKind, &str)),
+) -> anyhow::Result<()> {
+    let path = layout.install_sshd_step_path();
+    let result = this_process().and_then(|me| {
+        take_turn(
+            || LockedStepFile::existing(&path),
+            generation,
+            me,
+            wait_until_gone,
+            || write_report(&layout.install_sshd_report_path(), step),
+        )
+    });
+    if let Err(e) = &result {
+        keep_error(make_private, &layout.install_sshd_error_path(), e)
+            .with_context(|| format!("keep the step's error ({e:#})"))?;
+    }
+    result
+}
+
+/// Replace what the error file at `path` holds with the whole chain of `error`, under the file's lock.
+/// `make_private` makes the file private to SYSTEM and Administrators, or checks that it is, as the step file is.
+fn keep_error(
+    make_private: impl FnOnce(&Path) -> anyhow::Result<()>,
+    path: &Path,
+    error: &anyhow::Error,
+) -> anyhow::Result<()> {
+    make_private(path)?;
+    let file = open_existing(path)?.with_context(|| format!("{} is not there", path.display()))?;
+    let lock = UserLock::acquire_open(file, path, || {})?;
+    let text = format!("{error:#}");
+    let file = lock.file();
+    file.set_len(0).with_context(|| format!("empty {}", path.display()))?;
+    let written = file
+        .seek_write(text.as_bytes(), 0)
+        .with_context(|| format!("write {}", path.display()))?;
+    anyhow::ensure!(
+        written == text.len(),
+        "wrote {written} of the {} bytes of {}",
+        text.len(),
+        path.display()
+    );
+    Ok(())
+}
+
+/// What the error file at `path` holds, read under its lock, so never half of a write; `None` if there is no file.
+fn read_step_error(path: &Path) -> anyhow::Result<Option<String>> {
+    let Some(file) = open_existing(path)? else {
+        return Ok(None);
+    };
+    let lock = UserLock::acquire_open(file, path, || {})?;
+    let mut file: &File = lock.file();
+    let mut text = Vec::new();
+    file.read_to_end(&mut text)
+        .with_context(|| format!("read {}", path.display()))?;
+    Ok(Some(String::from_utf8_lossy(&text).into_owned()))
 }
 
 /// This process, as the step file records it.

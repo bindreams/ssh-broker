@@ -408,7 +408,57 @@ fn a_report_that_cannot_be_read_is_said_and_the_task_is_still_removed() {
              elevated by an administrator, says whether sshd accepts it, and `sc query sshd` shows whether sshd runs"
         )
     );
-    assert_eq!(calls(&log), ["register", "run", "wait", "report", "remove"]);
+    assert_eq!(
+        calls(&log),
+        ["register", "run", "wait", "report", "step error", "remove"]
+    );
+}
+
+/// The verb's error, which only its own file keeps (the task's run has no one to tell), is quoted after the warning
+/// of each end of the wait that may come of it.
+#[test]
+fn the_error_the_step_kept_is_said_after_the_warning_of_a_run_that_did_not_set_sshd_up() {
+    type End = fn(&mut FakeSshdTask);
+    let ends: [(&str, End); 3] = [
+        ("withdrawn", |fake| {
+            fake.wait = Ok(WaitOutcome::Withdrawn {
+                bound: std::time::Duration::from_secs(60),
+            })
+        }),
+        ("without a report", |fake| {
+            fake.wait = Ok(WaitOutcome::EndedWithoutReport)
+        }),
+        ("an unreadable report", |fake| fake.report = Err("access denied")),
+    ];
+    for (end, set) in ends {
+        let log = new_log();
+        let mut fake = FakeSshdTask::new(&log);
+        set(&mut fake);
+        fake.step_error = Ok(Some(
+            "open C:\\ProgramData\\ssh-broker\\install-sshd.step: access denied",
+        ));
+        let log = run(&mut fake);
+        let said = said(&log);
+        assert_eq!(said.len(), 3, "{end}: {said:#?}");
+        assert_eq!(
+            said[2], "Err: the step's error: open C:\\ProgramData\\ssh-broker\\install-sshd.step: access denied",
+            "{end}"
+        );
+        assert_eq!(calls(&log).last().unwrap(), "remove", "{end}");
+    }
+}
+
+#[test]
+fn an_error_of_the_step_that_cannot_be_read_is_said_so() {
+    let log = new_log();
+    let mut fake = FakeSshdTask::new(&log);
+    fake.wait = Ok(WaitOutcome::EndedWithoutReport);
+    fake.step_error = Err("access denied");
+    let log = run(&mut fake);
+    assert_eq!(
+        said(&log).last().unwrap(),
+        "Err: the step's error could not be read (access denied)"
+    );
 }
 
 #[test]
@@ -448,7 +498,11 @@ fn a_run_withdrawn_at_the_bound_is_said_to_change_nothing_and_the_task_is_remove
             )
         ]
     );
-    assert_eq!(calls(&log), ["register", "run", "wait", "remove"], "no report is read");
+    assert_eq!(
+        calls(&log),
+        ["register", "run", "wait", "step error", "remove"],
+        "no report is read"
+    );
 }
 
 /// A run that ended before it created its report ran no step: it is said as a step that was not set up, and the
@@ -470,7 +524,7 @@ fn a_run_that_ended_without_its_report_is_said_to_have_changed_nothing_and_the_t
             )
         ]
     );
-    assert_eq!(calls(&log), ["register", "run", "wait", "remove"]);
+    assert_eq!(calls(&log), ["register", "run", "wait", "step error", "remove"]);
 }
 
 /// A wait that fails leaves the task registered: the warning says what the next install does with it and how to

@@ -280,8 +280,8 @@ fn prepare_in_fails_when_the_exe_is_still_in_use_after_the_stop() {
 fn an_exe_in_use_is_blamed_on_every_possible_holder_and_the_message_says_how_to_find_them() {
     // The exe is sshd's DefaultShell, so the shim of any open SSH session holds it as well as a
     // hand-started agent does, and so does a run of the sshd step's task that began after this
-    // install's wait for an earlier step (one that began before it, it waited for); naming only the
-    // agent sends the administrator looking for a process that may not exist.
+    // install's wait for an earlier step; naming only the agent sends the administrator looking for
+    // a process that may not exist.
     let msg = copy_failure(
         Path::new(r"C:\x\ssh-broker.exe"),
         &std::io::Error::from_raw_os_error(32),

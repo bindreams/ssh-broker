@@ -315,6 +315,16 @@ fn a_ticket_a_run_has_taken_is_not_withdrawn() {
     assert_eq!(events.into_inner(), ["read", "unlock"]);
 }
 
+/// After `install` wrote its ticket, a file with neither the ticket nor a record cannot be: a run that takes the ticket
+/// records itself in the same write. It is an error, never a taken ticket.
+#[test]
+fn a_withdrawal_that_finds_neither_ticket_nor_record_is_an_error() {
+    let events = Events::default();
+    let result = withdraw_ticket(Held::of(&events, file(None, None)));
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(events.into_inner(), ["read", "unlock"], "nothing is written");
+}
+
 // install's own wait =====
 
 fn own_wait(
@@ -327,6 +337,7 @@ fn own_wait(
     let script = Script::new(events, looks);
     let outcome = wait_for_step(
         bound,
+        Instant::now,
         |on_wait| script.lock(on_wait),
         gone(events, running),
         || {
@@ -435,7 +446,7 @@ fn an_untaken_ticket_is_looked_at_again_with_no_count_of_looks() {
         .collect();
     looks.push(Look {
         held: false,
-        content: file(None, None),
+        content: file(None, Some(me())),
     });
     assert_eq!(
         own_wait(NO_BOUND, looks, &[], true, &events).unwrap(),
@@ -449,10 +460,61 @@ fn an_untaken_ticket_is_looked_at_again_with_no_count_of_looks() {
     );
 }
 
+/// The bound is counted from the start of the wait, not from each look: on a clock that moves a second each time it is
+/// read, looks that together pass a bound of 3 s end in the withdrawal at the third look.
+#[test]
+fn looks_that_together_pass_the_bound_end_in_the_withdrawal() {
+    let events = Events::default();
+    let looks = (0..3)
+        .map(|_| Look {
+            held: false,
+            content: file(Some(OURS), None),
+        })
+        .collect();
+    let script = Script::new(&events, looks);
+    let start = Instant::now();
+    let reads = Cell::new(0);
+    let outcome = wait_for_step(
+        Duration::from_secs(3),
+        || {
+            reads.set(reads.get() + 1);
+            start + Duration::from_secs(reads.get())
+        },
+        |on_wait| script.lock(on_wait),
+        gone(&events, &[]),
+        || panic!("no run took the ticket"),
+        || log(&events, "pause"),
+    )
+    .unwrap();
+    script.assert_read_to_its_end();
+    assert_eq!(
+        outcome,
+        WaitOutcome::Withdrawn {
+            bound: Duration::from_secs(3)
+        }
+    );
+    assert_eq!(events.into_inner().iter().filter(|e| *e == "pause").count(), 2);
+}
+
+/// After `install` wrote its ticket, a file with neither the ticket nor a record cannot be: a run that takes the ticket
+/// records itself in the same write. It is an error, never an end, and no report is read.
+#[test]
+fn a_look_that_finds_neither_ticket_nor_record_is_an_error_and_never_an_end() {
+    let events = Events::default();
+    let looks = vec![Look {
+        held: false,
+        content: file(None, None),
+    }];
+    let result = own_wait(NO_BOUND, looks, &[], true, &events);
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(events.into_inner(), ["lock", "read", "unlock"]);
+}
+
 #[test]
 fn a_lock_that_cannot_be_taken_is_an_error_and_never_an_end() {
     let result = wait_for_step::<Held>(
         NO_BOUND,
+        Instant::now,
         |_| anyhow::bail!("access denied"),
         |_, _| panic!("no process is waited for without the file"),
         || panic!("no report is read without the file"),
@@ -466,6 +528,7 @@ fn a_recorded_process_whose_wait_fails_is_an_error_and_the_ticket_is_not_decided
     let events = Events::default();
     let result = wait_for_step(
         Duration::ZERO,
+        Instant::now,
         |_| Ok(Held::of(&events, file(Some(OURS), Some(earlier())))),
         |_, _| anyhow::bail!("access denied"),
         || panic!("no report is read"),

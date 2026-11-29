@@ -984,10 +984,12 @@ fn a_recorded_pid_whose_process_is_ending_is_waited_for_though_its_creation_time
     assert!(waited_for(&|_| Ok(Some(ending.clone()))).unwrap());
 }
 
-/// A process that begins to end between the look at whether it ends and the read of its creation time.
+/// A process that begins to end between the look at whether it ends and the read of its creation time, and with
+/// `exits` has exited by the time the read fails.
 struct EndsWhenAsked {
     made: Made,
     asked: std::cell::Cell<bool>,
+    exits: bool,
 }
 
 impl Inspect for EndsWhenAsked {
@@ -1001,7 +1003,7 @@ impl Inspect for EndsWhenAsked {
         self.made.runs_image(wanted)
     }
     fn has_exited(&self) -> bool {
-        false
+        self.exits && self.asked.get()
     }
     fn is_ending(&self) -> bool {
         self.asked.get()
@@ -1024,9 +1026,24 @@ fn a_recorded_process_that_begins_to_end_as_its_creation_time_is_read_is_waited_
         Ok(Some(EndsWhenAsked {
             made: made(pid),
             asked: std::cell::Cell::new(false),
+            exits: false,
         }))
     };
     assert!(waited_for(&open).unwrap());
+}
+
+/// A process that exits between the look at whether it has exited and the read of its creation time is gone, though
+/// that read failed.
+#[test]
+fn a_recorded_process_that_exits_as_its_creation_time_is_read_is_gone() {
+    let open = |pid| {
+        Ok(Some(EndsWhenAsked {
+            made: made(pid),
+            asked: std::cell::Cell::new(false),
+            exits: true,
+        }))
+    };
+    assert!(!waited_for(&open).unwrap());
 }
 
 /// A creation time refused with nothing to say the process is going away is a failure: it might be the step.

@@ -3,15 +3,15 @@
 
 use std::path::Path;
 
-use super::{Report, WithdrawOutcome};
-use crate::provision::schtasks::{INSTALL_SSHD_TASK, WaitOutcome, end_and_remove_install_sshd_task};
+use super::{Report, WaitOutcome, WithdrawOutcome};
+use crate::provision::schtasks::{INSTALL_SSHD_TASK, end_and_remove_install_sshd_task};
 use crate::provision::sshd_config::CHECK_SSHD;
 use crate::provision::{Say, Stream};
 
 /// What the hand-over needs of the Task Scheduler and the report.
 pub trait SshdTask {
     /// Register the task, replacing a copy an earlier `install` left behind, with a fresh ticket for its run, and
-    /// clear the report of an earlier run.
+    /// clear the report of an earlier run and the error it kept.
     fn register(&mut self) -> anyhow::Result<()>;
     /// Start the task and return without waiting for it.
     fn run(&mut self) -> anyhow::Result<()>;
@@ -23,6 +23,8 @@ pub trait SshdTask {
     fn wait(&mut self) -> anyhow::Result<WaitOutcome>;
     /// The report the verb wrote.
     fn report(&mut self) -> anyhow::Result<String>;
+    /// The error a run of the verb kept when it failed; `None` if no run of this task did.
+    fn step_error(&mut self) -> anyhow::Result<Option<String>>;
     /// Delete the task.
     fn remove(&mut self) -> anyhow::Result<()>;
 }
@@ -51,16 +53,13 @@ pub fn step_line(report: &Path) -> String {
 /// stderr, and the task is removed; the notes of the report stay in the report.
 ///
 /// A start that fails may still have queued the run, so the run's ticket is withdrawn first. If a run had already
-/// taken it, that run did the step, and the hand-over goes on as for a start that worked, without the start's error.
-/// A withdrawal that finds a run holding the step file says the step line before it waits for it.
+/// taken it, the hand-over goes on as for a start that worked, without the start's error. A withdrawal that finds a
+/// run holding the step file says the step line before it waits for it.
 ///
-/// Warnings of its own (stderr): the task could not be registered, started or removed, its run ended before it
-/// created the report or no run took its turn under the bound and it was withdrawn (then the task is removed), the
-/// report could not be read, or it lacks [`REPORT_END`](super::REPORT_END) (then the whole report follows, notes
-/// included). A wait, or a withdrawal after a failed start, that cannot tell the run ended leaves the task registered
-/// and says the step may still run, that the next `install` replaces the task once its run has ended, and how to end
-/// and remove it; a failed withdrawal names the start's error with its own. No step line when the step could not be
-/// handed over, unless the withdrawal waited for a run first. No failure fails `install`.
+/// Its own failures are warnings on stderr and never fail `install`. When it cannot tell the run has ended (a failed
+/// wait or withdrawal), the task stays registered and the warning says how to end and remove it; otherwise the task
+/// is removed. The warning of a run that changed nothing, or whose report cannot be read, is followed by the error a
+/// run of the verb kept, if one did.
 pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut Say<'_>) {
     if let Err(e) = task.register() {
         say(
@@ -114,6 +113,7 @@ pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut S
                  only once the report is there",
                 report.display()
             )));
+            say_step_error(task, say);
             remove(task, say);
             return;
         }
@@ -123,6 +123,7 @@ pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut S
                  was withdrawn, so a run that starts later changes nothing",
                 bound.as_secs()
             )));
+            say_step_error(task, say);
             remove(task, say);
             return;
         }
@@ -158,15 +159,27 @@ pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut S
             }
         }
         // The wait ended with the report there.
-        Err(e) => warn(&format!(
-            "the report of the task {INSTALL_SSHD_TASK}, {}, could not be read ({e:#}). Whether sshd accepts \
-             SSH_BROKER_ELEVATION and is running is not known: `{} doctor`, run elevated by an administrator, says \
-             whether sshd accepts it, and `sc query sshd` shows whether sshd runs",
-            report.display(),
-            exe.display()
-        )),
+        Err(e) => {
+            warn(&format!(
+                "the report of the task {INSTALL_SSHD_TASK}, {}, could not be read ({e:#}). Whether sshd accepts \
+                 SSH_BROKER_ELEVATION and is running is not known: `{} doctor`, run elevated by an administrator, \
+                 says whether sshd accepts it, and `sc query sshd` shows whether sshd runs",
+                report.display(),
+                exe.display()
+            ));
+            say_step_error(task, say);
+        }
     }
     remove(task, say);
+}
+
+/// The error a run of the verb kept, if one did, on stderr after the warning of what came of the run.
+fn say_step_error(task: &mut dyn SshdTask, say: &mut Say<'_>) {
+    match task.step_error() {
+        Ok(Some(error)) => say(Stream::Err, &format!("the step's error: {error}")),
+        Ok(None) => {}
+        Err(e) => say(Stream::Err, &format!("the step's error could not be read ({e:#})")),
+    }
 }
 
 /// What becomes of a task left registered and its run (see `flow::wait_for_earlier_sshd_step`).

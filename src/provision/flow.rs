@@ -46,11 +46,9 @@ pub fn wait_for_lock<L>(
 /// The lock makes one `install` run at a time for its whole run, and an earlier `install` that was ended after its
 /// hand-over has the sshd step as the rest of that run: its task's run outlives its process, running the
 /// installed exe, and ending it between its stop of sshd and its start would leave sshd stopped. So it is waited
-/// for, with no bound, before this run stops, replaces or reads anything it works on. `wait` takes the step file's
-/// lock, which the step holds while it runs, waits for the process the file records, that of the last run that took
-/// the lock, ticket or not, to be gone, and withdraws a ticket no run has taken; it calls the function it is given
-/// when it finds the lock held or the process running. A task left registered (its `install` was ended before it
-/// removed it, whatever version registered it) is replaced by this run's own registration.
+/// for, with no bound, before this run stops, replaces or reads anything it works on. `wait` is
+/// [`sshd_task::wait_for_earlier_step`](super::sshd_task::wait_for_earlier_step) over the step file; it calls the
+/// function it is given when there is something to wait for.
 ///
 /// A run that begins only after this wait changes nothing. Its short-lived process still runs the installed exe, and
 /// if that falls inside this run's copy of the exe, the copy fails "in use", as it does for an SSH login that starts

@@ -10,8 +10,9 @@ use crate::cmdline::{self, RawExec};
 use crate::provision::sshd_task::step_file::Generation;
 
 /// The hidden verb of the task `install` hands the sshd step to. The route, the task's `<Arguments>`
-/// (`provision::schtasks`) and the role that recognises the task's process (`provision::procwait`) all
-/// read this one name.
+/// (`provision::schtasks`) and `install`'s advice on removing a step file that does not parse
+/// (`provision::sshd_task::step_file`) all read this one name. The step's process is told by the step file's
+/// record, not by this name.
 pub const INSTALL_SSHD_VERB: &str = "install-sshd";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -31,7 +32,7 @@ pub enum Route {
     /// `auto-login on|off [<account>]`; `None` when the arguments are not that: print the usage.
     AutoLogin(Option<AutoLoginArgs>),
     Install,
-    /// Hidden: what the task `install` hands the sshd step to runs, with the generation of its run:
+    /// Hidden: the verb of `install`'s sshd task, with the generation of its run:
     /// `provision::install_sshd`.
     InstallSshd(Generation),
     Doctor,

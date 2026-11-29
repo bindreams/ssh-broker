@@ -47,6 +47,12 @@ impl Layout {
         self.base.join("install-sshd.step")
     }
 
+    /// The error of the sshd step's last run that failed, which `install` quotes; see [`super::sshd_task`]. Private
+    /// to SYSTEM and Administrators, as the step file is.
+    pub fn install_sshd_error_path(&self) -> PathBuf {
+        self.base.join("install-sshd.err")
+    }
+
     /// The system layer of the shell configuration; see [`crate::shell`].
     pub fn system_config_path(&self) -> PathBuf {
         self.base.join("config.yaml")

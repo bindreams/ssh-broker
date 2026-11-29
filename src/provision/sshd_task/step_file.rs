@@ -7,14 +7,16 @@
 //! while it runs.
 //!
 //! The file is one line of [`LEN`] bytes, with no line break: the ticket (32 hex digits), the pid (10 digits) and
-//! the creation time in nanoseconds since 1970 (20 digits), separated by a space. A field that is not there is
-//! written as as many `-`. An empty file, as it is first made, holds neither.
+//! the creation time in nanoseconds since 1970 (20 digits), separated by a space. A missing field is filled with `-`
+//! to its width. An empty file, as it is first made, holds neither.
 
 use std::path::Path;
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
+
+use crate::route::INSTALL_SSHD_VERB;
 
 /// The length of the file's text. Every write is this long, so it replaces the whole text in place.
 pub const LEN: usize = TICKET_LEN + 1 + PID_LEN + 1 + STARTED_LEN;
@@ -76,7 +78,10 @@ impl StepProcess {
 
     /// Nanoseconds since 1970, which [`new`](StepProcess::new) checked.
     fn nanos(&self) -> u128 {
-        self.started.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+        self.started
+            .duration_since(UNIX_EPOCH)
+            .expect("StepProcess::new checked the time is after 1970")
+            .as_nanos()
     }
 
     pub fn pid(&self) -> u32 {
@@ -134,9 +139,13 @@ impl StepFile {
         let [ticket, pid, started] = fields[..] else {
             anyhow::bail!("it is not three fields");
         };
-        let absent = |field: &str| field.bytes().all(|b| b == b'-');
-        let ticket = if absent(ticket) { None } else { Some(ticket.parse()?) };
-        let record = match (absent(pid), absent(started)) {
+        let absent = |field: &str, len| field.len() == len && field.bytes().all(|b| b == b'-');
+        let ticket = if absent(ticket, TICKET_LEN) {
+            None
+        } else {
+            Some(ticket.parse()?)
+        };
+        let record = match (absent(pid, PID_LEN), absent(started, STARTED_LEN)) {
             (true, true) => None,
             (false, false) => {
                 let digits = |field: &str, len| field.len() == len && field.bytes().all(|b| b.is_ascii_digit());
@@ -158,14 +167,14 @@ impl StepFile {
 /// without cutting a run of the step short: every later `install` reads it first, so it would stop them all.
 pub fn with_removal_advice(e: anyhow::Error) -> anyhow::Error {
     anyhow::anyhow!(
-        "{e:#}. Remove it once no `install-sshd` process runs: {} in an elevated PowerShell lists none whose command \
-         line has `install-sshd`. Then run `install` again",
+        "{e:#}. Remove it once no `{INSTALL_SSHD_VERB}` process runs: {} in an elevated PowerShell lists none whose \
+         command line has `{INSTALL_SSHD_VERB}`. Then run `install` again",
         find_step_processes()
     )
 }
 
 /// The PowerShell command that lists the processes of the exe with their command lines, as README's Upgrading gives
-/// it: a run of the step is the one whose command line has `install-sshd`.
+/// it: a run of the step is the one whose command line has [`INSTALL_SSHD_VERB`].
 fn find_step_processes() -> String {
     format!(
         "`Get-CimInstance Win32_Process -Filter \"Name = '{}'\" | Select-Object ProcessId, CommandLine`",

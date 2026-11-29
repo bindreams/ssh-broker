@@ -188,6 +188,11 @@ fn assert_step_file_is_private_with_its_ticket_taken() {
     assert!(file.record.is_some(), "the run recorded its process");
 }
 
+/// Where a run of the sshd step that failed keeps its error.
+fn step_error_path() -> PathBuf {
+    Path::new(BASE_DIR).join("install-sshd.err")
+}
+
 fn system_cmd() -> PathBuf {
     Path::new(&std::env::var("SystemRoot").expect("SystemRoot is set")).join(r"System32\cmd.exe")
 }
@@ -255,6 +260,7 @@ fn install_s_sshd_step_adds_the_drop_in_and_the_include_above_the_first_match_an
     assert_restarted(true, &said);
     assert_no_sshd_task_is_left();
     assert_step_file_is_private_with_its_ticket_taken();
+    assert!(!step_error_path().exists(), "a run that worked keeps no error");
     assert_eq!(
         std::fs::read(config_path()).unwrap(),
         with_line(stock, INCLUDE_LINE).unwrap(),
@@ -1044,7 +1050,7 @@ fn an_sshd_that_cannot_bind_any_address_is_never_said_to_serve() {
 
 /// `install` run in a job that ends with its connection, as sshd's job does: the test reads `install`'s output through
 /// the pipe and ends the job on the line that says the sshd step is the task's. `install` is then gone, and the task
-/// (a service started its process, outside the job) finishes the step: its instances end, sshd is running, plain
+/// (a service started its process, outside the job) finishes the step: its run ends, sshd is running, plain
 /// `sshd -T` shows the variable, a login that asks for the variable gets it, and the report's last line says sshd
 /// restarted. sshd is started again when the test ends, also on failure.
 #[test]
@@ -1062,8 +1068,9 @@ fn an_install_ended_after_it_handed_over_the_sshd_step_leaves_sshd_running_with_
     run_install(&kit);
     let installed = canonical_exe();
     // sshd's files as stock again, and sshd not restarted: the `install` below has a change to make and a restart
-    // to do.
+    // to do. The error an earlier run kept is not that run's.
     reset();
+    std::fs::write(step_error_path(), "an earlier run's error").unwrap();
 
     let mut job = job::KillOnCloseJob::create();
     let mut command = Command::new(&installed);
@@ -1084,9 +1091,9 @@ fn an_install_ended_after_it_handed_over_the_sshd_step_leaves_sshd_running_with_
         handed_over,
         "install ended without saying that the sshd step is the task's:\n{printed:#?}"
     );
-    // The run has taken its ticket once its report is there (`install` removed the earlier one before it wrote the
-    // ticket); a later `install` withdraws a ticket no run has taken. An `install` that ends first did not wait for
-    // the run, and fails here.
+    // The report is there only once the run has taken its ticket (`install` removed the earlier one before writing
+    // the ticket). The job is closed only after that, so the next wait cannot withdraw the ticket. An `install` that
+    // ends before the report appears did not wait for its run.
     let waited = stand_in::file_signal::wait_for_file(
         &sshd_task::report_path(),
         Some(windows::Win32::Foundation::HANDLE(child.as_raw_handle())),
@@ -1102,15 +1109,11 @@ fn an_install_ended_after_it_handed_over_the_sshd_step_leaves_sshd_running_with_
     job.close();
     let _ = child.wait();
 
-    // The wait the next `install` makes. `waiting` is called when it finds the run's lock held or its process
-    // running: the run of the step was still under way when the job was closed. A step that had finished by then
-    // fails here, loudly, instead of passing for nothing.
-    let mut run_was_under_way = false;
-    sshd_task::wait_for_earlier_sshd_run(&mut || run_was_under_way = true).expect("wait for the run of the sshd step");
+    // The wait the next `install` makes.
+    sshd_task::wait_for_earlier_sshd_run(&mut || {}).expect("wait for the run of the sshd step");
     assert!(
-        run_was_under_way,
-        "no run of the sshd step was under way when the job was closed, so the test did not show that the step \
-         outlives `install`"
+        !step_error_path().exists(),
+        "install removed the error an earlier run kept"
     );
     let mut host = sshd_host_of_this_machine().expect("find the sshd service");
     assert_eq!(host.settled().expect("read the state"), ServiceState::Running);

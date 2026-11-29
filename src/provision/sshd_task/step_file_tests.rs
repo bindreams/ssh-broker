@@ -111,6 +111,9 @@ fn a_text_that_is_not_a_step_file_is_an_error_naming_it() {
         good.replace("0000004242", "4294967296"),
         good.replace("01795000000123456700", "1844674407370955161x"),
         good.replace("0123456789abcdef", "0123456789ABCDEF"),
+        // A run of `-` that is not its field's width.
+        format!("- {} {}", "-".repeat(41), "-".repeat(20)),
+        format!(" {} {}", "-".repeat(42), "-".repeat(20)),
     ] {
         let err = StepFile::parse(Path::new(STEP), text.as_bytes()).expect_err(&text);
         assert!(
