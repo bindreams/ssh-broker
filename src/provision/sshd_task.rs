@@ -129,8 +129,8 @@ fn append(out: &mut impl std::io::Write, line: &str) -> std::io::Result<()> {
 
 /// The verb's side: take the step's lock with `lock`, empty the report at `path`, then run `step`, whose every
 /// line is appended to the report and is in the file when `say` returns. When `step` has returned and every line
-/// was written, [`REPORT_END`] is appended: a report that is missing a line never closes. The lock is let go of
-/// after that, on return. Without the lock or without a report to write to nothing is run: `install` takes the
+/// was written, [`REPORT_END`] is appended: a report that is missing a line never closes. The lock is never let
+/// go of: the system lets it go when the process exits. Without the lock or without a report to write to nothing is run: `install` takes the
 /// report for the proof that the run has begun and a free lock for the proof that it has ended
 /// ([`wait_for_step`]), and the words of a step with no report would be lost.
 pub fn write_report<L>(
@@ -138,9 +138,16 @@ pub fn write_report<L>(
     lock: impl FnOnce() -> anyhow::Result<L>,
     step: impl FnOnce(&mut dyn FnMut(LineKind, &str)),
 ) -> anyhow::Result<()> {
-    let _lock = lock()?;
-    let mut file = std::fs::File::create(path).with_context(|| format!("empty the report {}", path.display()))?;
-    write_lines(&mut file, step).with_context(|| format!("write the report {}", path.display()))
+    let lock = lock()?;
+    let written = std::fs::File::create(path)
+        .with_context(|| format!("empty the report {}", path.display()))
+        .and_then(|mut file| {
+            write_lines(&mut file, step).with_context(|| format!("write the report {}", path.display()))
+        });
+    // Held until the process exits, when the system lets it go: a free lock tells `install` the step is over and the
+    // exe may be replaced, which is not so while this process still runs from it.
+    std::mem::forget(lock);
+    written
 }
 
 /// [`write_report`] over a writer that is already open: the first line that cannot be written is the error, and

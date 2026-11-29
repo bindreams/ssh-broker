@@ -263,10 +263,11 @@ impl Drop for HeldLock<'_> {
     }
 }
 
-/// `install` takes a report for the proof that the run has begun, and a free lock for the proof that it has ended:
-/// the lock is taken before the report is created, and let go of only once the report is closed.
+/// `install` takes a report for the proof that the run has begun, and a free lock for the proof that it has ended,
+/// after which it may replace the exe: the lock is taken before the report is created, and is never let go of by
+/// the verb, so the system lets it go only when the process exits.
 #[test]
-fn the_verb_holds_the_lock_from_before_it_creates_the_report_until_the_report_is_closed() {
+fn the_verb_holds_the_lock_from_before_it_creates_the_report_until_its_process_exits() {
     let dir = std::env::temp_dir().join(format!("sb-report-lock-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("install-sshd.log");
@@ -291,14 +292,7 @@ fn the_verb_holds_the_lock_from_before_it_creates_the_report_until_the_report_is
     .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 
-    assert_eq!(
-        events.into_inner(),
-        [
-            "lock taken; report there: false",
-            "step",
-            "lock let go of; report closed: true"
-        ]
-    );
+    assert_eq!(events.into_inner(), ["lock taken; report there: false", "step"]);
 }
 
 /// Without the lock, `install` could find the report and a free lock while the step runs, and take it for ended.

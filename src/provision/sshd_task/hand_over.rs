@@ -84,8 +84,8 @@ pub fn hand_over(task: &mut dyn SshdTask, report: &Path, exe: &Path, say: &mut S
         }
         Ok(WaitOutcome::NothingSeen { bound }) => {
             warn(&format!(
-                "the task {INSTALL_SSHD_TASK} was started, and for {} s there was no report at {} and no process of \
-                 the step; the task may still start the step and do it, and nothing is known of what it does. \
+                "the task {INSTALL_SSHD_TASK} was started, and for {} s there was no report at {} and the step's \
+                 lock was never held; the task may still start the step and do it, and nothing is known of what it does. \
                  {BLOCKS_THE_NEXT_INSTALL} End and remove the task {} when it is not wanted; if the step has started \
                  meanwhile, ending it can leave sshd stopped. {CHECK_SSHD}",
                 bound.as_secs(),

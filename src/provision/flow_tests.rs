@@ -163,8 +163,8 @@ fn an_earlier_sshd_step_with_no_report_and_no_process_for_the_bound_stops_instal
     assert_eq!(
         text,
         format!(
-            "the task ssh-broker-install-sshd is registered, and for 60 s there was no report at {REPORT} and no \
-             process of the step, so install went no further. The task may still start the step and do it. End and \
+            "the task ssh-broker-install-sshd is registered, and for 60 s there was no report at {REPORT} and the \
+             step's lock was never held, so install went no further. The task may still start the step and do it. End and \
              remove the task (`schtasks /End /TN ssh-broker-install-sshd`, then `schtasks /Delete /TN \
              ssh-broker-install-sshd /F`, elevated) when it is not wanted; if the step has started meanwhile, ending \
              it can leave sshd stopped. Check sshd at this PC: `sc query sshd`; start it with `net start sshd` if it \

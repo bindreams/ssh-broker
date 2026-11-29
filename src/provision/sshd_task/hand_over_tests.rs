@@ -340,8 +340,8 @@ fn a_step_with_no_report_and_no_process_for_the_bound_is_taken_as_proof_of_nothi
     assert_eq!(
         said(&log).last().unwrap(),
         &format!(
-            "Err: the task {TASK} was started, and for 60 s there was no report at {REPORT} and no process of the \
-             step; the task may still start the step and do it, and nothing is known of what it does. While the task \
+            "Err: the task {TASK} was started, and for 60 s there was no report at {REPORT} and the step's lock \
+             was never held; the task may still start the step and do it, and nothing is known of what it does. While the task \
              is registered and its report is not there, the next install stops at its wait for it. End and remove \
              the task (`schtasks /End /TN {TASK}`, then `schtasks /Delete /TN {TASK} /F`, elevated) when it is not \
              wanted; if the step has started meanwhile, ending it can leave sshd stopped. Check sshd at this PC: `sc \
