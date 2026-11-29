@@ -1362,6 +1362,8 @@ fn a_close_without_a_byte_is_not_a_hand_back() {
 
 // A connection that ends after the agent answered -----
 
+use crate::test_support::said;
+
 const CLOSED_WITHOUT_EXIT: &str = "ssh-broker: the agent closed the connection without sending an exit status; \
                                    whether what it was running finished is not known\n";
 
@@ -1404,7 +1406,7 @@ fn a_command_whose_agent_closes_after_serving_without_an_exit_status_exits_255_a
     assert_eq!(agent.finish(), 1);
 
     assert_eq!(relayed, Some(255));
-    assert_eq!(String::from_utf8(stderr).unwrap(), CLOSED_WITHOUT_EXIT);
+    assert_eq!(said(stderr), CLOSED_WITHOUT_EXIT);
 }
 
 /// A command whose connection the agent resets after `Serving` exits 254 and says the connection failed, with the
@@ -1450,10 +1452,7 @@ fn a_command_whose_connection_breaks_after_serving_exits_254_and_says_so() {
 
     assert_eq!(relayed, Some(254));
     let reset = std::io::Error::from_raw_os_error(10054); // WSAECONNRESET
-    assert_eq!(
-        String::from_utf8(stderr).unwrap(),
-        failed_line(&format!("transport read failed: {reset}"))
-    );
+    assert_eq!(said(stderr), failed_line(&format!("transport read failed: {reset}")));
 }
 
 /// A session with a terminal, with and without a command, whose connection ends after the agent answered says why
@@ -1501,14 +1500,15 @@ fn a_session_with_a_terminal_whose_connection_ends_after_the_answer_says_why_aft
 
             assert_eq!(attempts, 1, "{n}-{m}: nothing connects again");
             assert_eq!(relayed, Some(code), "{n}-{m}");
-            assert_eq!(String::from_utf8(stderr).unwrap(), line, "{n}-{m}");
+            assert_eq!(said(stderr), line, "{n}-{m}");
         }
     }
 }
 
-/// A session with a terminal whose input worker failed on its own shut the connection down itself, so the pump's
-/// end says nothing of the agent: the line names the input's failure, and the code is the pump's. An exit status
-/// that came first is the code, with no line.
+/// A session with a terminal whose input worker failed on its own shut the connection down itself, so an end of the
+/// pump that the shutdown gives (a close or a failed read) says nothing of the agent: the line names the input's
+/// failure, and the code is the pump's. An end the shutdown cannot give gets its own line; an exit status that came
+/// first is the code, with no line.
 #[test]
 fn a_session_whose_input_failed_says_so_and_not_that_the_agent_did() {
     use super::Interactive;
@@ -1516,13 +1516,26 @@ fn a_session_whose_input_failed_says_so_and_not_that_the_agent_did() {
     use crate::shim::Pumped;
     let input_line = "ssh-broker: the session's input failed (the console's input could not be read: the cause); \
                       whether what it was running finished is not known\n";
+    let protocol_line = failed_line("protocol error: stream truncated");
+    let sink_line = "ssh-broker: the agent's answer could not be relayed (sink failed: stdout is closed); whether \
+                     what it was running finished is not known\n";
     type End = fn() -> Result<Outcome, PumpError>;
-    let ends: [(End, i32, &str); 3] = [
+    let ends: [(End, i32, &str); 5] = [
         (|| Ok(Outcome::PeerClosed), 255, input_line),
         (
             || Err(PumpError::Transport(std::io::ErrorKind::ConnectionAborted.into())),
             254,
             input_line,
+        ),
+        (
+            || Err(PumpError::Protocol(anyhow::anyhow!("stream truncated"))),
+            254,
+            &protocol_line,
+        ),
+        (
+            || Err(PumpError::Sink(anyhow::anyhow!("stdout is closed"))),
+            254,
+            sink_line,
         ),
         (|| Ok(Outcome::Exited(3)), 3, ""),
     ];
@@ -1553,7 +1566,7 @@ fn a_session_whose_input_failed_says_so_and_not_that_the_agent_did() {
         .unwrap();
 
         assert_eq!(relayed, Some(code), "{n}");
-        assert_eq!(String::from_utf8(stderr).unwrap(), line, "{n}");
+        assert_eq!(said(stderr), line, "{n}");
     }
 }
 

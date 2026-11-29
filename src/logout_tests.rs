@@ -2,7 +2,7 @@
 use super::*;
 use crate::protocol::{ExitCode, FrameKind, FrameReader, Handshake, Mode, Stream, write_frame};
 use crate::relay::write_data;
-use crate::test_support::ClosedStream;
+use crate::test_support::{ClosedStream, said};
 use std::io::Cursor;
 
 /// What an agent would send: stderr text, then an exit code.
@@ -53,6 +53,7 @@ fn a_reply_that_begins_with_the_answer_serving_is_a_failure() {
     server_says.extend(reply("bye\r\n", 0));
     let (code, err, _) = logout(server_says);
     assert_eq!(code, 254);
+    let err = said(err);
     assert!(
         err.starts_with("ssh-broker: the agent's answer could not be relayed (") && err.contains("Serving"),
         "{err}"
@@ -67,7 +68,7 @@ fn a_reply_that_hands_the_request_back_is_254_and_says_why() {
     let (code, err, _) = logout(server_says);
     assert_eq!(code, 254);
     assert_eq!(
-        err,
+        said(err),
         "ssh-broker: the agent handed the request back, which it never does: the reason\n"
     );
 }
@@ -108,7 +109,7 @@ fn a_crash_after_a_frame_is_not_unanswered() {
         "the exec relay's code for a peer that closed without an exit"
     );
     assert_eq!(
-        err,
+        said(err),
         "partial\r\nssh-broker: the agent closed the connection without sending an exit status; whether what it was \
          running finished is not known\n"
     );
@@ -144,7 +145,7 @@ fn a_connection_that_breaks_after_a_frame_exits_254_and_says_so() {
     assert_eq!(code, 254);
     let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
     assert_eq!(
-        String::from_utf8(err).unwrap(),
+        said(err),
         format!(
             "partial\r\nssh-broker: the connection to the agent failed (transport read failed: {reset}); whether what \
              it was running finished is not known\n"

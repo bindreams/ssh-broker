@@ -67,7 +67,7 @@ pub fn is_blank_command(command: &str) -> bool {
 /// socket close as a *disconnect* and kills the child, whereas stdin-EOF is signalled by an empty
 /// `DATA(Stdin)` marker. Closing `tx` at stdin EOF would therefore kill a child that is still
 /// producing output.
-pub fn run_exec_on<R, W, O, E, I>(rx: R, tx: W, hs: &Handshake, out: O, err: E, stdin: I) -> anyhow::Result<i32>
+pub fn run_exec_on<R, W, O, E, I>(rx: R, tx: W, hs: &Handshake, out: O, mut err: E, stdin: I) -> anyhow::Result<i32>
 where
     R: Read,
     W: Write + Send + 'static,
@@ -79,7 +79,6 @@ where
         Started::Ready(keep) => keep,
         Started::Closed(e) => return Err(e),
     };
-    let mut err = LineStream::new(err);
     let pumped = pump_exec(rx, out, &mut err, keep_open.forwarding(stdin));
     if let Some(cause) = pumped.handed_back() {
         anyhow::bail!("the agent handed the session back instead of running it: {cause}");
@@ -87,7 +86,7 @@ where
     // Route the outcome through the shared exit-code policy so a dead agent (PeerClosed) is
     // 255 and a protocol error is 254 — never the in-band exit 1 that would be
     // indistinguishable from a real command's failure (e.g. `findstr`/`grep` no-match).
-    Ok(pumped.finish(&mut err))
+    Ok(pumped.finish(&mut err, None))
 }
 
 /// Read the agent's side of an EXEC session until its `EXIT` frame or the end of the connection. `forward` is
@@ -163,61 +162,31 @@ impl Pumped {
 
     /// The client's exit code (see [`map_outcome`]). Every end but an exit status first writes one line on `stderr`
     /// naming the cause, [`text::agent_ended_unanswered`] and 255 for a connection the agent ended before a byte
-    /// ([`Pumped::no_answer`]); the line starts a line of its own, and one that cannot be written leaves the code as
-    /// it is. Take a session's hand-back ([`Pumped::handed_back`]) before calling this, and an unanswered connection
-    /// that is to be tried again.
-    pub fn finish<W: Write>(self, stderr: &mut LineStream<W>) -> i32 {
+    /// ([`Pumped::no_answer`]). After the agent has sent anything, the line is preceded by a line break. A line that
+    /// cannot be written leaves the code as it is. Take a session's hand-back ([`Pumped::handed_back`]) before
+    /// calling this, and an unanswered connection that is to be tried again.
+    ///
+    /// `input_failure`: the client's own input failed with this and shut the connection down, so a close or a failed
+    /// read, which that shutdown gives, is named as the input's failure.
+    pub fn finish(self, stderr: &mut dyn Write, input_failure: Option<&anyhow::Error>) -> i32 {
         if self.no_answer() {
-            stderr.say(text::agent_ended_unanswered());
+            let _ = writeln!(stderr, "{}", text::agent_ended_unanswered());
             return 255;
         }
-        let line = match &self.outcome {
-            Ok(Outcome::PeerClosed) => Some(text::agent_closed_without_exit_status().to_owned()),
-            Err(e) if e.peer_gone() => Some(text::agent_connection_failed(&error_chain(e))),
-            Err(e) => Some(text::agent_answer_not_relayed(&error_chain(e))),
-            Ok(Outcome::HandedBack(cause)) => Some(text::request_handed_back(cause)),
-            Ok(Outcome::Exited(_)) => None,
+        let line = match (&self.outcome, input_failure) {
+            (Ok(Outcome::Exited(_)), _) => None,
+            (Ok(Outcome::PeerClosed) | Err(PumpError::Transport(_)), Some(failure)) => {
+                Some(text::session_input_failed(&format!("{failure:#}")))
+            }
+            (Ok(Outcome::PeerClosed), None) => Some(text::agent_closed_without_exit_status().to_owned()),
+            (Err(e), _) if e.peer_gone() => Some(text::agent_connection_failed(&error_chain(e))),
+            (Err(e), _) => Some(text::agent_answer_not_relayed(&error_chain(e))),
+            (Ok(Outcome::HandedBack(cause)), _) => Some(text::request_handed_back(cause)),
         };
         if let Some(line) = line {
-            stderr.say(&line);
+            let _ = write!(stderr, "\n{line}\n");
         }
         map_outcome(self.outcome)
-    }
-}
-
-/// A stream that knows whether what was written to it last ended a line, so that a line of the client's own, after
-/// the agent's output stopped in the middle of one, starts on a line of its own.
-pub struct LineStream<W> {
-    inner: W,
-    mid_line: bool,
-}
-
-impl<W: Write> LineStream<W> {
-    pub fn new(inner: W) -> LineStream<W> {
-        LineStream { inner, mid_line: false }
-    }
-
-    /// Write `line` and a line end, after a line end of its own when the stream is in the middle of a line. A
-    /// failure to write is ignored.
-    pub fn say(&mut self, line: &str) {
-        if self.mid_line {
-            let _ = writeln!(self);
-        }
-        let _ = writeln!(self, "{line}");
-    }
-}
-
-impl<W: Write> Write for LineStream<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        if let Some(&last) = buf[..n].last() {
-            self.mid_line = last != b'\n';
-        }
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
     }
 }
 

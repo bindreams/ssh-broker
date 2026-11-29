@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 
 use crate::protocol::{FrameKind, FrameReader, Stream, write_frame};
 use crate::relay::{FrameSink, Outcome};
-use crate::shim::{LineStream, PROTOCOL_VIOLATION_CODE, closed_twice_message, map_outcome, peer_gone, pump_heard};
+use crate::shim::{PROTOCOL_VIOLATION_CODE, closed_twice_message, map_outcome, peer_gone, pump_heard};
 
 /// The exit code when the agent could not be reached for a reason other than not being there.
 pub const UNREACHABLE_CODE: i32 = 4;
@@ -76,12 +76,11 @@ pub fn ask_with<R: Read, W: Write>(
     if let Err(asked) = send_request(tx, err, kind, payload, what) {
         return asked;
     }
-    let mut err = LineStream::new(err);
-    let pumped = pump_heard(rx, &mut FrameReader::new(), &mut ReplySink { out, err: &mut err });
+    let pumped = pump_heard(rx, &mut FrameReader::new(), &mut ReplySink { out, err: &mut *err });
     if pumped.no_answer() {
         return Asked::Unanswered;
     }
-    Asked::Code(pumped.finish(&mut err))
+    Asked::Code(pumped.finish(err, None))
 }
 
 /// Connect with `connect`, run `ask` on the connection, and hand its exit code to `exit` **while the

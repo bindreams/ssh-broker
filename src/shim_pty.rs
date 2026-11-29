@@ -24,12 +24,12 @@ use crate::protocol::{
     ConsentAnswer, ConsentReply, ConsentRequest, ConsentWithdrawal, ElevationPolicy, FrameKind, FrameReader, Handshake,
     Launch, Stream, write_frame,
 };
-use crate::relay::{FrameSink, Outcome, write_data};
+use crate::relay::{FrameSink, write_data};
 use crate::shell::{self, Session, StartError};
 use crate::shim::{
-    Fallback, LineStream, MouseModeSniffer, PROTOCOL_VIOLATION_CODE, Pumped, Started, XtwinopsFilter,
-    closed_twice_message, decide_fallback, fail_open, is_blank_command, make_handshake, map_outcome, peer_gone,
-    pump_exec, pump_heard, size_to_resize, start_exec_input,
+    Fallback, MouseModeSniffer, PROTOCOL_VIOLATION_CODE, Pumped, Started, XtwinopsFilter, closed_twice_message,
+    decide_fallback, fail_open, is_blank_command, make_handshake, peer_gone, pump_exec, pump_heard, size_to_resize,
+    start_exec_input,
 };
 use crate::shim_offer::{Absent, Folder, Prompting, Rescue, Rescued, Stance, blank_command_ends_run, stance};
 use crate::socket_loc::SocketLocation;
@@ -224,7 +224,7 @@ enum Interactive {
     /// The relay ran; see [`Pumped`].
     Pumped(Pumped),
     /// The relay ran, and its input worker failed on its own ([`InputEnd::Failed`]) and shut the connection down, so
-    /// the pump's end says nothing of the agent.
+    /// a close or a failed read at the pump's end says nothing of the agent.
     InputFailed(Pumped, anyhow::Error),
     /// There is no console to relay: fail open.
     NoConsole,
@@ -290,18 +290,10 @@ fn try_relay_with(
                     return Ok(None);
                 }
                 // The console is restored, so stderr is safe.
-                return Ok(Some(pumped.finish(&mut LineStream::new(stderr))));
+                return Ok(Some(pumped.finish(stderr, None)));
             }
-            Interactive::InputFailed(pumped, failure) => {
-                // The worker started on `Serving`, so the agent answered and handed nothing back.
-                return Ok(Some(match pumped.outcome {
-                    Ok(Outcome::Exited(code)) => code,
-                    outcome => {
-                        let _ = writeln!(stderr, "{}", text::session_input_failed(&format!("{failure:#}")));
-                        map_outcome(outcome)
-                    }
-                }));
-            }
+            // The console is restored here too.
+            Interactive::InputFailed(pumped, failure) => return Ok(Some(pumped.finish(stderr, Some(&failure)))),
             Interactive::NoConsole => return Ok(None),
         }
     }
@@ -382,17 +374,16 @@ pub(crate) fn relay_exec(
     let (rx, tx) = afunix::split(conn)?;
     // EXEC ignores cols/rows
     let hs = make_handshake(&Some(cmd.to_owned()), false, Launch::Shell, term(), 80, 24, elevation);
-    let mut stderr = LineStream::new(stderr);
     // Held until the session is over: the agent takes a close for a disconnect.
     let pumped = match start_exec_input(tx, &hs)? {
-        Started::Ready(keep_open) => pump_exec(rx, std::io::stdout(), &mut stderr, keep_open.forwarding(stdin)),
+        Started::Ready(keep_open) => pump_exec(rx, std::io::stdout(), &mut *stderr, keep_open.forwarding(stdin)),
         Started::Closed(e) => Pumped::closed(e),
     };
     if let Some(cause) = pumped.handed_back() {
-        hand_back_to_fail_open(cause, &mut stderr);
+        hand_back_to_fail_open(cause, stderr);
         return Ok(None);
     }
-    Ok(Some(pumped.finish(&mut stderr)))
+    Ok(Some(pumped.finish(stderr, None)))
 }
 
 /// Say, before the shim runs a session itself, that the agent handed it back and why. Both modes: the console

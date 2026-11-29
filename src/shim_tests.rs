@@ -2,7 +2,7 @@
 //! duplex transport), the fail-open decision, and the pure helpers. The Windows console
 //! PTY path (raw mode, `ReadConsoleInputW`) is exercised on a real Windows host end-to-end.
 use super::{
-    ExecOutSink, Fallback, LineStream, MouseModeSniffer, XtwinopsFilter, decide_fallback, fail_open, is_blank_command,
+    ExecOutSink, Fallback, MouseModeSniffer, XtwinopsFilter, decide_fallback, fail_open, is_blank_command,
     make_handshake, map_outcome, size_to_resize, spawn_line,
 };
 use crate::protocol::{
@@ -10,7 +10,7 @@ use crate::protocol::{
     write_frame,
 };
 use crate::relay::{FrameSink, Outcome, TestSink, duplex, write_data, write_hand_back, write_serving};
-use crate::test_support::asked_policies;
+use crate::test_support::{asked_policies, said};
 use std::io::Write;
 
 #[test]
@@ -183,7 +183,7 @@ fn exec_shim_dead_agent_is_255_not_command_failure() {
     assert_eq!(code, 255, "a dead agent (no EXIT frame) must map to 255");
     assert_eq!(out, b"partial output");
     assert_eq!(
-        String::from_utf8(err).unwrap(),
+        said(err),
         "ssh-broker: the agent closed the connection without sending an exit status; whether what it was running \
          finished is not known\n"
     );
@@ -949,7 +949,7 @@ fn a_refusal_in_place_of_the_answer_does_not_start_the_input_either() {
     let mut err = Vec::new();
     let pumped = pump_exec(refusal.as_slice(), Vec::new(), &mut err, keep.forwarding(stdin));
 
-    assert_eq!(pumped.finish(&mut LineStream::new(Vec::new())), 255);
+    assert_eq!(pumped.finish(&mut Vec::new(), None), 255);
     assert_eq!(err, b"no");
     was_dropped.recv().expect("the input is dropped with the pump");
     assert_eq!(reads.load(Ordering::SeqCst), 0);
@@ -1126,12 +1126,8 @@ fn a_connection_that_ends_without_the_exit_status_after_the_agent_spoke_is_said_
     ];
     for (name, outcome, heard, code, line) in cases {
         let mut err = Vec::new();
-        assert_eq!(
-            Pumped { outcome, heard }.finish(&mut LineStream::new(&mut err)),
-            code,
-            "{name}"
-        );
-        assert_eq!(String::from_utf8(err).unwrap(), line, "{name}");
+        assert_eq!(Pumped { outcome, heard }.finish(&mut err, None), code, "{name}");
+        assert_eq!(said(err), line, "{name}");
     }
 }
 
@@ -1142,7 +1138,7 @@ fn a_broken_stderr_does_not_change_the_code_of_a_connection_that_ended() {
     let reset = || Err(PumpError::Transport(std::io::ErrorKind::ConnectionReset.into()));
     for (outcome, code) in [(Ok(Outcome::PeerClosed), 255), (reset(), 254)] {
         let pumped = Pumped { outcome, heard: true };
-        assert_eq!(pumped.finish(&mut LineStream::new(ClosedStream)), code);
+        assert_eq!(pumped.finish(&mut ClosedStream, None), code);
     }
 }
 
@@ -1156,7 +1152,7 @@ fn the_pump_notes_whether_the_agent_sent_a_byte() {
     write_frame(&mut exit, FrameKind::Exit, &ExitCode(3).encode()).unwrap();
     let pumped = super::pump_heard(&mut exit.as_slice(), &mut FrameReader::new(), &mut TestSink::default());
     assert!(pumped.heard && !pumped.no_answer());
-    assert_eq!(pumped.finish(&mut LineStream::new(Vec::new())), 3);
+    assert_eq!(pumped.finish(&mut Vec::new(), None), 3);
 }
 
 #[test]
