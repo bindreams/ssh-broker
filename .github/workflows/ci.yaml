@@ -100,7 +100,7 @@ jobs:
     needs: platforms
     runs-on: ${{ matrix.os }}
     # A failure bound, not a pace: the Windows run takes about an hour since each elevate test takes the machine alone.
-    timeout-minutes: 330
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.platforms.outputs.matrix) }}
@@ -109,42 +109,6 @@ jobs:
 
       - name: Install pinned toolchain
         run: rustup toolchain install
-
-      # DIAGNOSTIC (revert): a debugger for the rig's dumps of a hung client (`sshd_rig::hang_report`): the image's cdb,
-      # else procdump; symbols from Microsoft's server and, for the arm64 runner's OpenSSH, from its release.
-      - name: Hang dumper (DIAGNOSTIC)
-        if: runner.os == 'Windows'
-        run: |
-          $arch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'arm64' } else { 'x64' }
-          $cdb = Join-Path ${env:ProgramFiles(x86)} "Windows Kits\10\Debuggers\$arch\cdb.exe"
-          if (Test-Path -LiteralPath $cdb) {
-            "SB_DIAG_CDB=$cdb" >> $env:GITHUB_ENV
-            Write-Output "cdb: $cdb"
-          } else {
-            $zip = Join-Path $env:RUNNER_TEMP 'Procdump.zip'
-            Invoke-WebRequest -Uri 'https://download.sysinternals.com/files/Procdump.zip' -OutFile $zip
-            $expected = '5fe68e81632f13188930affff20a9a9910170bae654360850d3108cead708a2d'
-            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
-            if ($actual -ne $expected) { throw "$zip has SHA-256 $actual, expected $expected" }
-            $dir = Join-Path $env:RUNNER_TEMP 'procdump'
-            Expand-Archive -LiteralPath $zip -DestinationPath $dir
-            $exe = if ($arch -eq 'arm64') { 'procdump64a.exe' } else { 'procdump64.exe' }
-            "SB_DIAG_PROCDUMP=$(Join-Path $dir $exe)" >> $env:GITHUB_ENV
-            Write-Output "no cdb at $cdb; procdump: $(Join-Path $dir $exe)"
-          }
-          $sympath = 'srv*C:\symcache*https://msdl.microsoft.com/download/symbols'
-          if ($arch -eq 'arm64') {
-            $zip = Join-Path $env:RUNNER_TEMP 'OpenSSH-ARM64_Symbols.zip'
-            Invoke-WebRequest -Uri 'https://github.com/PowerShell/Win32-OpenSSH/releases/download/v9.5.0.0p1-Beta/OpenSSH-ARM64_Symbols.zip' -OutFile $zip
-            $expected = '25ebdddeaae1f17f21aa7880c98c6c86554e93b20f15dc0c92ba917abe5d9bf1'
-            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
-            if ($actual -ne $expected) { throw "$zip has SHA-256 $actual, expected $expected" }
-            $dir = Join-Path $env:RUNNER_TEMP 'openssh-symbols'
-            Expand-Archive -LiteralPath $zip -DestinationPath $dir
-            $sympath = "$(Join-Path $dir 'OpenSSH-ARM64_Symbols');$sympath"
-          }
-          "_NT_SYMBOL_PATH=$sympath" >> $env:GITHUB_ENV
-          Write-Output "_NT_SYMBOL_PATH=$sympath"
 
       # A test waits for a Security event, which the system writes only with the auditing on: a refused logon
       # (`a_stale_password_is_not_visible_in_the_last_result`, 4625).
@@ -245,24 +209,7 @@ jobs:
         run: Start-Service seclogon
 
       - name: cargo nextest
-        if: runner.os != 'Windows'
         run: cargo nextest run --locked --profile ci
-
-      # DIAGNOSTIC (revert): the terminal tests through sshd, round after round until one fails.
-      - name: cargo nextest (DIAGNOSTIC terminal stall rounds)
-        if: runner.os == 'Windows'
-        timeout-minutes: 280
-        run: |
-          $filter = 'binary(real_sshd_windows) | binary(shell_sshd_windows) | binary(prompt_path_windows)'
-          $round = 0
-          do {
-            $round++
-            Write-Output "=== DIAGNOSTIC round $round ==="
-            cargo nextest run --locked --profile ci -E $filter
-            $code = $LASTEXITCODE
-          } while ($code -eq 0)
-          Write-Output "=== DIAGNOSTIC round $round failed ==="
-          exit $code
 
       - name: Disk report (after nextest)
         if: (success() || failure()) && runner.os == 'Windows'
@@ -280,7 +227,7 @@ jobs:
       # state: it is over when the task is ready again and its last result has moved off "never run" (267011);
       # the task's last result is the exit code of the test binary, which fails this step when it is not 0.
       - name: M3 tests outside any job
-        if: false # DIAGNOSTIC (revert): (success() || failure()) && runner.os == 'Windows'
+        if: (success() || failure()) && runner.os == 'Windows'
         run: |
           $built = cargo test --locked --test session_on_demand_windows --no-run --message-format=json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -331,11 +278,11 @@ jobs:
 
       # The tests that take the machine alone (`machine::exclusive()`) run after the rest, one at a time.
       - name: cargo nextest (machine-exclusive tests)
-        if: (success() || failure()) && runner.os != 'Windows' # DIAGNOSTIC (revert)
+        if: success() || failure()
         run: cargo nextest run --locked --profile ci-exclusive --test-threads 1 --no-tests pass
 
       - name: Doctests
-        if: (success() || failure()) && runner.os != 'Windows' # DIAGNOSTIC (revert)
+        if: success() || failure()
         run: cargo test --locked --doc
 
       - name: Disk report (end)

@@ -217,81 +217,6 @@ fn pids_named(line: &str) -> Vec<u32> {
         .collect()
 }
 
-/// DIAGNOSTIC (revert): what each process of `pids` is blocked on, read by cdb attached without stopping it (its
-/// PEB's standard handles, every thread's stack and registers, each handle's type), and a full dump of it in
-/// `KEPT_LOGS_DIR\dumps`; with procdump in place of cdb, the dump only. CI names the tool (`SB_DIAG_CDB`,
-/// `SB_DIAG_PROCDUMP`) and the symbols (`_NT_SYMBOL_PATH`).
-pub fn hang_report(pids: &[u32]) -> String {
-    use std::os::windows::io::AsRawHandle as _;
-    let dumps = Path::new(KEPT_LOGS_DIR).join("dumps");
-    if let Err(e) = std::fs::create_dir_all(&dumps) {
-        return format!("--- could not make {}: {e} ---\n", dumps.display());
-    }
-    pids.iter()
-        .map(|&pid| {
-            let n = next_login_number();
-            let dump = dumps.join(format!("{pid}-{n}.dmp"));
-            let out = dumps.join(format!("{pid}-{n}.txt"));
-            let mut command = if let Ok(cdb) = std::env::var("SB_DIAG_CDB") {
-                let mut command = Command::new(cdb);
-                command.args(["-pv", "-p", &pid.to_string(), "-c"]).arg(format!(
-                    ".echo ==== peb; !peb; .echo ==== stacks; ~*kn 80; .echo ==== registers; ~* r; \
-                     .echo ==== handles; !handle 0 3; .dump /ma /o {}; q",
-                    dump.display()
-                ));
-                command
-            } else if let Ok(procdump) = std::env::var("SB_DIAG_PROCDUMP") {
-                let mut command = Command::new(procdump);
-                command.args(["-accepteula", "-ma", &pid.to_string()]).arg(&dump);
-                command
-            } else {
-                return format!("--- no dumper for {pid}: neither SB_DIAG_CDB nor SB_DIAG_PROCDUMP is set ---\n");
-            };
-            let file = match std::fs::File::create(&out) {
-                Ok(file) => file,
-                Err(e) => return format!("--- could not make {}: {e} ---\n", out.display()),
-            };
-            let errors = file.try_clone().expect("clone the dumper's output file");
-            let child = command
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(Stdio::null())
-                .stdout(file)
-                .stderr(errors)
-                .spawn();
-            let mut child = match child {
-                Ok(child) => child,
-                Err(e) => return format!("--- the dumper did not start for {pid}: {e} ---\n"),
-            };
-            let handle = windows::Win32::Foundation::HANDLE(child.as_raw_handle());
-            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::bounded_wait::wait_for_exit(handle, child.id(), "the dumper", Duration::from_secs(600), &[])
-            }));
-            if ended.is_err() {
-                let _ = child.kill();
-            }
-            let _ = child.wait();
-            format!(
-                "--- the dumper on process {pid} (exit {:?}; dump {}) ---\n{}\n",
-                ended.ok(),
-                dump.display(),
-                std::fs::read_to_string(&out).unwrap_or_else(|e| format!("(no {}: {e})", out.display()))
-            )
-        })
-        .collect()
-}
-
-/// DIAGNOSTIC (revert): [`hang_report`] on `pid` and its descendants (the conhost of its console, scp's ssh).
-pub fn hang_report_tree(process: windows::Win32::Foundation::HANDLE, pid: u32) -> String {
-    let mut pids = vec![pid];
-    pids.extend(
-        crate::process_list::descendants(process, pid)
-            .members
-            .iter()
-            .map(|member| member.pid),
-    );
-    hang_report(&pids)
-}
-
 /// Where a failed test keeps the logs of an account's shim and agent, which the account's removal would delete. A
 /// fixed path: the CI job uploads it with sshd's log when the tests fail.
 pub const KEPT_LOGS_DIR: &str = r"C:\ProgramData\sb-sshd-evidence";
@@ -553,16 +478,10 @@ impl SshSession {
     /// Fail with `what`, what the session showed, what sshd logged for its connection (read while the client
     /// still holds it), and the login's diagnostics.
     pub fn fail(&self, what: &str) -> ! {
-        use std::os::windows::io::AsRawHandle as _;
-        let hang = hang_report_tree(
-            windows::Win32::Foundation::HANDLE(self.child.as_raw_handle()),
-            self.child.id(),
-        );
         panic!(
-            "{what}; the session showed:\n{}\n{}{}{}",
+            "{what}; the session showed:\n{}\n{}{}",
             self.text(),
             sshd_log_of_clients(&[self.child.id()]),
-            hang,
             (self.diagnostics)()
         )
     }
@@ -1003,7 +922,7 @@ pub fn run_client(mut command: Command, hold_stdin: bool, scratch: &Path) -> Out
                 .iter()
                 .map(|member| member.pid),
         );
-        sshd_log_of_clients(&pids) + &hang_report(&pids)
+        sshd_log_of_clients(&pids)
     };
     let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         crate::bounded_wait::wait_for_exit_reporting(

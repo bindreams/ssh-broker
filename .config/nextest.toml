@@ -30,11 +30,6 @@ default-filter = 'not (binary(session_on_demand_windows) & test(/^logon_with_sec
 # timed out.
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "1s" }
 
-# DIAGNOSTIC (revert): a hung client's dumps (sshd_rig::hang_report) take minutes of the test's time.
-[[profile.ci.overrides]]
-filter = 'binary(real_sshd_windows) | binary(shell_sshd_windows) | binary(prompt_path_windows)'
-slow-timeout = { period = "120s", terminate-after = 30, grace-period = "1s" }
-
 # A test that makes an account ends it in its teardown, which for a secondary-logon account whose hive
 # stays loaded waits `UNLOAD_BOUND` (120 s) in `profile::remove`, and each `logout` of a session whose logon the
 # product made waits up to `SESSION_END_BOUND` (360 s) for it to leave the system's list (a logon the Task
