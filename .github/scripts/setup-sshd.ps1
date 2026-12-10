@@ -19,6 +19,14 @@ Set-StrictMode -Version Latest
 
 [string[]]$lines = 'LogLevel DEBUG3', 'SyslogFacility LOCAL0'
 
+# What could start sshd besides the tests: its start type, its recovery actions, its triggers.
+function Show-SshdService {
+    foreach ($query in 'qc', 'qfailure', 'qfailureflag', 'qtriggerinfo') {
+        & sc.exe $query sshd
+        if ($LASTEXITCODE -ne 0) { throw "sc.exe $query sshd exited with $LASTEXITCODE" }
+    }
+}
+
 if ($env:RUNNER_ARCH -eq 'ARM64') {
     $msi = Join-Path $env:RUNNER_TEMP 'OpenSSH-ARM64-v9.5.0.0.msi'
     Invoke-WebRequest -Uri 'https://github.com/PowerShell/Win32-OpenSSH/releases/download/v9.5.0.0p1-Beta/OpenSSH-ARM64-v9.5.0.0.msi' -OutFile $msi
@@ -27,6 +35,11 @@ if ($env:RUNNER_ARCH -eq 'ARM64') {
     if ($actual -ne $expected) { throw "$msi has SHA-256 $actual, expected $expected" }
     $install = Start-Process msiexec.exe -ArgumentList '/i', "`"$msi`"", 'ADDLOCAL=Client,Server', '/qn', '/norestart' -Wait -PassThru
     if ($install.ExitCode -ne 0) { throw "msiexec exited with $($install.ExitCode)" }
+    'The sshd service as the MSI installed it:'
+    Show-SshdService
+    # The MSI restarts sshd at once whenever it exits on its own; the in-box service has no recovery actions.
+    & sc.exe failure sshd reset= 0 actions= ''
+    if ($LASTEXITCODE -ne 0) { throw "sc.exe failure sshd exited with $LASTEXITCODE" }
     $lines = @('AllowGroups administrators "openssh users"') + $lines
 }
 
@@ -59,5 +72,7 @@ Set-Content -LiteralPath $config -Value $text
 & $sshd -t
 if ($LASTEXITCODE -ne 0) { throw "$sshd -t refused $config" }
 Restart-Service sshd
+'The sshd service the tests run:'
+Show-SshdService
 
 "SSHD_DIR=$dir" >> $env:GITHUB_ENV
