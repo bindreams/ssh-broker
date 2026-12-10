@@ -35,10 +35,11 @@ if ($shell -ne $installed) { throw "sshd's DefaultShell is '$shell', not $instal
 # a login -----
 
 $account = 'sbrunasset'
-$password = 'Pw-{0}-Aa1!' -f [guid]::NewGuid().ToString('N')
-net user $account $password /add | Out-Null
+# 14 characters: `net user` asks before it takes a longer one.
+$password = 'Aa1!{0}' -f [guid]::NewGuid().ToString('N').Substring(0, 10)
+net user $account $password /add
 if ($LASTEXITCODE -ne 0) { throw "net user $account /add exited with $LASTEXITCODE" }
-net localgroup Administrators $account /add | Out-Null
+net localgroup Administrators $account /add
 if ($LASTEXITCODE -ne 0) { throw "net localgroup Administrators $account /add exited with $LASTEXITCODE" }
 
 # An administrator's keys are in the administrators' file, which only SYSTEM and Administrators may hold.
