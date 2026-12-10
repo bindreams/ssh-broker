@@ -120,24 +120,6 @@ fn expect_session(run: &mut PtyRun) {
         "the login fell back to a plain shell instead of starting a session:
 {shown}"
     );
-    without_psreadline(run);
-}
-
-/// Wait for a PowerShell prompt and then take PSReadLine out of that shell: see [`without_psreadline`].
-fn shell_up(run: &mut PtyRun) {
-    run.read_until(SHELL_PROMPT);
-    without_psreadline(run);
-}
-
-/// Take PSReadLine out of the shell, so the host's own reader reads the lines typed after this one.
-/// Under this harness the shell's PSReadLine cannot make its history mutex (`measure_named_objects`
-/// prints the denial; real sshd gives the shell a token that can, which `real_sshd_windows` asserts)
-/// and prints a crash report at every prompt. Input typed while a report is printing is no part of
-/// what these tests name, and one run lost it (the console went silent after the first character of
-/// `exit`).
-fn without_psreadline(run: &mut PtyRun) {
-    run.type_line("Remove-Module PSReadLine -ErrorAction SilentlyContinue; Write-Output ('psreadline' + '-off')");
-    run.read_until("psreadline-off");
 }
 
 /// The shell is the session's: the user's DPAPI works in it, which the plain shell of the shim's network
@@ -156,18 +138,21 @@ fn assert_relayed(run: &mut PtyRun) {
     );
 }
 
-/// Print whether the shell can make a named kernel object: a PowerShell prompt's PSReadLine makes one
-/// and crashes without it. A measurement, not a check.
-fn measure_named_objects(run: &mut PtyRun, which: &str) {
+/// The shell can make a named kernel object, which PSReadLine needs for its history: without one it fails
+/// at every prompt. These consoles run in the runner's session, whose object directory lets other accounts
+/// make objects only through the CI step "Let every account make named objects in the runner's session";
+/// session 0, where sshd starts shells, lets them anyway.
+fn assert_named_objects(run: &mut PtyRun) {
     run.type_line(
         "try { [void][Threading.Mutex]::new($false, 'sbprobe' + $PID); Write-Output ('mutex' + '-ok') } \
          catch { Write-Output ('mutex' + '-failed ' + $_.Exception.GetType().Name) }",
     );
     let found = run.read_until_any(&["mutex-ok", "mutex-failed"]);
-    let crashed = run.text().contains("Oops, something went wrong");
-    eprintln!(
-        "named objects in {which}: a mutex can{} be made; PSReadLine crashed at its first prompt: {crashed}",
-        if found == 0 { "" } else { "not" }
+    assert_eq!(
+        found,
+        0,
+        "the shell cannot make a named mutex, so PSReadLine fails at every prompt:\n{}",
+        run.text()
     );
 }
 
@@ -209,7 +194,7 @@ fn prompt_then_password_relays_into_a_background_session() {
          Write-Output ('dpapi' + '-ok') } catch { Write-Output ('dpapi' + '-failed ' + $_) }",
     );
     run.read_until("dpapi-ok");
-    measure_named_objects(&mut run, "a single relayed session");
+    assert_named_objects(&mut run);
     // Links a non-administrator made resolve (no RedirectionGuard on the shell).
     run.type_line(
         "New-Item -ItemType Junction -Path \"$env:TEMP\\sbjunction\" -Target $env:USERPROFILE | Out-Null; \
@@ -346,7 +331,7 @@ fn log_in_expecting_plain(run: &mut PtyRun, password: &str) {
     run.read_until(PROMPT);
     run.type_line(password);
     run.read_until(COST);
-    shell_up(run);
+    run.read_until(SHELL_PROMPT);
 }
 
 /// Elevated (CI only). The sentinel password is typed through the console; nothing the console
@@ -385,7 +370,7 @@ fn ctrl_c_gives_plain_shell() {
     run.read_until(PROMPT);
     run.ctrl_c();
     run.read_until(COST);
-    shell_up(&mut run);
+    run.read_until(SHELL_PROMPT);
     say(&mut run, "plain-shell-works");
     leave(&mut run);
 }
@@ -407,7 +392,7 @@ fn ctrl_d_gives_plain_shell() {
             run.ctrl_d_virtual_key();
         }
         run.read_until(COST);
-        shell_up(&mut run);
+        run.read_until(SHELL_PROMPT);
         leave(&mut run);
     }
 }
@@ -545,7 +530,7 @@ fn account_with_space_and_non_ascii_name_gets_a_session_through_the_prompt() {
     let mut run = start_run(&kit, &account);
     run.read_until(&format!("ssh-broker: {name} has no Windows session on this PC."));
     run.type_line(&account.password);
-    shell_up(&mut run);
+    run.read_until(SHELL_PROMPT);
     say(&mut run, "session-up");
     leave(&mut run);
 }
@@ -582,7 +567,7 @@ fn second_connection_reuses_the_running_session() {
     let first_parent = parent_pid(&mut first);
 
     let mut second = start_run(&kit, &account);
-    shell_up(&mut second);
+    second.read_until(SHELL_PROMPT);
     say(&mut second, "second-up");
     assert!(
         !second.text().contains(PROMPT),
@@ -645,7 +630,7 @@ fn two_simultaneous_first_connections_end_with_one_agent_and_no_hang() {
         expect_session(run);
         assert_relayed(run);
         say(run, "made-it");
-        measure_named_objects(run, "one of two simultaneous relayed sessions");
+        assert_named_objects(run);
         parents.push(parent_pid(run));
     }
     // One agent served both shells: the parent of each is the same process, and it is an agent of this
@@ -718,7 +703,7 @@ fn two_simultaneous_first_connections_end_with_one_agent_and_no_hang() {
     );
     // Served after every console left: no prompt, the session's DPAPI, and the same agent as the parent.
     let mut third = start_run(&kit, &account);
-    shell_up(&mut third);
+    third.read_until(SHELL_PROMPT);
     assert!(
         !third.text().contains(PROMPT),
         "a login after both consoles left was asked for a password: the agent did not survive:

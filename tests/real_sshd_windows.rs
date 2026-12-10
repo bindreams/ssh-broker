@@ -58,7 +58,7 @@ use whoami_groups::{TokenShown, token_shown};
 /// Elevated (CI only). M8: the shim as sshd's `DefaultShell`, for an account with no session. Beyond
 /// the login: the relayed shell can make a named mutex and PSReadLine does not crash in it (the
 /// prompt-path tests run their shims in the runner's session, where another user's token can make
-/// none); a second connection while the first is open uses the same agent; and the session is still
+/// one only through a CI step); a second connection while the first is open uses the same agent; and the session is still
 /// there for a third after every connection has gone (the agent is not in sshd's job). A login that sets no
 /// variable gets this standard account the token its own command has, `always` is refused naming the variable
 /// (the account's agent is below High), also with a blank command, and `internal-unelevated` is an ordinary command. Last, two first
