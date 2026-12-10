@@ -118,6 +118,26 @@ jobs:
           auditpol /set /subcategory:"Logon" /failure:enable
           wevtutil sl Microsoft-Windows-TaskScheduler/Operational /e:true
 
+      # The x64 image's sshd is the one in the box of Windows Server 2025 (OpenSSH 9.5). The arm64 image, Windows 11,
+      # has none, and its capability cannot be added: the image turns Windows Update off. This is the same build from
+      # Microsoft's releases, at the same version. The MSI installs the service `sshd` and starts it, and sshd writes
+      # `%ProgramData%\ssh\sshd_config` and the host keys before it reports running; `Start-Service` waits for that.
+      - name: Install sshd
+        if: runner.os == 'Windows' && runner.arch == 'ARM64'
+        run: |
+          $msi = Join-Path $env:RUNNER_TEMP 'OpenSSH-ARM64-v9.5.0.0.msi'
+          Invoke-WebRequest -Uri 'https://github.com/PowerShell/Win32-OpenSSH/releases/download/v9.5.0.0p1-Beta/OpenSSH-ARM64-v9.5.0.0.msi' -OutFile $msi
+          $expected = '20c1ddaa6ba0bf0cb01997d6628cadd98efef8e5ef2431f9f03abe5fe885f281'
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $msi).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "$msi has SHA-256 $actual, expected $expected" }
+          $install = Start-Process msiexec.exe -ArgumentList '/i', "`"$msi`"", 'ADDLOCAL=Server', '/qn', '/norestart' -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "msiexec exited with $($install.ExitCode)" }
+          Start-Service sshd
+          $dir = Join-Path $env:ProgramFiles 'OpenSSH'
+          $dir >> $env:GITHUB_PATH
+          $env:PATH = "$dir;$env:PATH"
+          Get-Command ssh, ssh-keygen, sshd | Format-Table -AutoSize Name, Source
+
       # nextest, one process per test: each failure prints when it happens, and a test that hangs is
       # ended at the bound in `.config/nextest.toml` and named. `cargo test` prints failures only when
       # a binary has finished, so one hang hid every failure after it.
