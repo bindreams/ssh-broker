@@ -1,17 +1,48 @@
 #!/usr/bin/env bash
-# The release assets' identity, defined once. `asset-name.sh --triple` prints the target triple,
-# `--exe` the executable's name and `--sums` the name of the file of its SHA-256 sum. The exe's
-# name has no version in it, so that `releases/latest/download/<name>` is a stable link.
+# The release assets' identity, defined once. One exe per target triple and one file of their SHA-256 sums.
+#
+#   --triples      the target triples, one per line
+#   --exe TRIPLE   the executable's name for TRIPLE
+#   --exes         every executable's name, one per line, in the order of --triples
+#   --sums         the name of the file of the sums
+#   --assets       every asset a release holds: the executables, then the sums file
+#
+# An exe's name has no version in it, so that `releases/latest/download/<name>` is a stable link.
 set -euo pipefail
 
-triple=x86_64-pc-windows-msvc
+triples=(x86_64-pc-windows-msvc aarch64-pc-windows-msvc)
+sums=SHA256SUMS
 
-case "${1:?--triple, --exe or --sums required}" in
-    --triple) printf '%s\n' "$triple" ;;
-    --exe) printf 'ssh-broker-%s.exe\n' "$triple" ;;
-    --sums) printf 'SHA256SUMS\n' ;;
+exe_name() {
+    local wanted="$1" triple
+    for triple in "${triples[@]}"; do
+        if [[ "$triple" == "$wanted" ]]; then
+            printf 'ssh-broker-%s.exe\n' "$triple"
+            return 0
+        fi
+    done
+    echo "::error::'$wanted' is not a release target; the targets are: ${triples[*]}" >&2
+    return 1
+}
+
+all_exes() {
+    local triple
+    for triple in "${triples[@]}"; do
+        exe_name "$triple"
+    done
+}
+
+case "${1:?--triples, --exe TRIPLE, --exes, --sums or --assets required}" in
+    --triples) printf '%s\n' "${triples[@]}" ;;
+    --exe) exe_name "${2:?--exe needs a target triple}" ;;
+    --exes) all_exes ;;
+    --sums) printf '%s\n' "$sums" ;;
+    --assets)
+        all_exes
+        printf '%s\n' "$sums"
+        ;;
     *)
-        echo "::error::unknown argument '$1'; expected --triple, --exe or --sums" >&2
+        echo "::error::unknown argument '$1'; expected --triples, --exe TRIPLE, --exes, --sums or --assets" >&2
         exit 1
         ;;
 esac

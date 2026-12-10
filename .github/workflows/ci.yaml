@@ -28,7 +28,8 @@ env:
 # only warns). What does gate is the cargo steps that follow: they cannot run at all on
 # a toolchain that failed to install, and fail loudly on a missing component. A missing
 # *target* stays invisible here, and that is accepted — CI builds natively and never
-# cross-compiles; `targets` exists in the toolchain file for local `cargo xwin` use.
+# cross-compiles; release-asset.yaml cross-builds the arm64 exe, and its `cargo build`
+# fails loudly on a missing target.
 #
 # Job names are load-bearing — they are the required status-check contexts on the
 # default branch. Renaming one silently blocks every PR, because a required context
@@ -46,7 +47,7 @@ jobs:
     steps:
       - id: set
         run: |
-          echo 'matrix={"include":[{"os":"windows-latest","label":"windows/amd64"},{"os":"macos-latest","label":"macos/arm64"}]}' >> "$GITHUB_OUTPUT"
+          echo 'matrix={"include":[{"os":"windows-latest","label":"windows/amd64"},{"os":"windows-11-arm","label":"windows/arm64"},{"os":"macos-latest","label":"macos/arm64"}]}' >> "$GITHUB_OUTPUT"
 
   lint:
     name: Lint (${{ matrix.label }})

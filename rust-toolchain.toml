@@ -4,10 +4,10 @@
 # it here moves CI too. Do that deliberately: clippy gains lints between releases,
 # and under `-D warnings` they arrive as build failures on code that never changed.
 #
-# `targets` declares the Windows cross-target so `cargo xwin` works on a fresh
-# checkout without a separate `rustup target add`. CI's Windows runner builds
-# natively and does not need it.
+# `targets` declares the Windows targets so `cargo xwin` works on a fresh checkout
+# without a separate `rustup target add`, and so the release workflow can cross-build
+# the arm64 exe on the x64 runner. CI's test runners build natively.
 [toolchain]
 channel = "1.99.1"
 components = ["clippy", "rustfmt"]
-targets = ["x86_64-pc-windows-msvc"]
+targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]

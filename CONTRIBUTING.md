@@ -216,10 +216,11 @@ Two targets. The host target runs the cross-platform logic; Windows runs everyth
 cargo test                                          # host: pure logic
 cargo clippy --locked --all-targets -- -D warnings  # host half of the codebase
 cargo xwin check --target x86_64-pc-windows-msvc    # cross-compile check
+cargo xwin check --target aarch64-pc-windows-msvc   # the same for Windows on Arm
 ```
 
-`rust-toolchain.toml` pins the toolchain and declares the Windows target, so a fresh checkout
-gets both without a separate `rustup target add`. The cross-compile line also needs
+`rust-toolchain.toml` pins the toolchain and declares the Windows targets, so a fresh checkout
+gets them without a separate `rustup target add`. The cross-compile line also needs
 `cargo install cargo-xwin`, which the toolchain file cannot supply.
 
 **Clippy only sees one `cfg` at a time**, and most of this crate is `cfg(windows)`. A single
@@ -227,7 +228,7 @@ run lints half the code. CI runs it per-platform for that reason; locally, `carg
 covers the other half.
 
 **CI is the Windows test bed.** The full suite — ACLs, AF_UNIX, pseudoconsoles, the registry —
-runs on `windows-latest` on every PR. You do not need a Windows machine to change this project.
+runs on `windows-latest` (x64) and `windows-11-arm` (arm64) on every PR. You do not need a Windows machine to change this project.
 
 Tests that need a real sshd, a local account or the machine's configuration are Elevated (CI only): make
 `cargo test --no-run` compile them and let CI run them. `tests/sshd_config_windows.rs` takes the machine alone
@@ -366,10 +367,10 @@ as machine-independent Windows paths.
 
 A release is two manual workflows, both taking the version (the `Cargo.toml` version, without `v`):
 
-1. **Draft Release**, dispatched from `main`: tests the commit, builds and attests the Windows exe, creates draft `v<version>` with the two assets: `ssh-broker-x86_64-pc-windows-msvc.exe` (no version in the name, so `releases/latest/download/<name>` is a stable link) and `SHA256SUMS`. `.github/scripts/asset-name.sh` is the one place that names them; the attestation's subject is the exe.
-2. **Publish Release**, in the `Deploy` environment: re-verifies the draft against its commit on `main`, publishes it, and re-verifies the published exe.
+1. **Draft Release**, dispatched from `main`: tests the commit, builds and attests the Windows exes, creates draft `v<version>` with three assets: `ssh-broker-x86_64-pc-windows-msvc.exe` and `ssh-broker-aarch64-pc-windows-msvc.exe` (no version in the names, so `releases/latest/download/<name>` is a stable link), and `SHA256SUMS`, one line per exe. `.github/scripts/asset-name.sh` is the one place that names them; each exe is an attestation's subject. Both exes are built on the x64 runner: the arm64 one is cross-built.
+2. **Publish Release**, in the `Deploy` environment: re-verifies the draft against its commit on `main`, publishes it, and re-verifies the published exes.
 
-`release-asset.yaml` also runs on pull requests that touch what goes into the asset, so the build, the import check and the attestation are exercised before a release. `.github/scripts/check-imports.sh` fails the build if the exe imports a DLL outside its allowlist of OS-shipped ones; a new dependency that imports another system DLL is added to that allowlist.
+`release-asset.yaml` also runs on pull requests that touch what goes into the asset, so the build, the import check and the attestation are exercised before a release. `.github/scripts/check-imports.sh` fails the build if an exe imports a DLL outside its allowlist of OS-shipped ones; a new dependency that imports another system DLL is added to that allowlist.
 
 `.cargo/config.toml` links the C runtime in (`+crt-static`) for every Windows MSVC target, so guests need no VC++ redistributable. Cargo reads it only from the working directory's ancestors (not via `--manifest-path`, a dependency or `cargo install`), and any `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS`, even empty, replaces it. Only the release exe is checked.
 
