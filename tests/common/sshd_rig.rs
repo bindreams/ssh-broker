@@ -222,13 +222,18 @@ fn pids_named(line: &str) -> Vec<u32> {
 pub const KEPT_LOGS_DIR: &str = r"C:\ProgramData\sb-sshd-evidence";
 
 /// Copy the files of `location`'s logs folder to `<KEPT_LOGS_DIR>\<account>\<folder>`; what could not be copied,
-/// as lines for a failure message.
+/// as lines for a failure message. A folder that does not exist has nothing to keep: no shim or agent logged there.
 fn keep_logs(account: &str, location: &SocketLocation) -> String {
     let from = location.logs_dir();
     let folder = from.parent().and_then(Path::file_name).unwrap_or_default();
     let to = Path::new(KEPT_LOGS_DIR).join(account).join(folder);
+    let entries = match std::fs::read_dir(&from) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return String::new(),
+        Err(e) => return format!("(could not read {}: {e})\n", from.display()),
+    };
     let copied = std::fs::create_dir_all(&to).and_then(|()| {
-        for entry in std::fs::read_dir(&from)? {
+        for entry in entries {
             let entry = entry?;
             std::fs::copy(entry.path(), to.join(entry.file_name()))?;
         }
