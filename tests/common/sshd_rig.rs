@@ -397,7 +397,7 @@ pub fn admit(account: &Account) {
 pub fn ssh_command(keys: &Keys, account: &Account, stderr: std::fs::File) -> Command {
     let mut command = Command::new("ssh");
     command
-        .args(["-vvv", "-i"])
+        .args(["-v", "-i"])
         .arg(&keys.private)
         .args([
             "-o",

@@ -100,7 +100,7 @@ jobs:
     needs: platforms
     runs-on: ${{ matrix.os }}
     # A failure bound, not a pace: the Windows run takes about an hour since each elevate test takes the machine alone.
-    timeout-minutes: 330
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.platforms.outputs.matrix) }}
@@ -194,24 +194,7 @@ jobs:
         run: Start-Service seclogon
 
       - name: cargo nextest
-        if: "!(runner.os == 'Windows' && runner.arch == 'ARM64')"
         run: cargo nextest run --locked --profile ci
-
-      # DIAGNOSTIC (revert): the terminal tests through sshd, round after round until one fails.
-      - name: cargo nextest (DIAGNOSTIC terminal stall rounds)
-        if: runner.os == 'Windows' && runner.arch == 'ARM64'
-        timeout-minutes: 300
-        run: |
-          $filter = 'binary(real_sshd_windows) | binary(shell_sshd_windows) | binary(prompt_path_windows)'
-          $round = 0
-          do {
-            $round++
-            Write-Output "=== DIAGNOSTIC round $round ==="
-            cargo nextest run --locked --profile ci -E $filter
-            $code = $LASTEXITCODE
-          } while ($code -eq 0)
-          Write-Output "=== DIAGNOSTIC round $round failed ==="
-          exit $code
 
       - name: Disk report (after nextest)
         if: (success() || failure()) && runner.os == 'Windows'
@@ -229,7 +212,7 @@ jobs:
       # state: it is over when the task is ready again and its last result has moved off "never run" (267011);
       # the task's last result is the exit code of the test binary, which fails this step when it is not 0.
       - name: M3 tests outside any job
-        if: (success() || failure()) && runner.os == 'Windows' && runner.arch != 'ARM64'
+        if: (success() || failure()) && runner.os == 'Windows'
         run: |
           $built = cargo test --locked --test session_on_demand_windows --no-run --message-format=json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -280,11 +263,11 @@ jobs:
 
       # The tests that take the machine alone (`machine::exclusive()`) run after the rest, one at a time.
       - name: cargo nextest (machine-exclusive tests)
-        if: (success() || failure()) && !(runner.os == 'Windows' && runner.arch == 'ARM64')
+        if: success() || failure()
         run: cargo nextest run --locked --profile ci-exclusive --test-threads 1 --no-tests pass
 
       - name: Doctests
-        if: (success() || failure()) && !(runner.os == 'Windows' && runner.arch == 'ARM64')
+        if: success() || failure()
         run: cargo test --locked --doc
 
       - name: Disk report (end)
