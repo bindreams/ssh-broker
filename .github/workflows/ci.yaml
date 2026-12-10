@@ -122,6 +122,11 @@ jobs:
       # has none, and its capability cannot be added: the image turns Windows Update off. This is the same build from
       # Microsoft's releases, at the same version. The MSI installs the service `sshd` and starts it, and sshd writes
       # `%ProgramData%\ssh\sshd_config` and the host keys before it reports running; `Start-Service` waits for that.
+      #
+      # As on x64, one directory holds the clients and the server and is on the system PATH: a session finds
+      # `scp.exe` and `sftp-server.exe` through the registry's PATH, not sshd's, and `scp` starts the `ssh.exe` beside
+      # it. Only the Client feature adds the directory to the PATH, and in front of the image's own client tools.
+      # The config gets the x64 image's `AllowGroups` line, ahead of the first `Match` block.
       - name: Install sshd
         if: runner.os == 'Windows' && runner.arch == 'ARM64'
         run: |
@@ -130,13 +135,32 @@ jobs:
           $expected = '20c1ddaa6ba0bf0cb01997d6628cadd98efef8e5ef2431f9f03abe5fe885f281'
           $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $msi).Hash.ToLowerInvariant()
           if ($actual -ne $expected) { throw "$msi has SHA-256 $actual, expected $expected" }
-          $install = Start-Process msiexec.exe -ArgumentList '/i', "`"$msi`"", 'ADDLOCAL=Server', '/qn', '/norestart' -Wait -PassThru
+          $install = Start-Process msiexec.exe -ArgumentList '/i', "`"$msi`"", 'ADDLOCAL=Client,Server', '/qn', '/norestart' -Wait -PassThru
           if ($install.ExitCode -ne 0) { throw "msiexec exited with $($install.ExitCode)" }
           Start-Service sshd
           $dir = Join-Path $env:ProgramFiles 'OpenSSH'
+          $config = Join-Path $env:ProgramData 'ssh\sshd_config'
+          $lines = [System.Collections.Generic.List[string]](Get-Content -LiteralPath $config)
+          $at = $lines.FindIndex([Predicate[string]]{ param($line) $line -match '^\s*Match\s' })
+          if ($at -lt 0) { $at = $lines.Count }
+          $lines.Insert($at, 'AllowGroups administrators "openssh users"')
+          Set-Content -LiteralPath $config -Value $lines
+          & (Join-Path $dir 'sshd.exe') -t
+          if ($LASTEXITCODE -ne 0) { throw "sshd -t refused $config" }
+          Restart-Service sshd
+          $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';' |
+            ForEach-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') }
+          foreach ($tool in 'scp.exe', 'sftp-server.exe') {
+            $found = $machine | Where-Object { $_ -and (Test-Path -LiteralPath (Join-Path $_ $tool)) } | Select-Object -First 1
+            if ($found -ne $dir) { throw "a session finds $tool in '$found', not in $dir" }
+          }
           $dir >> $env:GITHUB_PATH
           $env:PATH = "$dir;$env:PATH"
-          Get-Command ssh, ssh-keygen, sshd | Format-Table -AutoSize Name, Source
+          Get-Command ssh, scp, sftp, ssh-keygen, sshd, sftp-server | Format-Table -AutoSize Name, Source
+          foreach ($tool in 'ssh', 'scp', 'sftp') {
+            $found = Split-Path (Get-Command $tool).Source
+            if ($found -ne $dir) { throw "the tests find $tool in $found, not in $dir" }
+          }
 
       # nextest, one process per test: each failure prints when it happens, and a test that hangs is
       # ended at the bound in `.config/nextest.toml` and named. `cargo test` prints failures only when
