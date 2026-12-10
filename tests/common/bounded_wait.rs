@@ -33,6 +33,18 @@ pub const CHILD_EXIT_BOUND: Duration = Duration::from_secs(120);
 /// ends that tree (only processes provably descended from `pid`: see [`process_list`]) and panics
 /// naming `what`. Every wait after the kill is bounded, and an expired one is in the report.
 pub fn wait_for_exit(process: HANDLE, pid: u32, what: &str, bound: Duration, evidence: &[PathBuf]) -> u32 {
+    wait_for_exit_reporting(process, pid, what, bound, evidence, &String::new)
+}
+
+/// [`wait_for_exit`] whose report on expiry ends with what `report_more` says, asked before the tree is ended.
+pub fn wait_for_exit_reporting(
+    process: HANDLE,
+    pid: u32,
+    what: &str,
+    bound: Duration,
+    evidence: &[PathBuf],
+    report_more: &dyn Fn() -> String,
+) -> u32 {
     let millis = u32::try_from(bound.as_millis()).expect("a bound shorter than INFINITE");
     // SAFETY: `process` is a live process handle owned by the caller.
     let rc = unsafe { WaitForSingleObject(process, millis) }; // sleep-ok: failure bound on a child's exit, an external event; expiry fails the test and is not read as state
@@ -70,6 +82,7 @@ pub fn wait_for_exit(process: HANDLE, pid: u32, what: &str, bound: Duration, evi
         report.push_str(&format!("\nevidence {}:\n", path.display()));
         dump(path, &mut report);
     }
+    report.push_str(&report_more());
     let left = process_list::terminate_tree(process, pid);
     panic!("{report}\nprocesses that could not be ended: {left:?}");
 }

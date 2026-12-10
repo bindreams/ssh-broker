@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use ssh_broker::provision::handover::Handover;
 use ssh_broker::provision::registry::SshdShell;
+use ssh_broker::socket_loc::{self, Integrity, SocketLocation};
 
 use crate::account_fixture::Account;
 use crate::stand_in::Kit;
@@ -80,10 +81,7 @@ pub fn diagnostics(ssh_stderr: &Path, authorized_keys: &Path) -> String {
         run("icacls", &[authorized_keys.to_str().unwrap()]).1
     );
     // Why sshd refused a key (bad ownership or modes, an AllowGroups miss) is in its own log, not in the event log.
-    let sshd_log = Path::new(&std::env::var("ProgramData").unwrap_or_default())
-        .join("ssh")
-        .join("logs")
-        .join("sshd.log");
+    let sshd_log = sshd_log_path();
     let sshd_log_text =
         std::fs::read_to_string(&sshd_log).unwrap_or_else(|e| format!("(no {}: {e})", sshd_log.display()));
     let tail: Vec<&str> = sshd_log_text.lines().rev().take(80).collect();
@@ -108,6 +106,142 @@ pub fn sshd_event_logs(count: u32) -> String {
             format!("--- {log} ---\n{entries}\n")
         })
         .collect()
+}
+
+/// sshd's own log, which it writes under `SyslogFacility LOCAL0` (the arm64 runner's `sshd_config` sets it).
+pub fn sshd_log_path() -> PathBuf {
+    Path::new(&std::env::var("ProgramData").expect("ProgramData is set"))
+        .join("ssh")
+        .join("logs")
+        .join("sshd.log")
+}
+
+/// The local ports of the TCP connections to port 22 that the processes `pids` hold, as `netstat -ano` lists them.
+fn ports_to_sshd(pids: &[u32]) -> Vec<u16> {
+    let (_, table) = run("netstat", &["-ano"]);
+    table
+        .lines()
+        .filter_map(|line| {
+            let [proto, local, foreign, _state, pid] = line.split_whitespace().collect::<Vec<_>>()[..] else {
+                return None;
+            };
+            let pid: u32 = pid.parse().ok()?;
+            (proto == "TCP" && foreign.rsplit_once(':')?.1 == "22" && pids.contains(&pid))
+                .then(|| local.rsplit_once(':')?.1.parse().ok())
+                .flatten()
+        })
+        .collect()
+}
+
+/// What sshd's log says about the connections the client processes `pids` hold, found by their local ports: the
+/// lines from the last `Connection from` of a port on, of the processes that named the port and of every process
+/// those name by `pid`. Win32-OpenSSH starts each line with the id of the process that wrote it.
+pub fn sshd_log_of_clients(pids: &[u32]) -> String {
+    let path = sshd_log_path();
+    let ports = ports_to_sshd(pids);
+    if ports.is_empty() {
+        return format!(
+            "--- the processes {pids:?} hold no connection to sshd; its log is {} ---\n",
+            path.display()
+        );
+    }
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) => return format!("--- no {}: {e} ---\n", path.display()),
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    ports
+        .into_iter()
+        .map(|port| {
+            let (start, pids) = connection_in_log(&lines, port);
+            let shown: Vec<&str> = lines[start..]
+                .iter()
+                .copied()
+                .filter(|line| names_port(line, port) || pid_of(line).is_some_and(|pid| pids.contains(&pid)))
+                .collect();
+            format!(
+                "--- {} for the connection from port {port} (processes {pids:?}) ---\n{}\n",
+                path.display(),
+                shown.join("\n")
+            )
+        })
+        .collect()
+}
+
+/// Where the connection from local `port` starts in `lines` (its last `Connection from`, or the start), and the ids
+/// of the processes that wrote about it: those that named the port, then every process one of them names by `pid`.
+fn connection_in_log(lines: &[&str], port: u16) -> (usize, std::collections::BTreeSet<u32>) {
+    let start = lines
+        .iter()
+        .rposition(|line| line.contains("Connection from") && names_port(line, port))
+        .unwrap_or(0);
+    let lines = &lines[start..];
+    let mut pids: std::collections::BTreeSet<u32> = lines
+        .iter()
+        .filter(|line| names_port(line, port))
+        .filter_map(|line| pid_of(line))
+        .collect();
+    // Each pass adds the processes named by those already found; the set only grows, within the log's ids.
+    loop {
+        let named: Vec<u32> = lines
+            .iter()
+            .filter(|line| pid_of(line).is_some_and(|pid| pids.contains(&pid)))
+            .flat_map(|line| pids_named(line))
+            .filter(|pid| !pids.contains(pid))
+            .collect();
+        if named.is_empty() {
+            return (start, pids);
+        }
+        pids.extend(named);
+    }
+}
+
+/// The id of the process that wrote `line`: its first word.
+fn pid_of(line: &str) -> Option<u32> {
+    line.split_whitespace().next()?.parse().ok()
+}
+
+/// Whether `line` says `port <port>`, and not a longer number that starts with it.
+fn names_port(line: &str, port: u16) -> bool {
+    let port = port.to_string();
+    line.split("port ")
+        .skip(1)
+        .any(|rest| rest.split(|c: char| !c.is_ascii_digit()).next() == Some(port.as_str()))
+}
+
+/// The process ids `line` names as `pid <n>`.
+fn pids_named(line: &str) -> Vec<u32> {
+    line.split("pid ")
+        .skip(1)
+        .filter_map(|rest| rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok())
+        .collect()
+}
+
+/// Where a failed test keeps the logs of an account's shim and agent, which the account's removal would delete. A
+/// fixed path: the CI job uploads it with sshd's log when the tests fail.
+pub const KEPT_LOGS_DIR: &str = r"C:\ProgramData\sb-sshd-evidence";
+
+/// Copy the files of `location`'s logs folder to `<KEPT_LOGS_DIR>\<account>\<folder>`; what could not be copied,
+/// as lines for a failure message.
+fn keep_logs(account: &str, location: &SocketLocation) -> String {
+    let from = location.logs_dir();
+    let folder = from.parent().and_then(Path::file_name).unwrap_or_default();
+    let to = Path::new(KEPT_LOGS_DIR).join(account).join(folder);
+    let copied = std::fs::create_dir_all(&to).and_then(|()| {
+        for entry in std::fs::read_dir(&from)? {
+            let entry = entry?;
+            std::fs::copy(entry.path(), to.join(entry.file_name()))?;
+        }
+        Ok(())
+    });
+    match copied {
+        Ok(()) => String::new(),
+        Err(e) => format!(
+            "(could not keep the logs of {} in {}: {e})\n",
+            from.display(),
+            to.display()
+        ),
+    }
 }
 
 /// A folder removed on drop.
@@ -336,8 +470,15 @@ impl SshSession {
         String::from_utf8_lossy(&self.transcript).into_owned()
     }
 
+    /// Fail with `what`, what the session showed, what sshd logged for its connection (read while the client
+    /// still holds it), and the login's diagnostics.
     pub fn fail(&self, what: &str) -> ! {
-        panic!("{what}; the session showed:\n{}\n{}", self.text(), (self.diagnostics)())
+        panic!(
+            "{what}; the session showed:\n{}\n{}{}",
+            self.text(),
+            sshd_log_of_clients(&[self.child.id()]),
+            (self.diagnostics)()
+        )
     }
 
     pub fn type_line(&mut self, line: &str) {
@@ -471,9 +612,27 @@ impl<'a> Login<'a> {
         }
     }
 
+    /// What explains a failure: what the account's agent and shim logged, in both of its folders, first (the
+    /// login's own evidence is long), then [`diagnostics`]. The logs are also copied to [`KEPT_LOGS_DIR`].
     pub fn diagnostics(&self) -> impl Fn() -> String + 'static {
         let (stderr_path, authorized_keys) = (self.stderr_path.clone(), self.keys.authorized_keys.clone());
-        move || diagnostics(&stderr_path, &authorized_keys)
+        let name = self.account.name.clone();
+        let logs: Vec<SocketLocation> = [Integrity::High, Integrity::Medium]
+            .into_iter()
+            .filter_map(|integrity| socket_loc::for_profile(self.account.try_profile()?, integrity).ok())
+            .collect();
+        move || {
+            let mut report = String::new();
+            for location in &logs {
+                report += &format!(
+                    "--- the logs in {} ---\n{}\n{}",
+                    location.logs_dir().display(),
+                    crate::stand_in::read_logs(location),
+                    keep_logs(&name, location)
+                );
+            }
+            report + &diagnostics(&stderr_path, &authorized_keys)
+        }
     }
 
     /// An interactive login through sshd.
@@ -748,8 +907,27 @@ pub fn run_client(mut command: Command, hold_stdin: bool, scratch: &Path) -> Out
     let mut child = command.spawn().expect("the client did not start");
     let handle = windows::Win32::Foundation::HANDLE(child.as_raw_handle());
     let pid = child.id();
+    // A client that does not end is asked, before it is ended, what sshd logged for the connections it and its
+    // children (scp's ssh) hold.
+    let sshd_said = || {
+        let mut pids = vec![pid];
+        pids.extend(
+            crate::process_list::descendants(handle, pid)
+                .members
+                .iter()
+                .map(|member| member.pid),
+        );
+        sshd_log_of_clients(&pids)
+    };
     let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::bounded_wait::wait_for_exit(handle, pid, "the client", crate::bounded_wait::CHILD_EXIT_BOUND, &[])
+        crate::bounded_wait::wait_for_exit_reporting(
+            handle,
+            pid,
+            "the client",
+            crate::bounded_wait::CHILD_EXIT_BOUND,
+            &[],
+            &sshd_said,
+        )
     }));
     let code = ended.ok();
     if code.is_none() {
