@@ -1,5 +1,5 @@
 //! Unit tests for the `shim_pty` module. Windows-only (the module is `#[cfg(windows)]`), so
-//! these compile and run only on a Windows host — in CI, the `Test (windows/amd64)` job.
+//! these compile and run only on a Windows host.
 
 use super::{LocalChild, start_local, start_with_std_handles};
 use crate::acl::Sid;

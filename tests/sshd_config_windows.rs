@@ -67,7 +67,7 @@ mod stand_in;
 use account_fixture::{Account, ServiceLogon};
 use fs_state::sddl_of;
 use install::{Install, ResetAtTheEnd, candidate_path, config_path, drop_in_dir, drop_in_path, reset};
-use sshd_rig::{Login, SshSession, run, run_client, set_stock_shell, sshd_event_logs, sshd_service_pid};
+use sshd_rig::{Login, SshSession, netstat, run, run_client, set_stock_shell, sshd_log_tail, sshd_service_pid};
 use stand_in::Kit;
 use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::System::Threading::WaitForSingleObject;
@@ -872,7 +872,7 @@ fn sshd_answers_a_connection_after_the_step_and_a_restart() {
         "sshd did not answer the connection (ssh exit {:?}); the client's last lines:\n{}\n{}",
         outcome.code,
         last.join("\n"),
-        sshd_event_logs(25)
+        sshd_log_tail(40)
     );
 }
 
@@ -906,15 +906,10 @@ fn ports_in(listing: &str) -> Vec<u16> {
 /// Whether the process `pid` owns a TCP socket in the listening state on `port`, as `netstat -ano` lists the
 /// sockets of both families.
 fn listens_on(pid: u32, port: u16) -> bool {
-    let (ok, text) = run("netstat", &["-ano"]);
-    assert!(ok, "netstat -ano failed:\n{text}");
-    let (port, pid) = (port.to_string(), pid.to_string());
-    text.lines().any(|line| {
-        matches!(
-            line.split_whitespace().collect::<Vec<_>>().as_slice(),
-            ["TCP", local, _, "LISTENING", owner] if local.rsplit(':').next() == Some(port.as_str()) && *owner == pid
-        )
-    })
+    netstat()
+        .unwrap_or_else(|why| panic!("{why}"))
+        .iter()
+        .any(|row| row.proto == "TCP" && row.state == "LISTENING" && row.local_port() == Some(port) && row.pid == pid)
 }
 
 /// Exclusive listeners of this process on `port`, on the IPv4 and IPv6 wildcard addresses sshd listens on by

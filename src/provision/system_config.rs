@@ -382,7 +382,7 @@ fn split_image(image_path: &str) -> (&str, &str) {
 }
 
 /// The program a service's `ImagePath` starts.
-pub fn image_program(image_path: &str) -> Option<&str> {
+pub(super) fn image_program(image_path: &str) -> Option<&str> {
     Some(split_image(image_path).0)
 }
 

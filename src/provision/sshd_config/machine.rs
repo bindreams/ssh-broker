@@ -30,7 +30,7 @@ use super::restart::{ServiceState, StartOutcome, StopOutcome};
 use super::{DROP_IN_DIR_NAME, DROP_IN_NAME, LineKind, SshdReading};
 use crate::acl;
 use crate::provision::procwait::Process;
-use crate::provision::{registry, system_config};
+use crate::provision::registry;
 
 mod listening;
 mod service;
@@ -50,14 +50,13 @@ struct Machine {
 
 impl Machine {
     fn find() -> anyhow::Result<Machine> {
-        let image = registry::read_sshd_image_path()
+        let sshd = registry::read_sshd_program()
             .context("read where the sshd service runs from")?
             .context("there is no sshd service")?;
-        let sshd = system_config::image_program(&image).context("the sshd service's ImagePath names no program")?;
         Ok(Machine {
             ssh_dir: program_data_dir()?.join("ssh"),
-            sshd: PathBuf::from(sshd),
-            arguments: system_config::image_arguments(&image).map(str::to_owned),
+            sshd: sshd.path,
+            arguments: sshd.arguments,
             service: None,
         })
     }

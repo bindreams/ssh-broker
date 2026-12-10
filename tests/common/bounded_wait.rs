@@ -36,7 +36,8 @@ pub fn wait_for_exit(process: HANDLE, pid: u32, what: &str, bound: Duration, evi
     wait_for_exit_reporting(process, pid, what, bound, evidence, &String::new)
 }
 
-/// [`wait_for_exit`] whose report on expiry ends with what `report_more` says, asked before the tree is ended.
+/// [`wait_for_exit`] whose report on expiry ends with what `report_more` says, or the panic it raised, asked before
+/// the tree is ended.
 pub fn wait_for_exit_reporting(
     process: HANDLE,
     pid: u32,
@@ -82,9 +83,21 @@ pub fn wait_for_exit_reporting(
         report.push_str(&format!("\nevidence {}:\n", path.display()));
         dump(path, &mut report);
     }
-    report.push_str(&report_more());
+    report.push_str(&attempt("the rest of the report", report_more).unwrap_or_else(|why| format!("\n{why}\n")));
     let left = process_list::terminate_tree(process, pid);
     panic!("{report}\nprocesses that could not be ended: {left:?}");
+}
+
+/// Run `step`, turning a panic into an error that names `what`.
+pub fn attempt<T>(what: &str, step: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)).map_err(|payload| {
+        let text = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+            .unwrap_or_else(|| "a panic with no text".to_owned());
+        format!("{what}: {text}")
+    })
 }
 
 /// The exit status of `process` as it reads while the process is still listed: `STILL_ACTIVE` means it

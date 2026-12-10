@@ -35,7 +35,7 @@ pub mod sessions;
 pub mod sshd_config;
 pub mod sshd_task;
 #[cfg(windows)]
-pub mod system_config;
+pub(crate) mod system_config;
 #[cfg(windows)]
 pub mod taskscheduler;
 #[cfg(windows)]

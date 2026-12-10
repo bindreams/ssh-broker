@@ -33,6 +33,7 @@ use windows::Win32::System::Threading::WaitForSingleObject;
 use crate::account_fixture::{Account, ServiceLogon, hive, holders, profile};
 use crate::agent_conn::AgentConn;
 use crate::bounded_wait::CHILD_EXIT_BOUND;
+pub use crate::bounded_wait::attempt;
 use crate::logon_session;
 
 /// A session was ended: every process of its agents' logon sessions exited, and those the product made left
@@ -347,16 +348,4 @@ fn has_exited(process: HANDLE) -> bool {
     // SAFETY: a live process handle with SYNCHRONIZE access, held by the caller.
     let rc = unsafe { WaitForSingleObject(process, 0) }; // sleep-ok: zero-timeout state check, not a wait
     rc == WAIT_OBJECT_0
-}
-
-/// Run `step`, turning a panic into an error that names `what`.
-pub fn attempt<T>(what: &str, step: impl FnOnce() -> T) -> Result<T, String> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)).map_err(|payload| {
-        let text = payload
-            .downcast_ref::<String>()
-            .cloned()
-            .or_else(|| payload.downcast_ref::<&str>().map(|text| (*text).to_owned()))
-            .unwrap_or_else(|| "a panic with no text".to_owned());
-        format!("{what}: {text}")
-    })
 }
