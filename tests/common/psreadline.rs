@@ -17,15 +17,15 @@ pub const NAMED_MUTEX: Probe = Probe {
     markers: ["mutex-ok", "mutex-failed"],
 };
 
-/// PSReadLine is loaded, so a transcript in which [`crashed`] finds nothing is one PSReadLine read. The module's
-/// name is split as well: [`crashed`] takes it for part of a crash report.
+/// PSReadLine is loaded, so a transcript in which [`crashed`] finds nothing is one PSReadLine read.
 pub const LOADED: Probe = Probe {
-    command: "if (Get-Module ('PSRead' + 'Line')) { Write-Output ('readline' + '-loaded') } \
+    command: "if (Get-Module PSReadLine) { Write-Output ('readline' + '-loaded') } \
               else { Write-Output ('readline' + '-absent') }",
     markers: ["readline-loaded", "readline-absent"],
 };
 
-/// `text`, what a console showed, holds the crash report PSReadLine prints at a prompt it fails.
+/// `text`, what a console showed, holds the crash report PSReadLine prints at a prompt it fails. Its other messages
+/// are no crash: a plain shell, whose profile is the default one, cannot write its history file and says so once.
 pub fn crashed(text: &str) -> bool {
-    text.contains("Oops, something went wrong") || text.contains("PSReadLine")
+    text.contains("Oops, something went wrong")
 }
