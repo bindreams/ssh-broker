@@ -148,6 +148,9 @@ fn assert_named_objects(run: &mut PtyRun) {
          catch { Write-Output ('mutex' + '-failed ' + $_.Exception.GetType().Name) }",
     );
     let found = run.read_until_any(&["mutex-ok", "mutex-failed"]);
+    if found != 0 {
+        diagnose_named_objects(run);
+    }
     assert_eq!(
         found,
         0,
@@ -155,6 +158,102 @@ fn assert_named_objects(run: &mut PtyRun) {
         run.text()
     );
 }
+
+/// DIAGNOSTIC (revert): where the shell can make a named mutex, and the object directories' DACLs now.
+fn diagnose_named_objects(run: &mut PtyRun) {
+    run.type_line("Write-Output ('dg-ses' + 'sion=' + [Diagnostics.Process]::GetCurrentProcess().SessionId)");
+    run.read_until("dg-session=");
+    let nonce = std::process::id();
+    let session = run
+        .text()
+        .rsplit("dg-session=")
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>();
+    let names = [
+        format!("sbdg{nonce}"),
+        format!("Local\\sbdl{nonce}"),
+        format!("Global\\sbdgl{nonce}"),
+        format!("Session\\{session}\\sbds{nonce}"),
+    ];
+    for name in &names {
+        run.type_line(&format!(
+            "$n='{name}'; try {{ [void][Threading.Mutex]::new($false, $n); Write-Output ('dg' + '-ok ' + $n) }} \
+             catch {{ Write-Output ('dg' + '-failed ' + $n + ' ' + $_.Exception.InnerException.HResult + ' ' + $_.Exception.InnerException.Message) }}"
+        ));
+        run.read_until_any(&[&format!("dg-ok {name}"), &format!("dg-failed {name}")]);
+    }
+    run.type_line("try { [void][Threading.EventWaitHandle]::new($false, 'AutoReset', 'sbdev' + $PID); Write-Output ('dg' + '-event-ok') } catch { Write-Output ('dg' + '-event-failed ' + $_.Exception.InnerException.HResult) }");
+    run.read_until_any(&["dg-event-ok", "dg-event-failed"]);
+    let script = std::env::temp_dir().join(format!("sb-bno-diag-{nonce}.ps1"));
+    std::fs::write(&script, BNO_DIAG_SCRIPT).unwrap();
+    let out = desktop::output(std::process::Command::new("pwsh").args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-File",
+        &script.to_string_lossy(),
+        &session,
+    ]));
+    match out {
+        Ok(out) => eprintln!(
+            "DIAG object directories (test process side):\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+        Err(e) => eprintln!("DIAG pwsh did not run: {e}"),
+    }
+}
+
+/// DIAGNOSTIC (revert): prints the DACL of the shell's session directory and of `\BaseNamedObjects`.
+const BNO_DIAG_SCRIPT: &str = r#"
+param($session)
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class ObjectDirectory {
+    [StructLayout(LayoutKind.Sequential)]
+    struct UnicodeString { public ushort Length; public ushort MaximumLength; public IntPtr Buffer; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct ObjectAttributes {
+        public int Length; public IntPtr RootDirectory; public IntPtr ObjectName; public uint Attributes;
+        public IntPtr SecurityDescriptor; public IntPtr SecurityQualityOfService;
+    }
+    [DllImport("ntdll.dll")]
+    static extern int NtOpenDirectoryObject(out IntPtr handle, uint access, ref ObjectAttributes attributes);
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr handle);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool GetKernelObjectSecurity(IntPtr handle, uint information, byte[] descriptor, uint length, out uint needed);
+    public static byte[] Get(string path, uint information) {
+        var buffer = Marshal.StringToHGlobalUni(path);
+        var name = new UnicodeString { Length = (ushort)(path.Length * 2), MaximumLength = (ushort)(path.Length * 2 + 2), Buffer = buffer };
+        var namePointer = Marshal.AllocHGlobal(Marshal.SizeOf(name));
+        Marshal.StructureToPtr(name, namePointer, false);
+        var attributes = new ObjectAttributes { Length = Marshal.SizeOf(typeof(ObjectAttributes)), ObjectName = namePointer };
+        IntPtr handle;
+        int status = NtOpenDirectoryObject(out handle, 0x20000, ref attributes);
+        if (status != 0) throw new Exception(String.Format("NtOpenDirectoryObject {0}: NTSTATUS 0x{1:x8}", path, status));
+        uint needed;
+        GetKernelObjectSecurity(handle, information, null, 0, out needed);
+        var descriptor = new byte[needed];
+        if (!GetKernelObjectSecurity(handle, information, descriptor, needed, out needed)) throw new Win32Exception();
+        CloseHandle(handle);
+        return descriptor;
+    }
+}
+'@
+$me = (Get-Process -Id $PID).SessionId
+"test-side pwsh session: $me; the shell's: $session"
+foreach ($path in "\Sessions\$session\BaseNamedObjects", '\BaseNamedObjects', "\Sessions\$session") {
+    try {
+        $sd = [Security.AccessControl.RawSecurityDescriptor]::new([ObjectDirectory]::Get($path, 0x17), 0)
+        "${path}: $($sd.GetSddlForm('All'))"
+    } catch { "${path}: $_" }
+}
+"#;
 
 fn leave(run: &mut PtyRun) {
     run.type_line("exit");
