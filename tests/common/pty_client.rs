@@ -80,34 +80,39 @@ pub struct PtyRun {
 }
 
 impl PtyRun {
-    /// Start the shim (`shim_exe`, no arguments: an interactive login) as `account`.
-    pub fn start(kit: &Kit, account: &Account, shim_exe: &Path) -> PtyRun {
-        PtyRun::start_with_environment(kit, account, shim_exe, None)
-    }
-
-    /// [`PtyRun::start`] with the shim's environment given (a block from `environment`), as sshd gives it the
-    /// variables a client sent: how a login asks for a level of elevation. `None` is this process's own.
-    pub fn start_with_environment(
+    /// Start the shim (`shim_exe`, no arguments: an interactive login) as `account`, with the environment the system
+    /// makes for the account and `variables` put over it, as sshd gives the shim the variables a client sent (how a
+    /// login asks for a level of elevation). `logon_flags` are as for [`Account::run_with`]: sshd loads the account's
+    /// profile, so give `LOGON_WITH_PROFILE`; without it the shell's profile is `C:\Users\Default`.
+    pub fn start(
         kit: &Kit,
         account: &Account,
         shim_exe: &Path,
-        environment: Option<&[u16]>,
+        logon_flags: CREATE_PROCESS_LOGON_FLAGS,
+        variables: &[(&str, &str)],
     ) -> PtyRun {
         let (child_in, my_in) = pipe(true);
         let (my_out, child_out) = pipe(false);
-        let command_line = format!(
+        let mut command_line = format!(
             "\"{helper}\" pty \"{dir}\" \"\\\"{shim}\\\"\"",
             helper = kit.helper.display(),
             dir = kit.dir().display(),
             shim = shim_exe.display()
         );
+        for (name, value) in variables {
+            debug_assert!(
+                !name.contains(['=', '"']) && !value.contains('"') && !value.ends_with('\\'),
+                "{name}={value} does not survive the quotes"
+            );
+            command_line.push_str(&format!(" \"{name}={value}\""));
+        }
         let helper = account.spawn_with_stdio(
             &kit.helper,
             &command_line,
             kit.dir(),
             &[kit.dir().to_path_buf()],
-            CREATE_PROCESS_LOGON_FLAGS(0),
-            environment,
+            logon_flags,
+            None,
             Some([child_in.0, child_out.0, child_out.0]),
         );
         helper.resume();

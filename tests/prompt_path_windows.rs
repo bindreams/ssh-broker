@@ -22,8 +22,6 @@ mod bounded_wait;
 mod command_line_probe;
 #[path = "common/desktop.rs"]
 mod desktop;
-#[path = "common/environment.rs"]
-mod environment;
 #[path = "common/hard_errors.rs"]
 mod hard_errors;
 #[path = "common/machine.rs"]
@@ -41,7 +39,8 @@ mod stand_in;
 
 use ssh_broker::winutil::OwnedHandle;
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    CREATE_PROCESS_LOGON_FLAGS, GetExitCodeProcess, LOGON_WITH_PROFILE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE,
 };
 
 use account_fixture::Account;
@@ -64,25 +63,26 @@ fn kit(tag: &str) -> Kit {
     Kit::broker_with_helper(tag)
 }
 
-/// The shim of `account` on a console, with the logs the shim and its agent write printed when a wait
-/// for the console fails: they say how far the shim got.
+/// The shim of `account` on a console, started as sshd starts it, with the account's profile loaded. The logs the
+/// shim and its agent write are printed when a wait for the console fails: they say how far the shim got.
 fn start_run(kit: &Kit, account: &Account) -> PtyRun {
-    start_run_in(kit, account, None)
+    start_run_in(kit, account, LOGON_WITH_PROFILE, &[])
 }
 
-/// [`start_run`] for a login that asks for the level `asked` of elevation: the shim's environment holds
-/// `SSH_BROKER_ELEVATION`, as sshd gives it the variable a client sent.
+/// [`start_run`] for a login that asks for the level `asked` of elevation: `SSH_BROKER_ELEVATION` is put over the
+/// shim's environment, as sshd puts the variable a client sent.
 fn start_run_asking(kit: &Kit, account: &Account, asked: &str) -> PtyRun {
-    let mut variables: Vec<_> = std::env::vars_os()
-        .filter(|(name, _)| !name.eq_ignore_ascii_case(ElevationPolicy::VARIABLE))
-        .collect();
-    variables.push((ElevationPolicy::VARIABLE.into(), asked.into()));
-    start_run_in(kit, account, Some(&environment::block(variables)))
+    start_run_in(kit, account, LOGON_WITH_PROFILE, &[(ElevationPolicy::VARIABLE, asked)])
 }
 
-fn start_run_in(kit: &Kit, account: &Account, environment: Option<&[u16]>) -> PtyRun {
+fn start_run_in(
+    kit: &Kit,
+    account: &Account,
+    logon_flags: CREATE_PROCESS_LOGON_FLAGS,
+    variables: &[(&str, &str)],
+) -> PtyRun {
     let location = account.try_socket_location();
-    PtyRun::start_with_environment(kit, account, &kit.exe, environment).with_context(move || {
+    PtyRun::start(kit, account, &kit.exe, logon_flags, variables).with_context(move || {
         let logs = location.as_ref().map(stand_in::read_logs).unwrap_or_default();
         format!("logs of the account (shim.log, agent.log):\n{logs}")
     })
@@ -310,7 +310,8 @@ fn new_account_without_profile_gets_a_profile_and_a_session() {
     let before = userdir::profile_dir_of_token(token.0).unwrap_err();
     assert!(before.downcast_ref::<userdir::NoProfile>().is_some(), "{before:#}");
 
-    let mut run = start_run(&kit, &account);
+    // Without the profile loaded, which would make it: the shim's logon is the first.
+    let mut run = start_run_in(&kit, &account, CREATE_PROCESS_LOGON_FLAGS(0), &[]);
     // No profile means no user config before the first logon, so the session's shell is the built-in
     // cmd.exe: it shows its banner, and `^` keeps the marker out of the echo of the typed line.
     run.read_until(PROMPT);
