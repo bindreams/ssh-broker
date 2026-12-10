@@ -8,12 +8,11 @@
 
 use ssh_broker::provision::canonical_exe;
 use ssh_broker::provision::registry::{OPENSSH_KEY, set_default_shell_under};
-use ssh_broker::socket_loc::{self, Integrity, SocketLocation};
 
 use crate::account_fixture::{self, Account, ServiceLogon};
 use crate::session_end;
 use crate::sshd_rig::{self, Login, SHELL_PROMPT, SshSession, no_shell_to_carry, run_client};
-use crate::stand_in::{self, Kit};
+use crate::stand_in::Kit;
 
 /// What `whoami /groups` prints for a process at High.
 pub const HIGH: &str = r"Mandatory Label\High Mandatory Level";
@@ -73,25 +72,9 @@ impl<'a> Started<'a> {
         run_client(ssh, false, self.kit.dir())
     }
 
-    /// What explains a failure: what the account's agent and shim logged, in both of its folders, first (the
-    /// login's own evidence is long), then the login's.
+    /// What explains a failure: [`Login::diagnostics`].
     pub fn diagnostics(&self) -> impl Fn() -> String + 'static {
-        let logs: Vec<SocketLocation> = [Integrity::High, Integrity::Medium]
-            .into_iter()
-            .filter_map(|integrity| socket_loc::for_profile(self.account.try_profile()?, integrity).ok())
-            .collect();
-        let login = self.login.diagnostics();
-        move || {
-            let mut report = String::new();
-            for location in &logs {
-                report += &format!(
-                    "--- the logs in {} ---\n{}\n",
-                    location.logs_dir().display(),
-                    stand_in::read_logs(location)
-                );
-            }
-            report + &login()
-        }
+        self.login.diagnostics()
     }
 
     /// `outcome`, with its stdout a second time as bytes (a terminal's escape codes do not show otherwise), and

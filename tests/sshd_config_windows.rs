@@ -7,7 +7,9 @@
 //! `PATH`. A test that runs `install` holds `install::Install`, which puts the install directory, the tasks, the
 //! `DefaultShell` values and sshd's files back as `upgrade_windows` does, so that the directory is absent when the
 //! test ends whichever binary runs first. The whole binary runs in nextest's `ci-exclusive` profile, where no
-//! workflow step has put the exe in the install directory.
+//! workflow step has put the exe in the install directory. The sshd service must have no recovery actions (as the
+//! in-box service and the zip's `install-sshd.ps1` set none): with the MSI's restart-on-failure, a test that makes
+//! sshd exit finds it running again.
 #![cfg(windows)]
 
 use std::path::{Path, PathBuf};
@@ -67,7 +69,7 @@ mod stand_in;
 use account_fixture::{Account, ServiceLogon};
 use fs_state::sddl_of;
 use install::{Install, ResetAtTheEnd, candidate_path, config_path, drop_in_dir, drop_in_path, reset};
-use sshd_rig::{Login, SshSession, run, run_client, set_stock_shell, sshd_event_logs, sshd_service_pid};
+use sshd_rig::{Login, SshSession, netstat, run, run_client, set_stock_shell, sshd_logs, sshd_service_pid};
 use stand_in::Kit;
 use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::System::Threading::WaitForSingleObject;
@@ -872,7 +874,7 @@ fn sshd_answers_a_connection_after_the_step_and_a_restart() {
         "sshd did not answer the connection (ssh exit {:?}); the client's last lines:\n{}\n{}",
         outcome.code,
         last.join("\n"),
-        sshd_event_logs(25)
+        sshd_logs(40)
     );
 }
 
@@ -906,15 +908,10 @@ fn ports_in(listing: &str) -> Vec<u16> {
 /// Whether the process `pid` owns a TCP socket in the listening state on `port`, as `netstat -ano` lists the
 /// sockets of both families.
 fn listens_on(pid: u32, port: u16) -> bool {
-    let (ok, text) = run("netstat", &["-ano"]);
-    assert!(ok, "netstat -ano failed:\n{text}");
-    let (port, pid) = (port.to_string(), pid.to_string());
-    text.lines().any(|line| {
-        matches!(
-            line.split_whitespace().collect::<Vec<_>>().as_slice(),
-            ["TCP", local, _, "LISTENING", owner] if local.rsplit(':').next() == Some(port.as_str()) && *owner == pid
-        )
-    })
+    netstat()
+        .unwrap_or_else(|why| panic!("{why}"))
+        .iter()
+        .any(|row| row.proto == "TCP" && row.state == "LISTENING" && row.local_port() == Some(port) && row.pid == pid)
 }
 
 /// Exclusive listeners of this process on `port`, on the IPv4 and IPv6 wildcard addresses sshd listens on by

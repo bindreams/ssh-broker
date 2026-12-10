@@ -1,7 +1,7 @@
 name: Draft Release
 
-# Step one of two: validate, test the release commit, build and attest the Windows asset, and
-# create a DRAFT release with the asset attached. publish-release.yaml publishes it.
+# Step one of two: validate, test the release commit, build, attest and run the Windows assets, and
+# create a DRAFT release with the assets attached. publish-release.yaml publishes it.
 on:
   workflow_dispatch:
     inputs:
@@ -135,17 +135,17 @@ jobs:
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.validate.outputs.version }}
           SHA: ${{ github.sha }}
-          EXE: dist/${{ needs.package.outputs.exe }}
-          SUMS: dist/${{ needs.package.outputs.sums }}
         shell: bash
         run: |
           set -euo pipefail
           TAG="v${VERSION}"
+          assets_text="$(bash .github/scripts/asset-name.sh --assets)"
+          readarray -t assets <<<"$assets_text"
           URL="$(gh release create "$TAG" \
             --draft \
             --generate-notes \
             --title "$TAG" \
             --target "$SHA" \
-            "$EXE" "$SUMS")"
+            "${assets[@]/#/dist/}")"
           echo "Draft release created for commit $SHA:"
           echo "  $URL"

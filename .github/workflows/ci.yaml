@@ -27,8 +27,8 @@ env:
 # `rustup toolchain install` exits 0 even when a declared target is unavailable (it
 # only warns). What does gate is the cargo steps that follow: they cannot run at all on
 # a toolchain that failed to install, and fail loudly on a missing component. A missing
-# *target* stays invisible here, and that is accepted — CI builds natively and never
-# cross-compiles; `targets` exists in the toolchain file for local `cargo xwin` use.
+# *target* stays invisible here, and that is accepted: this workflow only builds natively,
+# and release-asset.yaml's `cargo build` fails on a missing target when it cross-builds.
 #
 # Job names are load-bearing — they are the required status-check contexts on the
 # default branch. Renaming one silently blocks every PR, because a required context
@@ -46,7 +46,7 @@ jobs:
     steps:
       - id: set
         run: |
-          echo 'matrix={"include":[{"os":"windows-latest","label":"windows/amd64"},{"os":"macos-latest","label":"macos/arm64"}]}' >> "$GITHUB_OUTPUT"
+          echo 'matrix={"include":[{"os":"windows-latest","label":"windows/amd64"},{"os":"windows-11-arm","label":"windows/arm64"},{"os":"macos-latest","label":"macos/arm64"}]}' >> "$GITHUB_OUTPUT"
 
   lint:
     name: Lint (${{ matrix.label }})
@@ -117,11 +117,45 @@ jobs:
           auditpol /set /subcategory:"Logon" /failure:enable
           wevtutil sl Microsoft-Windows-TaskScheduler/Operational /e:true
 
+      - name: Set up sshd
+        if: runner.os == 'Windows'
+        run: .github/scripts/setup-sshd.ps1
+
+      # The tests' ssh, scp and sftp are Win32-OpenSSH 10.4, not the 9.5 beside sshd. 9.5's `ConEnterRawMode` reads an
+      # input record that `PeekConsoleInputW` did not fill and can block in `ReadConsoleInputW` for good (`ssh -tt`
+      # with stdin a pipe). openssh-portable #806 removed that code; 10.4.0.0p1 is the first release without it. The
+      # zip, whole, goes on this job's PATH only; the system PATH keeps sshd's directory, where a session finds 9.5's
+      # `scp.exe` and `sftp-server.exe`. Not the MSI: it would replace the sshd under test.
+      - name: Install the tests' ssh clients
+        if: runner.os == 'Windows'
+        run: |
+          $name, $expected = switch ($env:RUNNER_ARCH) {
+            'X64' { 'OpenSSH-Win64', 'b67ff8becd203502190ec42ac7787c24c2cd3325ed7700485fe7a1c83d2a7957' }
+            'ARM64' { 'OpenSSH-ARM64', 'd2b1928225479fec9e0c938f527fdb5ed676446cca1bbcc5af84aca1f272842e' }
+            default { throw "no Win32-OpenSSH zip is pinned for $env:RUNNER_ARCH" }
+          }
+          $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+          Invoke-WebRequest -Uri "https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.4.0.0p1-Preview/$name.zip" -OutFile $zip
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "$zip has SHA-256 $actual, expected $expected" }
+          Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
+          $dir = Join-Path $env:RUNNER_TEMP $name
+          $dir >> $env:GITHUB_PATH
+          $env:PATH = "$dir;$env:PATH"
+          Get-Command ssh, scp, sftp, ssh-keygen | Format-Table -AutoSize Name, Version, Source
+          foreach ($tool in 'ssh', 'scp', 'sftp') {
+            $found = Split-Path (Get-Command $tool).Source
+            if ($found -ne $dir) { throw "the tests find $tool in $found, not in $dir" }
+          }
+
       # nextest, one process per test: each failure prints when it happens, and a test that hangs is
       # ended at the bound in `.config/nextest.toml` and named. `cargo test` prints failures only when
       # a binary has finished, so one hang hid every failure after it.
+      # The pinned release must list NEXTEST_VERSION in its manifest; otherwise it falls back to
+      # cargo-binstall, which needs `unzip`, and Windows runner images have none. Pinned to a release tag,
+      # not `v2`: that tag moves too often to pass renovate's 7-day cooldown.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 # v2
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
 
@@ -235,10 +269,23 @@ jobs:
           $file = 'C:\ProgramData\sb-profile-measure.log'
           if (Test-Path -LiteralPath $file) { Get-Content -LiteralPath $file } else { 'no measurement was recorded' }
 
-      # What the system recorded about logons, scheduled tasks and sshd, for a failed run to be read from the log.
-      - name: Logon and task events
+      # What the system recorded about logons, scheduled tasks and sshd, for a failed run to be read from the log. sshd
+      # logs to its event channels until it has read `SyslogFacility LOCAL0`, so a fatal error in its config is there.
+      - name: Logon, task and sshd events
         if: failure() && runner.os == 'Windows'
         run: |
           wevtutil qe Security /q:"*[System[(EventID=4625)]]" /c:20 /rd:true /f:text
           wevtutil qe Microsoft-Windows-TaskScheduler/Operational /c:80 /rd:true /f:text
           wevtutil qe OpenSSH/Operational /c:80 /rd:true /f:text
+          wevtutil qe OpenSSH/Admin /c:80 /rd:true /f:text
+
+      # sshd's log, and the shim and agent logs of the accounts of failed tests (`KEPT_LOGS_DIR` in
+      # `tests/common/account.rs`).
+      - name: Upload sshd's log and the kept logs
+        if: failure() && runner.os == 'Windows'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sshd-logs-windows-${{ runner.arch }}-attempt-${{ github.run_attempt }}
+          path: |
+            C:/ProgramData/ssh/logs/sshd.log
+            C:/ProgramData/sb-kept-logs/

@@ -198,6 +198,7 @@ mod win {
     };
     use crate::provision::handover::{Handover, ShownValue};
     use crate::provision::path_env::{Reading, Stored, decode_string};
+    use crate::provision::system_config;
     use anyhow::Context;
     use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, WIN32_ERROR};
     use windows::Win32::System::Registry::{
@@ -408,6 +409,24 @@ mod win {
     /// Production: the `ImagePath` of the sshd service, the command line the service manager runs.
     pub fn read_sshd_image_path() -> anyhow::Result<Option<String>> {
         read_image_path_in(HKEY_LOCAL_MACHINE, SSHD_SERVICE_KEY)
+    }
+
+    /// The `sshd.exe` the sshd service runs, and the arguments after it.
+    pub struct SshdProgram {
+        pub path: std::path::PathBuf,
+        pub arguments: Option<String>,
+    }
+
+    /// The program of the sshd service's `ImagePath`, read once. `None` when there is no sshd service.
+    pub fn read_sshd_program() -> anyhow::Result<Option<SshdProgram>> {
+        let Some(image) = read_sshd_image_path()? else {
+            return Ok(None);
+        };
+        let path = system_config::image_program(&image).context("the sshd service's ImagePath names no program")?;
+        Ok(Some(SshdProgram {
+            path: path.into(),
+            arguments: system_config::image_arguments(&image).map(str::to_owned),
+        }))
     }
 
     /// The key that holds the machine's environment variables.
@@ -718,8 +737,8 @@ mod win {
 
 #[cfg(windows)]
 pub use win::{
-    broadcast_environment_change, escape_arguments_under, expand_environment, read_default_shell_under,
-    read_shell_arguments_under, read_sshd_image_path, read_sshd_shell_under, read_system_path,
+    SshdProgram, broadcast_environment_change, escape_arguments_under, expand_environment, read_default_shell_under,
+    read_shell_arguments_under, read_sshd_image_path, read_sshd_program, read_sshd_shell_under, read_system_path,
     remove_shell_arguments_under, set_default_shell_under, write_system_path,
 };
 #[cfg(all(windows, test))]

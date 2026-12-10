@@ -1,7 +1,8 @@
 name: Publish Release
 
-# Step two of two: check the draft's assets against their hash and attestation, publish it, and
-# check that what is published is what was verified. Nothing is built here.
+# Step two of two: check the draft's assets against their hashes and attestations, publish it, and
+# check that what is published is what was verified. Nothing is built here. The assets are those
+# `.github/scripts/asset-name.sh` names on `main`.
 on:
   workflow_dispatch:
     inputs:
@@ -44,10 +45,6 @@ jobs:
           V="$(bash .github/scripts/normalize-version.sh "$INPUT_VERSION")"
           echo "version=$V" >> "$GITHUB_OUTPUT"
           echo "tag=v${V}" >> "$GITHUB_OUTPUT"
-          EXE_NAME="$(bash .github/scripts/asset-name.sh --exe)"
-          SUMS_NAME="$(bash .github/scripts/asset-name.sh --sums)"
-          echo "exe=$EXE_NAME" >> "$GITHUB_OUTPUT"
-          echo "sums=$SUMS_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Verify draft release exists and resolve commit SHA
         id: release
@@ -108,45 +105,24 @@ jobs:
       - name: Download the draft's assets
         env:
           TAG: ${{ steps.version.outputs.tag }}
-          EXE: ${{ steps.version.outputs.exe }}
-          SUMS: ${{ steps.version.outputs.sums }}
         shell: bash
-        run: |
-          set -euo pipefail
-          gh release download "$TAG" --dir draft
+        run: gh release download "$TAG" --dir draft
 
-          want="$(printf '%s\n' "$EXE" "$SUMS" | sort)"
-          got="$(ls draft | sort)"
-          if [[ "$got" != "$want" ]]; then
-            echo "::error::the draft's assets are not exactly the expected pair"
-            echo "want:"; echo "$want"; echo "got:"; echo "$got"
-            exit 1
-          fi
-
-      - name: Check the draft's hash and attestation
+      - name: Check the draft's assets, hashes and attestations
         env:
-          EXE: ${{ steps.version.outputs.exe }}
-          SUMS: ${{ steps.version.outputs.sums }}
           SHA: ${{ steps.release.outputs.commit_sha }}
         shell: bash
-        run: |
-          set -euo pipefail
-          bash .github/scripts/check-sums-file.sh draft "$EXE" "$SUMS"
-          gh attestation verify "draft/${EXE}" \
-            -R "$GH_REPO" \
-            --signer-workflow "${GH_REPO}/.github/workflows/release-asset.yaml" \
-            --source-digest "$SHA" \
-            --source-ref refs/heads/main
+        run: bash .github/scripts/verify-assets.sh draft "$SHA" refs/heads/main
 
       - name: Publish GitHub release
         env:
           TAG: ${{ steps.version.outputs.tag }}
-          EXE: ${{ steps.version.outputs.exe }}
-          SUMS: ${{ steps.version.outputs.sums }}
           SHA: ${{ steps.release.outputs.commit_sha }}
         shell: bash
         run: |
           set -euo pipefail
+          assets_text="$(bash .github/scripts/asset-name.sh --assets)"
+          readarray -t assets <<<"$assets_text"
 
           # Refuse early if a tag appeared since the draft (a draft creates none).
           bash .github/scripts/assert-tag-absent.sh "$TAG"
@@ -154,12 +130,18 @@ jobs:
           # Replace the draft's assets with the bytes verified above, in case they changed since.
           # GitHub has no compare-and-swap, so a swap in the window between this upload and the
           # edit is not prevented.
-          gh release upload "$TAG" "draft/${EXE}" "draft/${SUMS}" --clobber
+          gh release upload "$TAG" "${assets[@]/#/draft/}" --clobber
 
           # Assets added after the download check above would be published too: delete any other
           # asset before un-drafting.
           gh release view "$TAG" --json assets --jq '.assets[].name' | while IFS= read -r name; do
-            if [ "$name" != "$EXE" ] && [ "$name" != "$SUMS" ]; then
+            expected=false
+            for asset in "${assets[@]}"; do
+              if [[ "$name" == "$asset" ]]; then
+                expected=true
+              fi
+            done
+            if [[ "$expected" == false ]]; then
               echo "Deleting unexpected draft asset: $name"
               gh release delete-asset "$TAG" "$name" --yes
             fi
@@ -187,37 +169,31 @@ jobs:
           fi
 
           # Detects an asset added in the window between the cleanup above and un-drafting.
-          want="$(printf '%s\n' "$EXE" "$SUMS" | sort)"
+          want="$(sort <<<"$assets_text")"
           got="$(gh release view "$TAG" --json assets --jq '.assets[].name' | sort)"
           if [ "$got" != "$want" ]; then
-            echo "::error::The published release's assets are not exactly the expected pair."
+            echo "::error::The published release's assets are not exactly the expected ones."
             echo "want:"; echo "$want"; echo "got:"; echo "$got"
             echo "::error::Fix by hand: delete the extra assets, or the release and its tag, then re-run."
             exit 1
           fi
 
-      # What users download is the published asset, not the draft's. Verify that file again.
-      - name: Verify the published asset
+      # What users download are the published assets, not the draft's. Verify those files again.
+      - name: Verify the published assets
         env:
           TAG: ${{ steps.version.outputs.tag }}
-          EXE: ${{ steps.version.outputs.exe }}
-          SUMS: ${{ steps.version.outputs.sums }}
           SHA: ${{ steps.release.outputs.commit_sha }}
         shell: bash
         run: |
           set -euo pipefail
-          gh release download "$TAG" --dir published --pattern "$EXE" --pattern "$SUMS"
-          bash .github/scripts/check-sums-file.sh published "$EXE" "$SUMS"
-          gh attestation verify "published/${EXE}" \
-            -R "$GH_REPO" \
-            --signer-workflow "${GH_REPO}/.github/workflows/release-asset.yaml" \
-            --source-digest "$SHA" \
-            --source-ref refs/heads/main
-          HASH="$(cut -d ' ' -f 1 "published/${SUMS}")"
+          gh release download "$TAG" --dir published
+          bash .github/scripts/verify-assets.sh published "$SHA" refs/heads/main
+          sums="$(bash .github/scripts/asset-name.sh --sums)"
           {
             echo "Release published: https://github.com/${GH_REPO}/releases/tag/${TAG}"
-            echo
-            echo "Asset: https://github.com/${GH_REPO}/releases/download/${TAG}/${EXE}"
-            echo
-            echo "SHA-256: $HASH"
+            while IFS= read -r line; do
+              echo
+              echo "Asset: https://github.com/${GH_REPO}/releases/download/${TAG}/${line#*  }"
+              echo "SHA-256: ${line%%  *}"
+            done <"published/${sums}"
           } | tee -a "$GITHUB_STEP_SUMMARY"

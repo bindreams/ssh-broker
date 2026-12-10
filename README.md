@@ -328,6 +328,8 @@ Invoke-WebRequest -Uri https://github.com/bindreams/ssh-broker/releases/latest/d
 & $env:TEMP\ssh-broker.exe install
 ```
 
+On a PC with an Arm processor, download `ssh-broker-aarch64-pc-windows-msvc.exe` in place of `ssh-broker-x86_64-pc-windows-msvc.exe`.
+
 If the first line prints an error, run it again before the second. A first install prints this, with the version installed in place of `<version>`:
 
 ```
@@ -352,7 +354,7 @@ Run it by path: the window you installed from keeps the `PATH` it started with, 
 
 ### Check the download
 
-It needs only the downloaded file. Compare the exe's hash with the line that names `ssh-broker-x86_64-pc-windows-msvc.exe` in `SHA256SUMS`, a file on the release's page ([the latest release](https://github.com/bindreams/ssh-broker/releases/latest)). PowerShell prints the hash in capitals; the two must be equal ignoring case.
+It needs only the downloaded file. Compare the exe's hash with the line that names the exe you downloaded in `SHA256SUMS`, a file on the release's page ([the latest release](https://github.com/bindreams/ssh-broker/releases/latest)). PowerShell prints the hash in capitals; the two must be equal ignoring case.
 
 ```powershell
 (Get-FileHash $env:TEMP\ssh-broker.exe).Hash

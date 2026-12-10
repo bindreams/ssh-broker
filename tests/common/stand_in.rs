@@ -400,12 +400,26 @@ fn wait_for_marker(
     }
 }
 
-/// Everything the agent logged in `location`'s logs folder.
+/// Everything the agent logged in `location`'s logs folder, with a line for the folder or each file that could not
+/// be read.
 pub fn read_logs(location: &SocketLocation) -> String {
+    let dir = location.logs_dir();
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) => return format!("(could not read {}: {e})\n", dir.display()),
+    };
     let mut text = String::new();
-    if let Ok(entries) = std::fs::read_dir(location.logs_dir()) {
-        for entry in entries.flatten() {
-            text.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(e) => {
+                text.push_str(&format!("(could not list a file of {}: {e})\n", dir.display()));
+                continue;
+            }
+        };
+        match std::fs::read(&path) {
+            Ok(bytes) => text.push_str(&String::from_utf8_lossy(&bytes)),
+            Err(e) => text.push_str(&format!("(could not read {}: {e})\n", path.display())),
         }
     }
     text

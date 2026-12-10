@@ -725,6 +725,64 @@ impl Spawned {
     }
 }
 
+/// Where the logs of an account's shim and agent go when its test fails, before the account's removal deletes them.
+/// A fixed path: the CI job uploads it when the tests fail.
+pub const KEPT_LOGS_DIR: &str = r"C:\ProgramData\sb-kept-logs";
+
+impl Account {
+    /// Copy the logs folders of both of the account's integrity levels to `<KEPT_LOGS_DIR>\<account>\<folder>`, and
+    /// print what could not be kept. An account made without a profile has the one its first logon made, if any.
+    fn keep_logs(&self) {
+        let profile = match &self.profile {
+            Some(profile) => profile.clone(),
+            None => match hive::profile_path(&self.sid_text) {
+                Ok(Some(profile)) => profile,
+                Ok(None) => {
+                    eprintln!("{} has no profile to keep logs from", self.name);
+                    return;
+                }
+                Err(why) => {
+                    eprintln!(
+                        "the profile of {} is unknown, so its logs are not kept: {why}",
+                        self.name
+                    );
+                    return;
+                }
+            },
+        };
+        for integrity in [Integrity::High, Integrity::Medium] {
+            let kept = socket_loc::for_profile(&profile, integrity)
+                .map_err(|e| e.to_string())
+                .and_then(|location| keep_logs_of(&self.name, &location));
+            if let Err(why) = kept {
+                eprintln!("the {} logs of {} are not kept: {why}", integrity.dir_name(), self.name);
+            }
+        }
+    }
+}
+
+/// Copy the files of `location`'s logs folder to `<KEPT_LOGS_DIR>\<account>\<folder>`. A folder that does not exist
+/// has nothing to keep: no shim or agent logged there.
+fn keep_logs_of(account: &str, location: &SocketLocation) -> Result<(), String> {
+    let from = location.logs_dir();
+    let folder = from.parent().and_then(Path::file_name).unwrap_or_default();
+    let to = Path::new(KEPT_LOGS_DIR).join(account).join(folder);
+    let entries = match std::fs::read_dir(&from) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("could not read {}: {e}", from.display())),
+    };
+    std::fs::create_dir_all(&to)
+        .and_then(|()| {
+            for entry in entries {
+                let entry = entry?;
+                std::fs::copy(entry.path(), to.join(entry.file_name()))?;
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("could not copy {} to {}: {e}", from.display(), to.display()))
+}
+
 impl Drop for Account {
     fn drop(&mut self) {
         // Nothing the account started may outlive its test: a background session holds the profile
@@ -732,6 +790,10 @@ impl Drop for Account {
         let left = crate::process_list::terminate_processes_of(&self.sid_text);
         if !left.is_empty() {
             eprintln!("processes of {} that could not be ended: {left:?}", self.name);
+        }
+        // Before the profile, which holds them, is removed.
+        if std::thread::panicking() {
+            self.keep_logs();
         }
         // Always, not only for an account made with a profile: a logon with `LOGON_WITH_PROFILE` makes the
         // profile of an account that had none. After a secondary logon the system unloads the profile a moment

@@ -33,6 +33,19 @@ pub const CHILD_EXIT_BOUND: Duration = Duration::from_secs(120);
 /// ends that tree (only processes provably descended from `pid`: see [`process_list`]) and panics
 /// naming `what`. Every wait after the kill is bounded, and an expired one is in the report.
 pub fn wait_for_exit(process: HANDLE, pid: u32, what: &str, bound: Duration, evidence: &[PathBuf]) -> u32 {
+    wait_for_exit_reporting(process, pid, what, bound, evidence, &String::new)
+}
+
+/// [`wait_for_exit`] whose report on expiry ends with what `report_more` says, asked before the tree is ended. A part
+/// of the report that panics shows the panic in its place.
+pub fn wait_for_exit_reporting(
+    process: HANDLE,
+    pid: u32,
+    what: &str,
+    bound: Duration,
+    evidence: &[PathBuf],
+    report_more: &dyn Fn() -> String,
+) -> u32 {
     let millis = u32::try_from(bound.as_millis()).expect("a bound shorter than INFINITE");
     // SAFETY: `process` is a live process handle owned by the caller.
     let rc = unsafe { WaitForSingleObject(process, millis) }; // sleep-ok: failure bound on a child's exit, an external event; expiry fails the test and is not read as state
@@ -64,14 +77,35 @@ pub fn wait_for_exit(process: HANDLE, pid: u32, what: &str, bound: Duration, evi
     };
     let process = reopened.as_ref().map_or(process, |handle| handle.0);
     let _ = writeln!(report, "exit status: {}", exit_status(process));
-    report.push_str("\nprocess tree:\n");
-    report.push_str(&process_tree(process, pid));
+    // A part of the report that panics is replaced by its panic, so the tree is always ended.
+    let mut add = |what: &str, part: &dyn Fn() -> String| {
+        report.push_str(&attempt(what, part).unwrap_or_else(|why| format!("\n{why}\n")));
+    };
+    add("the process tree", &|| {
+        format!("\nprocess tree:\n{}", process_tree(process, pid))
+    });
     for path in evidence {
-        report.push_str(&format!("\nevidence {}:\n", path.display()));
-        dump(path, &mut report);
+        add(&format!("the evidence {}", path.display()), &|| {
+            let mut text = format!("\nevidence {}:\n", path.display());
+            dump(path, &mut text);
+            text
+        });
     }
+    add("the rest of the report", report_more);
     let left = process_list::terminate_tree(process, pid);
     panic!("{report}\nprocesses that could not be ended: {left:?}");
+}
+
+/// Run `step`, turning a panic into an error that names `what`.
+pub fn attempt<T>(what: &str, step: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)).map_err(|payload| {
+        let text = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+            .unwrap_or_else(|| "a panic with no text".to_owned());
+        format!("{what}: {text}")
+    })
 }
 
 /// The exit status of `process` as it reads while the process is still listed: `STILL_ACTIVE` means it
