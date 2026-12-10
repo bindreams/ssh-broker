@@ -83,6 +83,8 @@ windows = { version = "0.62.2", features = [
     "Win32_NetworkManagement_NetManagement", # NetUserAdd/NetUserDel: tests/user_isolation_windows.rs makes throwaway accounts
     "Win32_System_LibraryLoader",            # LoadLibraryW/GetProcAddress: tests/common/desktop.rs binds user32 at run time
     "Win32_System_Kernel",                   # PROCESS_BASIC_INFORMATION: tests/common/process_list.rs reads a process's own recorded parent
+    "Wdk_System_SystemInformation",          # NtQuerySystemInformation: tests/common/process_list.rs lists every process with its creation time
+    "Win32_System_WindowsProgramming",       # SYSTEM_PROCESS_INFORMATION, the record that list is made of
     "Win32_System_StationsAndDesktops",     # HWINSTA/HDESK: tests/common/desktop.rs gives each child its own window station and desktop
     "Win32_System_EventLog",                 # EvtSubscribe: tests/common/logon_session.rs watches for a refused logon (4625)
     "Win32_System_JobObjects",               # CreateJobObjectW: tests/common/job.rs stands in for sshd's kill-on-close job
