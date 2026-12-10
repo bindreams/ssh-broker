@@ -108,7 +108,7 @@ pub fn sshd_event_logs(count: u32) -> String {
         .collect()
 }
 
-/// sshd's own log, which it writes under `SyslogFacility LOCAL0` (the arm64 runner's `sshd_config` sets it).
+/// sshd's own log, which it writes under `SyslogFacility LOCAL0` (every Windows CI runner's `sshd_config` sets it).
 pub fn sshd_log_path() -> PathBuf {
     Path::new(&std::env::var("ProgramData").expect("ProgramData is set"))
         .join("ssh")

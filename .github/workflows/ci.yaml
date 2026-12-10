@@ -126,9 +126,7 @@ jobs:
       # As on x64, one directory holds the clients and the server and is on the system PATH: a session finds
       # `scp.exe` and `sftp-server.exe` through the registry's PATH, not sshd's, and `scp` starts the `ssh.exe` beside
       # it. Only the Client feature adds the directory to the PATH, and in front of the image's own client tools.
-      # The config gets the x64 image's `AllowGroups` line, ahead of the first `Match` block, and sshd logs every
-      # detail to `%ProgramData%\ssh\logs\sshd.log` (`LogLevel DEBUG3`, `SyslogFacility LOCAL0`), which a failed job
-      # uploads.
+      # The config gets the x64 image's `AllowGroups` line, ahead of the first `Match` block.
       - name: Install sshd
         if: runner.os == 'Windows' && runner.arch == 'ARM64'
         run: |
@@ -145,7 +143,7 @@ jobs:
           $lines = [System.Collections.Generic.List[string]](Get-Content -LiteralPath $config)
           $at = $lines.FindIndex([Predicate[string]]{ param($line) $line -match '^\s*Match\s' })
           if ($at -lt 0) { $at = $lines.Count }
-          $lines.InsertRange($at, [string[]]@('AllowGroups administrators "openssh users"', 'LogLevel DEBUG3', 'SyslogFacility LOCAL0'))
+          $lines.Insert($at, 'AllowGroups administrators "openssh users"')
           Set-Content -LiteralPath $config -Value $lines
           & (Join-Path $dir 'sshd.exe') -t
           if ($LASTEXITCODE -ne 0) { throw "sshd -t refused $config" }
@@ -163,6 +161,23 @@ jobs:
             $found = Split-Path (Get-Command $tool).Source
             if ($found -ne $dir) { throw "the tests find $tool in $found, not in $dir" }
           }
+
+      # sshd logs every detail to `%ProgramData%\ssh\logs\sshd.log` (`LogLevel DEBUG3`, `SyslogFacility LOCAL0`, ahead
+      # of the first `Match` block), which a test that fails through sshd reads and a failed job uploads. The x64
+      # image's sshd writes its config on its first start.
+      - name: Log sshd at DEBUG3
+        if: runner.os == 'Windows'
+        run: |
+          Start-Service sshd
+          $config = Join-Path $env:ProgramData 'ssh\sshd_config'
+          $lines = [System.Collections.Generic.List[string]](Get-Content -LiteralPath $config)
+          $at = $lines.FindIndex([Predicate[string]]{ param($line) $line -match '^\s*Match\s' })
+          if ($at -lt 0) { $at = $lines.Count }
+          $lines.InsertRange($at, [string[]]@('LogLevel DEBUG3', 'SyslogFacility LOCAL0'))
+          Set-Content -LiteralPath $config -Value $lines
+          & (Get-Command sshd).Source -t
+          if ($LASTEXITCODE -ne 0) { throw "sshd -t refused $config" }
+          Restart-Service sshd
 
       # nextest, one process per test: each failure prints when it happens, and a test that hangs is
       # ended at the bound in `.config/nextest.toml` and named. `cargo test` prints failures only when
@@ -290,13 +305,13 @@ jobs:
           wevtutil qe Microsoft-Windows-TaskScheduler/Operational /c:80 /rd:true /f:text
           wevtutil qe OpenSSH/Operational /c:80 /rd:true /f:text
 
-      # sshd's log on the arm64 runner, and the shim and agent logs that failed tests kept from accounts they removed
-      # (`KEPT_LOGS_DIR` in `tests/common/sshd_rig.rs`).
+      # sshd's log, and the shim and agent logs that failed tests kept from accounts they removed (`KEPT_LOGS_DIR` in
+      # `tests/common/sshd_rig.rs`).
       - name: Upload sshd's log and the kept logs
-        if: failure() && runner.os == 'Windows' && runner.arch == 'ARM64'
+        if: failure() && runner.os == 'Windows'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: sshd-logs-windows-arm64-attempt-${{ github.run_attempt }}
+          name: sshd-logs-windows-${{ runner.arch }}-attempt-${{ github.run_attempt }}
           path: |
             C:/ProgramData/ssh/logs/sshd.log
             C:/ProgramData/sb-sshd-evidence/
