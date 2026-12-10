@@ -126,7 +126,7 @@ jobs:
       # As on x64, one directory holds the clients and the server and is on the system PATH: a session finds
       # `scp.exe` and `sftp-server.exe` through the registry's PATH, not sshd's, and `scp` starts the `ssh.exe` beside
       # it. Only the Client feature adds the directory to the PATH, and in front of the image's own client tools.
-      # The config gets the x64 image's `AllowGroups` line, ahead of the first `Match` block.
+      # The job's PATH gets the directory too, for the next step, which runs `sshd`. The config gets the x64 image's `AllowGroups` line, ahead of the first `Match` block.
       - name: Install sshd
         if: runner.os == 'Windows' && runner.arch == 'ARM64'
         run: |
@@ -155,12 +155,6 @@ jobs:
             if ($found -ne $dir) { throw "a session finds $tool in '$found', not in $dir" }
           }
           $dir >> $env:GITHUB_PATH
-          $env:PATH = "$dir;$env:PATH"
-          Get-Command ssh, scp, sftp, ssh-keygen, sshd, sftp-server | Format-Table -AutoSize Name, Source
-          foreach ($tool in 'ssh', 'scp', 'sftp') {
-            $found = Split-Path (Get-Command $tool).Source
-            if ($found -ne $dir) { throw "the tests find $tool in $found, not in $dir" }
-          }
 
       # sshd logs every detail to `%ProgramData%\ssh\logs\sshd.log` (`LogLevel DEBUG3`, `SyslogFacility LOCAL0`, ahead
       # of the first `Match` block), which a test that fails through sshd reads and a failed job uploads. The x64
@@ -178,6 +172,34 @@ jobs:
           & (Get-Command sshd).Source -t
           if ($LASTEXITCODE -ne 0) { throw "sshd -t refused $config" }
           Restart-Service sshd
+
+      # The tests' ssh, scp and sftp are Win32-OpenSSH 10.4, not the 9.5 beside sshd. 9.5's `ConEnterRawMode` reads an
+      # input record that `PeekConsoleInputW` did not fill and can block in `ReadConsoleInputW` for good: `ssh -tt`
+      # with stdin a pipe hung after "Entering interactive session". openssh-portable #806 removed that code, first
+      # released in 10.4.0.0p1. The zip, whole, goes on this job's PATH only, ahead of sshd's directory; the system
+      # PATH keeps sshd's, where a session finds 9.5's `scp.exe` and `sftp-server.exe`. Not the MSI: it would replace
+      # the sshd under test. After the step above, which runs the `sshd` it finds on the PATH.
+      - name: Install the tests' ssh clients
+        if: runner.os == 'Windows'
+        run: |
+          $name, $expected = switch ($env:RUNNER_ARCH) {
+            'X64' { 'OpenSSH-Win64', 'b67ff8becd203502190ec42ac7787c24c2cd3325ed7700485fe7a1c83d2a7957' }
+            'ARM64' { 'OpenSSH-ARM64', 'd2b1928225479fec9e0c938f527fdb5ed676446cca1bbcc5af84aca1f272842e' }
+            default { throw "no Win32-OpenSSH zip is pinned for $env:RUNNER_ARCH" }
+          }
+          $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+          Invoke-WebRequest -Uri "https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.4.0.0p1-Preview/$name.zip" -OutFile $zip
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "$zip has SHA-256 $actual, expected $expected" }
+          Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
+          $dir = Join-Path $env:RUNNER_TEMP $name
+          $dir >> $env:GITHUB_PATH
+          $env:PATH = "$dir;$env:PATH"
+          Get-Command ssh, scp, sftp, ssh-keygen | Format-Table -AutoSize Name, Version, Source
+          foreach ($tool in 'ssh', 'scp', 'sftp') {
+            $found = Split-Path (Get-Command $tool).Source
+            if ($found -ne $dir) { throw "the tests find $tool in $found, not in $dir" }
+          }
 
       # nextest, one process per test: each failure prints when it happens, and a test that hangs is
       # ended at the bound in `.config/nextest.toml` and named. `cargo test` prints failures only when
