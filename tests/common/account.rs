@@ -731,14 +731,27 @@ pub const KEPT_LOGS_DIR: &str = r"C:\ProgramData\sb-kept-logs";
 
 impl Account {
     /// Copy the logs folders of both of the account's integrity levels to `<KEPT_LOGS_DIR>\<account>\<folder>`, and
-    /// print what could not be kept.
+    /// print what could not be kept. An account made without a profile has the one its first logon made, if any.
     fn keep_logs(&self) {
-        let Some(profile) = self.try_profile() else {
-            eprintln!("{} has no profile to keep logs from", self.name);
-            return;
+        let profile = match &self.profile {
+            Some(profile) => profile.clone(),
+            None => match hive::profile_path(&self.sid_text) {
+                Ok(Some(profile)) => profile,
+                Ok(None) => {
+                    eprintln!("{} has no profile to keep logs from", self.name);
+                    return;
+                }
+                Err(why) => {
+                    eprintln!(
+                        "the profile of {} is unknown, so its logs are not kept: {why}",
+                        self.name
+                    );
+                    return;
+                }
+            },
         };
         for integrity in [Integrity::High, Integrity::Medium] {
-            let kept = socket_loc::for_profile(profile, integrity)
+            let kept = socket_loc::for_profile(&profile, integrity)
                 .map_err(|e| e.to_string())
                 .and_then(|location| keep_logs_of(&self.name, &location));
             if let Err(why) = kept {

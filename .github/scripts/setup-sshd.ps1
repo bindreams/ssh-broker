@@ -1,6 +1,7 @@
 # Set up the runner's sshd for the tests and the release check: one edit of `sshd_config`, checked by the sshd the
 # service runs, and the restart that reads it. sshd then logs every detail to `%ProgramData%\ssh\logs\sshd.log`, which
-# a test that fails through sshd reads and a failed job uploads. `SSHD_DIR`, for the job's later steps, is the
+# a test that fails through sshd reads and a failed job uploads; what it logs before reading its config, such as a
+# fatal error in it, goes to the OpenSSH event channels. `SSHD_DIR`, for the job's later steps, is the
 # directory of that sshd and its clients. CI only.
 #
 # The x64 image's sshd is the one in the box of Windows Server 2025 (OpenSSH 9.5). The arm64 image, Windows 11, has

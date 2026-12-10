@@ -67,7 +67,7 @@ mod stand_in;
 use account_fixture::{Account, ServiceLogon};
 use fs_state::sddl_of;
 use install::{Install, ResetAtTheEnd, candidate_path, config_path, drop_in_dir, drop_in_path, reset};
-use sshd_rig::{Login, SshSession, netstat, run, run_client, set_stock_shell, sshd_log_tail, sshd_service_pid};
+use sshd_rig::{Login, SshSession, netstat, run, run_client, set_stock_shell, sshd_logs, sshd_service_pid};
 use stand_in::Kit;
 use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::System::Threading::WaitForSingleObject;
@@ -872,7 +872,7 @@ fn sshd_answers_a_connection_after_the_step_and_a_restart() {
         "sshd did not answer the connection (ssh exit {:?}); the client's last lines:\n{}\n{}",
         outcome.code,
         last.join("\n"),
-        sshd_log_tail(40)
+        sshd_logs(40)
     );
 }
 

@@ -36,8 +36,8 @@ pub fn wait_for_exit(process: HANDLE, pid: u32, what: &str, bound: Duration, evi
     wait_for_exit_reporting(process, pid, what, bound, evidence, &String::new)
 }
 
-/// [`wait_for_exit`] whose report on expiry ends with what `report_more` says, or the panic it raised, asked before
-/// the tree is ended.
+/// [`wait_for_exit`] whose report on expiry ends with what `report_more` says, asked before the tree is ended. A part
+/// of the report that panics shows the panic in its place.
 pub fn wait_for_exit_reporting(
     process: HANDLE,
     pid: u32,
@@ -77,13 +77,21 @@ pub fn wait_for_exit_reporting(
     };
     let process = reopened.as_ref().map_or(process, |handle| handle.0);
     let _ = writeln!(report, "exit status: {}", exit_status(process));
-    report.push_str("\nprocess tree:\n");
-    report.push_str(&process_tree(process, pid));
+    // A part of the report that panics is replaced by its panic, so the tree is always ended.
+    let mut add = |what: &str, part: &dyn Fn() -> String| {
+        report.push_str(&attempt(what, part).unwrap_or_else(|why| format!("\n{why}\n")));
+    };
+    add("the process tree", &|| {
+        format!("\nprocess tree:\n{}", process_tree(process, pid))
+    });
     for path in evidence {
-        report.push_str(&format!("\nevidence {}:\n", path.display()));
-        dump(path, &mut report);
+        add(&format!("the evidence {}", path.display()), &|| {
+            let mut text = format!("\nevidence {}:\n", path.display());
+            dump(path, &mut text);
+            text
+        });
     }
-    report.push_str(&attempt("the rest of the report", report_more).unwrap_or_else(|why| format!("\n{why}\n")));
+    add("the rest of the report", report_more);
     let left = process_list::terminate_tree(process, pid);
     panic!("{report}\nprocesses that could not be ended: {left:?}");
 }

@@ -12,10 +12,13 @@
 #![allow(dead_code)]
 
 use std::io::Write;
+use std::path::PathBuf;
 
+use ssh_broker::provision::registry;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, REG_DWORD, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
+    RegOpenKeyExW, RegQueryValueExW,
 };
 use windows::core::PCWSTR;
 
@@ -52,31 +55,112 @@ fn describe(result: WIN32_ERROR) -> String {
 
 /// `RefCount`, `State`, `Flags` and `ProfileImagePath` of `ProfileList\<sid>`, read only, as text.
 pub fn profile_list(sid_text: &str) -> String {
-    let path = format!(r"{PROFILE_LIST}\{sid_text}");
-    let mut key = HKEY::default();
-    // SAFETY: a NUL-terminated name and a valid out-pointer; the key is closed below.
-    let opened = unsafe {
-        RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            PCWSTR(wide(&path).as_ptr()),
-            None,
-            KEY_QUERY_VALUE,
-            &mut key,
-        )
+    let entry = match Entry::open(sid_text) {
+        Ok(Some(entry)) => entry,
+        Ok(None) => return "no entry".to_string(),
+        Err(why) => return format!("could not open it: {why}"),
     };
-    if opened == ERROR_FILE_NOT_FOUND {
-        return "no entry".to_string();
-    }
-    if opened != ERROR_SUCCESS {
-        return format!("could not open it: {}", describe(opened));
-    }
-    let values: Vec<String> = ["RefCount", "State", "Flags"]
+    let mut values: Vec<String> = ["RefCount", "State", "Flags"]
         .iter()
-        .map(|name| format!("{name} = {}", dword(key, name)))
+        .map(|name| format!("{name} = {}", dword(entry.0, name)))
         .collect();
-    // SAFETY: the key just opened.
-    let _ = unsafe { RegCloseKey(key) };
+    let path = match entry.profile_path() {
+        Ok(Some(path)) => path.display().to_string(),
+        Ok(None) => "absent".to_string(),
+        Err(why) => format!("unreadable ({why})"),
+    };
+    values.push(format!("ProfileImagePath = {path}"));
     values.join(", ")
+}
+
+/// The profile folder of the account `sid_text` (SDDL form), as `ProfileList\<sid>` names it: also one that a logon
+/// made, not the test. `None` when the account has no profile.
+pub fn profile_path(sid_text: &str) -> Result<Option<PathBuf>, String> {
+    match Entry::open(sid_text)? {
+        Some(entry) => entry.profile_path(),
+        None => Ok(None),
+    }
+}
+
+/// `ProfileList\<sid>`, open for reading, closed on drop.
+struct Entry(HKEY);
+
+impl Entry {
+    /// `None` when the account has no entry, which is an account with no profile.
+    fn open(sid_text: &str) -> Result<Option<Entry>, String> {
+        let path = format!(r"{PROFILE_LIST}\{sid_text}");
+        let mut key = HKEY::default();
+        // SAFETY: a NUL-terminated name and a valid out-pointer; `Entry` closes the key.
+        let opened = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(wide(&path).as_ptr()),
+                None,
+                KEY_QUERY_VALUE,
+                &mut key,
+            )
+        };
+        if opened == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if opened != ERROR_SUCCESS {
+            return Err(describe(opened));
+        }
+        Ok(Some(Entry(key)))
+    }
+
+    /// `ProfileImagePath` with its `%VARIABLES%` expanded; `None` when the value is absent.
+    fn profile_path(&self) -> Result<Option<PathBuf>, String> {
+        let name = wide("ProfileImagePath");
+        let mut kind = REG_VALUE_TYPE(0);
+        let mut size = 0u32;
+        // SAFETY: a NUL-terminated name; with no buffer the call stores the size the value needs.
+        let probed = unsafe {
+            RegQueryValueExW(
+                self.0,
+                PCWSTR(name.as_ptr()),
+                None,
+                Some(&mut kind),
+                None,
+                Some(&mut size),
+            )
+        };
+        if probed == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if probed != ERROR_SUCCESS {
+            return Err(describe(probed));
+        }
+        if kind != REG_SZ && kind != REG_EXPAND_SZ {
+            return Err(format!("not a string (type {})", kind.0));
+        }
+        let mut buffer = vec![0u16; (size as usize).div_ceil(2)];
+        // SAFETY: as above; `buffer` holds `size` bytes.
+        let read = unsafe {
+            RegQueryValueExW(
+                self.0,
+                PCWSTR(name.as_ptr()),
+                None,
+                None,
+                Some(buffer.as_mut_ptr().cast()),
+                Some(&mut size),
+            )
+        };
+        if read != ERROR_SUCCESS {
+            return Err(describe(read));
+        }
+        let units = &buffer[..(size as usize / 2).min(buffer.len())];
+        let raw = String::from_utf16_lossy(&units[..units.iter().position(|&u| u == 0).unwrap_or(units.len())]);
+        let path = registry::expand_environment(&raw).map_err(|e| format!("{raw}: {e:#}"))?;
+        Ok(Some(PathBuf::from(path)))
+    }
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        // SAFETY: the key `open` opened, closed once.
+        let _ = unsafe { RegCloseKey(self.0) };
+    }
 }
 
 fn dword(key: HKEY, name: &str) -> String {

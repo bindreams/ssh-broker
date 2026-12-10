@@ -191,8 +191,11 @@ jobs:
           VERSION: ${{ needs.package.outputs.version }}
         run: .github/scripts/run-asset.ps1 -Exe $env:ASSET_EXE -Version $env:VERSION
 
-      - name: sshd's log and install's sshd step
+      # sshd logs to its event channels until it has read `SyslogFacility LOCAL0`, so a fatal error in its config is there.
+      - name: sshd's logs and install's sshd step
         if: failure()
         run: |
           Get-Content -Tail 200 -ErrorAction Continue -LiteralPath (Join-Path $env:ProgramData 'ssh\logs\sshd.log')
+          wevtutil qe OpenSSH/Operational /c:80 /rd:true /f:text
+          wevtutil qe OpenSSH/Admin /c:80 /rd:true /f:text
           Get-Content -ErrorAction Continue -LiteralPath (Join-Path $env:ProgramData 'ssh-broker\install-sshd.log')

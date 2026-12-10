@@ -81,7 +81,7 @@ pub fn diagnostics(ssh_stderr: &Path, authorized_keys: &Path) -> String {
         run("icacls", &[authorized_keys.to_str().unwrap()]).1
     );
     // Why sshd refused a key (bad ownership or modes, an AllowGroups miss).
-    report += &sshd_log_tail(80);
+    report += &sshd_logs(80);
     report
 }
 
@@ -99,6 +99,8 @@ fn service_sshd_settings() -> String {
 }
 
 /// sshd's own log, which it writes under `SyslogFacility LOCAL0` (every Windows CI runner's `sshd_config` sets it).
+/// What an sshd logs before it has read that line, such as a fatal error in its config, goes to its event channels
+/// instead (see [`sshd_logs`]).
 pub fn sshd_log_path() -> PathBuf {
     Path::new(&std::env::var("ProgramData").unwrap_or_default())
         .join("ssh")
@@ -106,8 +108,14 @@ pub fn sshd_log_path() -> PathBuf {
         .join("sshd.log")
 }
 
+/// The last `count` lines of [`sshd_log_path`] and the newest `count` entries of each of sshd's event channels, each
+/// headed by its name.
+pub fn sshd_logs(count: usize) -> String {
+    sshd_log_tail(count) + &sshd_event_logs(count)
+}
+
 /// The last `count` lines of [`sshd_log_path`], headed by its path.
-pub fn sshd_log_tail(count: usize) -> String {
+fn sshd_log_tail(count: usize) -> String {
     let path = sshd_log_path();
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| format!("(no {}: {e})", path.display()));
     let tail: Vec<&str> = text.lines().rev().take(count).collect();
@@ -117,6 +125,19 @@ pub fn sshd_log_tail(count: usize) -> String {
         tail.len(),
         tail.into_iter().rev().collect::<Vec<_>>().join("\n")
     )
+}
+
+/// The newest `count` entries of each of sshd's event channels, newest first, headed by the channel's name. A plain
+/// program reads them: PowerShell's `Get-WinEvent` does not load in the tests' environment.
+fn sshd_event_logs(count: usize) -> String {
+    let count = format!("/c:{count}");
+    ["OpenSSH/Operational", "OpenSSH/Admin"]
+        .into_iter()
+        .map(|log| {
+            let (_, entries) = run("wevtutil.exe", &["qe", log, &count, "/rd:true", "/f:text"]);
+            format!("--- {log} ---\n{entries}\n")
+        })
+        .collect()
 }
 
 /// A row of `netstat -ano` with a state: a TCP socket, of either family.
