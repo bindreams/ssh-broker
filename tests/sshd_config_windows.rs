@@ -7,7 +7,9 @@
 //! `PATH`. A test that runs `install` holds `install::Install`, which puts the install directory, the tasks, the
 //! `DefaultShell` values and sshd's files back as `upgrade_windows` does, so that the directory is absent when the
 //! test ends whichever binary runs first. The whole binary runs in nextest's `ci-exclusive` profile, where no
-//! workflow step has put the exe in the install directory.
+//! workflow step has put the exe in the install directory. The sshd service must have no recovery actions (as the
+//! in-box service and the zip's `install-sshd.ps1` set none): with the MSI's restart-on-failure, a test that makes
+//! sshd exit finds it running again.
 #![cfg(windows)]
 
 use std::path::{Path, PathBuf};

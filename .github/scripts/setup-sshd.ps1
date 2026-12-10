@@ -37,7 +37,8 @@ if ($env:RUNNER_ARCH -eq 'ARM64') {
     if ($install.ExitCode -ne 0) { throw "msiexec exited with $($install.ExitCode)" }
     'The sshd service as the MSI installed it:'
     Show-SshdService
-    # The MSI restarts sshd at once whenever it exits on its own; the in-box service has no recovery actions.
+    # The MSI restarts sshd at once whenever it exits on its own. The in-box service and the zip's install-sshd.ps1
+    # set no recovery actions, so the tests run against that configuration.
     & sc.exe failure sshd reset= 0 actions= ''
     if ($LASTEXITCODE -ne 0) { throw "sc.exe failure sshd exited with $LASTEXITCODE" }
     $lines = @('AllowGroups administrators "openssh users"') + $lines
