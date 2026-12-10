@@ -13,7 +13,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::Duration;
 
 use ssh_broker::provision::handover::Handover;
-use ssh_broker::provision::registry::SshdShell;
+use ssh_broker::provision::registry::{self, SshdShell};
+use ssh_broker::provision::system_config;
 use ssh_broker::socket_loc::{self, Integrity, SocketLocation};
 
 use crate::account_fixture::Account;
@@ -71,7 +72,7 @@ pub fn diagnostics(ssh_stderr: &Path, authorized_keys: &Path) -> String {
         "--- ssh -v ---\n{}\n",
         std::fs::read_to_string(ssh_stderr).unwrap_or_default()
     );
-    report += &format!("--- sshd -T ---\n{}\n", run("sshd", &["-T"]).1);
+    report += &service_sshd_settings();
     report += &format!(
         "--- net localgroup \"{SSH_GROUP}\" ---\n{}\n",
         run("net", &["localgroup", SSH_GROUP]).1
@@ -93,6 +94,19 @@ pub fn diagnostics(ssh_stderr: &Path, authorized_keys: &Path) -> String {
     );
     report += &sshd_event_logs(60);
     report
+}
+
+/// `sshd -T` of the sshd the service runs, headed by its path. The runners' PATH may find another sshd.
+fn service_sshd_settings() -> String {
+    let image = match registry::read_sshd_image_path() {
+        Ok(Some(image)) => image,
+        Ok(None) => return "--- sshd -T ---\n(no sshd service)\n".to_owned(),
+        Err(e) => return format!("--- sshd -T ---\n(the sshd service's ImagePath: {e:#})\n"),
+    };
+    let Some(sshd) = system_config::image_program(&image) else {
+        return format!("--- sshd -T ---\n(ImagePath {image:?} names no program)\n");
+    };
+    format!("--- {sshd} -T ---\n{}\n", run(sshd, &["-T"]).1)
 }
 
 /// The newest `count` entries of each of sshd's own event logs, newest first, headed by the log's name. A plain
