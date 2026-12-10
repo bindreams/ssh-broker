@@ -140,8 +140,8 @@ fn assert_relayed(run: &mut PtyRun) {
     );
 }
 
-/// Wait for a PowerShell prompt, and fail unless PSReadLine is loaded in that shell: [`leave`] checks it did
-/// not crash.
+/// Wait for a PowerShell prompt, and fail unless PSReadLine is loaded in that shell: [`leave`] checks it printed
+/// no error.
 fn shell_up(run: &mut PtyRun) {
     run.read_until(SHELL_PROMPT);
     run.type_line(psreadline::LOADED.command);
@@ -164,12 +164,12 @@ fn assert_named_objects(run: &mut PtyRun) {
     );
 }
 
-/// Fail if PSReadLine crashed at any prompt the console showed, then end the shell.
+/// Fail if PSReadLine printed an error at any prompt the console showed, then end the shell.
 fn leave(run: &mut PtyRun) {
     let shown = run.text();
     assert!(
-        !psreadline::crashed(&shown),
-        "PSReadLine crashed in the shell:\n{shown}"
+        !psreadline::error_shown(&shown),
+        "PSReadLine printed an error in the shell:\n{shown}"
     );
     run.type_line("exit");
     run.finish();

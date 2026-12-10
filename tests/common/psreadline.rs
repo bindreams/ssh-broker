@@ -1,6 +1,6 @@
 //! What a test checks of PSReadLine in a PowerShell it types into: that it is loaded, that the shell can make the
-//! named mutex its history needs, and that it printed no crash report. The including test types the commands through
-//! its own console.
+//! named mutex its history needs, and that it printed no error. The including test types the commands through its
+//! own console.
 #![allow(dead_code)]
 
 /// A command that prints one of two markers, success first. The command builds each marker from two halves, so the
@@ -17,15 +17,23 @@ pub const NAMED_MUTEX: Probe = Probe {
     markers: ["mutex-ok", "mutex-failed"],
 };
 
-/// PSReadLine is loaded, so a transcript in which [`crashed`] finds nothing is one PSReadLine read.
+/// PSReadLine is loaded, so a transcript in which [`error_shown`] finds nothing is one PSReadLine read. The module's
+/// name is split as well: [`error_shown`] takes any text naming it for an error.
 pub const LOADED: Probe = Probe {
-    command: "if (Get-Module PSReadLine) { Write-Output ('readline' + '-loaded') } \
+    command: "if (Get-Module ('PSRead' + 'Line')) { Write-Output ('readline' + '-loaded') } \
               else { Write-Output ('readline' + '-absent') }",
     markers: ["readline-loaded", "readline-absent"],
 };
 
-/// `text`, what a console showed, holds the crash report PSReadLine prints at a prompt it fails. Its other messages
-/// are no crash: a plain shell, whose profile is the default one, cannot write its history file and says so once.
-pub fn crashed(text: &str) -> bool {
-    text.contains("Oops, something went wrong")
+/// `text`, what a console showed, holds an error PSReadLine printed: the crash report of a prompt it failed, the
+/// error of a history file it could not write (a shell whose profile is not the account's own), or any other text
+/// naming it.
+pub fn error_shown(text: &str) -> bool {
+    [
+        "Oops, something went wrong",
+        "Error reading or writing history file",
+        "PSReadLine",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
 }

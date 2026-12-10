@@ -717,7 +717,7 @@ impl SshSession {
     }
 
     /// The shell is the background session's (DPAPI works), can make a named kernel object, which PSReadLine's
-    /// history needs, and has PSReadLine loaded, so [`SshSession::leave`]'s crash check has something to check.
+    /// history needs, and has PSReadLine loaded, so [`SshSession::leave`]'s error check has something to check.
     /// Returns the pid of the shell's parent, the agent.
     pub fn check_relayed_shell(&mut self) -> u32 {
         self.type_line(
@@ -745,11 +745,12 @@ impl SshSession {
             .unwrap_or_else(|_| self.fail("the shell did not report its parent"))
     }
 
-    /// PSReadLine crashes at every prompt when it cannot make its named mutex, and prints it on the
-    /// console. Call after the last command, so every prompt of the session has been shown.
-    pub fn assert_no_psreadline_crash(&self) {
-        if psreadline::crashed(&self.text()) {
-            self.fail("PSReadLine crashed in the relayed shell");
+    /// PSReadLine prints its errors on the console: a crash at every prompt when it cannot make its named mutex,
+    /// a history-file error when the shell's profile is not the account's. Call after the last command, so every
+    /// prompt of the session has been shown.
+    pub fn assert_no_psreadline_error(&self) {
+        if psreadline::error_shown(&self.text()) {
+            self.fail("PSReadLine printed an error in the shell");
         }
     }
 
@@ -761,7 +762,7 @@ impl SshSession {
     }
 
     pub fn leave(mut self) {
-        self.assert_no_psreadline_crash();
+        self.assert_no_psreadline_error();
         self.type_line("exit");
         let code = self.finish();
         assert_eq!(code, 0, "ssh exited with {code}");
