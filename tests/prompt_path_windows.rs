@@ -32,6 +32,8 @@ mod machine;
 mod password;
 #[path = "common/process_list.rs"]
 mod process_list;
+#[path = "common/psreadline.rs"]
+mod psreadline;
 #[path = "common/pty_client.rs"]
 mod pty_client;
 #[path = "common/stand_in.rs"]
@@ -113,7 +115,7 @@ fn log_in(run: &mut PtyRun, password: &str) {
 
 /// Wait for the shell that follows a submitted password, and fail if the shim fell back to a plain one.
 fn expect_session(run: &mut PtyRun) {
-    run.read_until(SHELL_PROMPT);
+    shell_up(run);
     let shown = run.text();
     assert!(
         !shown.contains(COST),
@@ -138,25 +140,37 @@ fn assert_relayed(run: &mut PtyRun) {
     );
 }
 
-/// The shell can make a named kernel object, which PSReadLine needs for its history: without one it fails
-/// at every prompt. These consoles run in the runner's session, whose object directory lets other accounts
-/// make objects only through the CI step "Let every account make named objects in the runner's session";
-/// session 0, where sshd starts shells, lets them anyway.
+/// Wait for a PowerShell prompt, and fail unless PSReadLine is loaded in that shell: [`leave`] checks it did
+/// not crash.
+fn shell_up(run: &mut PtyRun) {
+    run.read_until(SHELL_PROMPT);
+    run.type_line(psreadline::LOADED.command);
+    let found = run.read_until_any(&psreadline::LOADED.markers);
+    assert_eq!(found, 0, "PSReadLine is not loaded in the shell:\n{}", run.text());
+}
+
+/// The shell can make a named kernel object, which PSReadLine needs for its history. These consoles run in the
+/// runner's session, where other accounts can make one only after `.github/scripts/grant-session-named-objects.ps1`.
+/// Session 0, where sshd starts shells, lets them anyway.
 fn assert_named_objects(run: &mut PtyRun) {
-    run.type_line(
-        "try { [void][Threading.Mutex]::new($false, 'sbprobe' + $PID); Write-Output ('mutex' + '-ok') } \
-         catch { Write-Output ('mutex' + '-failed ' + $_.Exception.GetType().Name) }",
-    );
-    let found = run.read_until_any(&["mutex-ok", "mutex-failed"]);
+    run.type_line(psreadline::NAMED_MUTEX.command);
+    let found = run.read_until_any(&psreadline::NAMED_MUTEX.markers);
     assert_eq!(
         found,
         0,
-        "the shell cannot make a named mutex, so PSReadLine fails at every prompt:\n{}",
+        "the shell cannot make a named mutex (see .github/scripts/grant-session-named-objects.ps1), so PSReadLine \
+         fails at every prompt:\n{}",
         run.text()
     );
 }
 
+/// Fail if PSReadLine crashed at any prompt the console showed, then end the shell.
 fn leave(run: &mut PtyRun) {
+    let shown = run.text();
+    assert!(
+        !psreadline::crashed(&shown),
+        "PSReadLine crashed in the shell:\n{shown}"
+    );
     run.type_line("exit");
     run.finish();
 }
@@ -331,7 +345,7 @@ fn log_in_expecting_plain(run: &mut PtyRun, password: &str) {
     run.read_until(PROMPT);
     run.type_line(password);
     run.read_until(COST);
-    run.read_until(SHELL_PROMPT);
+    shell_up(run);
 }
 
 /// Elevated (CI only). The sentinel password is typed through the console; nothing the console
@@ -370,7 +384,7 @@ fn ctrl_c_gives_plain_shell() {
     run.read_until(PROMPT);
     run.ctrl_c();
     run.read_until(COST);
-    run.read_until(SHELL_PROMPT);
+    shell_up(&mut run);
     say(&mut run, "plain-shell-works");
     leave(&mut run);
 }
@@ -392,7 +406,7 @@ fn ctrl_d_gives_plain_shell() {
             run.ctrl_d_virtual_key();
         }
         run.read_until(COST);
-        run.read_until(SHELL_PROMPT);
+        shell_up(&mut run);
         leave(&mut run);
     }
 }
@@ -530,7 +544,7 @@ fn account_with_space_and_non_ascii_name_gets_a_session_through_the_prompt() {
     let mut run = start_run(&kit, &account);
     run.read_until(&format!("ssh-broker: {name} has no Windows session on this PC."));
     run.type_line(&account.password);
-    run.read_until(SHELL_PROMPT);
+    shell_up(&mut run);
     say(&mut run, "session-up");
     leave(&mut run);
 }
@@ -567,7 +581,7 @@ fn second_connection_reuses_the_running_session() {
     let first_parent = parent_pid(&mut first);
 
     let mut second = start_run(&kit, &account);
-    second.read_until(SHELL_PROMPT);
+    shell_up(&mut second);
     say(&mut second, "second-up");
     assert!(
         !second.text().contains(PROMPT),
@@ -703,7 +717,7 @@ fn two_simultaneous_first_connections_end_with_one_agent_and_no_hang() {
     );
     // Served after every console left: no prompt, the session's DPAPI, and the same agent as the parent.
     let mut third = start_run(&kit, &account);
-    third.read_until(SHELL_PROMPT);
+    shell_up(&mut third);
     assert!(
         !third.text().contains(PROMPT),
         "a login after both consoles left was asked for a password: the agent did not survive:
