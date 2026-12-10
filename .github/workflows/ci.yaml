@@ -204,8 +204,11 @@ jobs:
       # nextest, one process per test: each failure prints when it happens, and a test that hangs is
       # ended at the bound in `.config/nextest.toml` and named. `cargo test` prints failures only when
       # a binary has finished, so one hang hid every failure after it.
+      # The pinned release must list NEXTEST_VERSION in its manifest; otherwise it falls back to
+      # cargo-binstall, which needs `unzip`, and Windows runner images have none. Pinned to a release tag,
+      # not `v2`: that tag moves more often than renovate's 7-day cooldown, so its digest never updated.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 # v2
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
 
