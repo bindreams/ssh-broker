@@ -6,7 +6,7 @@
 #
 # `targets` declares the Windows targets so `cargo xwin` works on a fresh checkout
 # without a separate `rustup target add`, and so the release workflow can cross-build
-# the arm64 exe on the x64 runner. CI's test runners build natively.
+# the arm64 exe on the x64 runner.
 [toolchain]
 channel = "1.99.1"
 components = ["clippy", "rustfmt"]

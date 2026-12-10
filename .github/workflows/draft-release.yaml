@@ -1,6 +1,6 @@
 name: Draft Release
 
-# Step one of two: validate, test the release commit, build and attest the Windows assets, and
+# Step one of two: validate, test the release commit, build, attest and run the Windows assets, and
 # create a DRAFT release with the assets attached. publish-release.yaml publishes it.
 on:
   workflow_dispatch:

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # The release assets' identity, defined once. One exe per target triple and one file of their SHA-256 sums.
 #
-#   --triples      the target triples, one per line
-#   --exe TRIPLE   the executable's name for TRIPLE
-#   --exes         every executable's name, one per line, in the order of --triples
-#   --sums         the name of the file of the sums
-#   --assets       every asset a release holds: the executables, then the sums file
+#   --triples         the target triples, one per line
+#   --exe TRIPLE      the executable's name for TRIPLE
+#   --exes            every executable's name, one per line, in the order of --triples
+#   --runner TRIPLE   the GitHub-hosted runner that runs TRIPLE's executable natively
+#   --sums            the name of the file of the sums
+#   --assets          every asset a release holds: the executables, then the sums file
 #
 # An exe's name has no version in it, so that `releases/latest/download/<name>` is a stable link.
 set -euo pipefail
@@ -25,6 +26,17 @@ exe_name() {
     return 1
 }
 
+runner_of() {
+    case "$1" in
+        x86_64-pc-windows-msvc) echo windows-latest ;;
+        aarch64-pc-windows-msvc) echo windows-11-arm ;;
+        *)
+            echo "::error::no runner is named for '$1'; the targets are: ${triples[*]}" >&2
+            return 1
+            ;;
+    esac
+}
+
 all_exes() {
     local triple
     for triple in "${triples[@]}"; do
@@ -32,17 +44,18 @@ all_exes() {
     done
 }
 
-case "${1:?--triples, --exe TRIPLE, --exes, --sums or --assets required}" in
+case "${1:?--triples, --exe TRIPLE, --exes, --runner TRIPLE, --sums or --assets required}" in
     --triples) printf '%s\n' "${triples[@]}" ;;
     --exe) exe_name "${2:?--exe needs a target triple}" ;;
     --exes) all_exes ;;
+    --runner) runner_of "${2:?--runner needs a target triple}" ;;
     --sums) printf '%s\n' "$sums" ;;
     --assets)
         all_exes
         printf '%s\n' "$sums"
         ;;
     *)
-        echo "::error::unknown argument '$1'; expected --triples, --exe TRIPLE, --exes, --sums or --assets" >&2
+        echo "::error::unknown argument '$1'; expected --triples, --exe TRIPLE, --exes, --runner TRIPLE, --sums or --assets" >&2
         exit 1
         ;;
 esac

@@ -27,9 +27,8 @@ env:
 # `rustup toolchain install` exits 0 even when a declared target is unavailable (it
 # only warns). What does gate is the cargo steps that follow: they cannot run at all on
 # a toolchain that failed to install, and fail loudly on a missing component. A missing
-# *target* stays invisible here, and that is accepted — CI builds natively and never
-# cross-compiles; release-asset.yaml cross-builds the arm64 exe, and its `cargo build`
-# fails loudly on a missing target.
+# *target* stays invisible here, and that is accepted: this workflow only builds natively,
+# and release-asset.yaml's `cargo build` fails on a missing target when it cross-builds.
 #
 # Job names are load-bearing — they are the required status-check contexts on the
 # default branch. Renaming one silently blocks every PR, because a required context
@@ -118,67 +117,15 @@ jobs:
           auditpol /set /subcategory:"Logon" /failure:enable
           wevtutil sl Microsoft-Windows-TaskScheduler/Operational /e:true
 
-      # The x64 image's sshd is the one in the box of Windows Server 2025 (OpenSSH 9.5). The arm64 image, Windows 11,
-      # has none, and its capability cannot be added: the image turns Windows Update off. This is the same build from
-      # Microsoft's releases, at the same version. The MSI installs the service `sshd` and starts it, and sshd writes
-      # `%ProgramData%\ssh\sshd_config` and the host keys before it reports running; `Start-Service` waits for that.
-      #
-      # As on x64, one directory holds the clients and the server and is on the system PATH: a session finds
-      # `scp.exe` and `sftp-server.exe` through the registry's PATH, not sshd's, and `scp` starts the `ssh.exe` beside
-      # it. Only the Client feature adds the directory to the PATH, and in front of the image's own client tools.
-      # The job's PATH gets the directory too, for the next step, which runs `sshd`. The config gets the x64 image's `AllowGroups` line, ahead of the first `Match` block.
-      - name: Install sshd
-        if: runner.os == 'Windows' && runner.arch == 'ARM64'
-        run: |
-          $msi = Join-Path $env:RUNNER_TEMP 'OpenSSH-ARM64-v9.5.0.0.msi'
-          Invoke-WebRequest -Uri 'https://github.com/PowerShell/Win32-OpenSSH/releases/download/v9.5.0.0p1-Beta/OpenSSH-ARM64-v9.5.0.0.msi' -OutFile $msi
-          $expected = '20c1ddaa6ba0bf0cb01997d6628cadd98efef8e5ef2431f9f03abe5fe885f281'
-          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $msi).Hash.ToLowerInvariant()
-          if ($actual -ne $expected) { throw "$msi has SHA-256 $actual, expected $expected" }
-          $install = Start-Process msiexec.exe -ArgumentList '/i', "`"$msi`"", 'ADDLOCAL=Client,Server', '/qn', '/norestart' -Wait -PassThru
-          if ($install.ExitCode -ne 0) { throw "msiexec exited with $($install.ExitCode)" }
-          Start-Service sshd
-          $dir = Join-Path $env:ProgramFiles 'OpenSSH'
-          $config = Join-Path $env:ProgramData 'ssh\sshd_config'
-          $lines = [System.Collections.Generic.List[string]](Get-Content -LiteralPath $config)
-          $at = $lines.FindIndex([Predicate[string]]{ param($line) $line -match '^\s*Match\s' })
-          if ($at -lt 0) { $at = $lines.Count }
-          $lines.Insert($at, 'AllowGroups administrators "openssh users"')
-          Set-Content -LiteralPath $config -Value $lines
-          & (Join-Path $dir 'sshd.exe') -t
-          if ($LASTEXITCODE -ne 0) { throw "sshd -t refused $config" }
-          Restart-Service sshd
-          $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';' |
-            ForEach-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') }
-          foreach ($tool in 'scp.exe', 'sftp-server.exe') {
-            $found = $machine | Where-Object { $_ -and (Test-Path -LiteralPath (Join-Path $_ $tool)) } | Select-Object -First 1
-            if ($found -ne $dir) { throw "a session finds $tool in '$found', not in $dir" }
-          }
-          $dir >> $env:GITHUB_PATH
-
-      # sshd logs every detail to `%ProgramData%\ssh\logs\sshd.log` (`LogLevel DEBUG3`, `SyslogFacility LOCAL0`, ahead
-      # of the first `Match` block), which a test that fails through sshd reads and a failed job uploads. The x64
-      # image's sshd writes its config on its first start.
-      - name: Log sshd at DEBUG3
+      - name: Set up sshd
         if: runner.os == 'Windows'
-        run: |
-          Start-Service sshd
-          $config = Join-Path $env:ProgramData 'ssh\sshd_config'
-          $lines = [System.Collections.Generic.List[string]](Get-Content -LiteralPath $config)
-          $at = $lines.FindIndex([Predicate[string]]{ param($line) $line -match '^\s*Match\s' })
-          if ($at -lt 0) { $at = $lines.Count }
-          $lines.InsertRange($at, [string[]]@('LogLevel DEBUG3', 'SyslogFacility LOCAL0'))
-          Set-Content -LiteralPath $config -Value $lines
-          & (Get-Command sshd).Source -t
-          if ($LASTEXITCODE -ne 0) { throw "sshd -t refused $config" }
-          Restart-Service sshd
+        run: .github/scripts/setup-sshd.ps1
 
       # The tests' ssh, scp and sftp are Win32-OpenSSH 10.4, not the 9.5 beside sshd. 9.5's `ConEnterRawMode` reads an
-      # input record that `PeekConsoleInputW` did not fill and can block in `ReadConsoleInputW` for good: `ssh -tt`
-      # with stdin a pipe hung after "Entering interactive session". openssh-portable #806 removed that code, first
-      # released in 10.4.0.0p1. The zip, whole, goes on this job's PATH only, ahead of sshd's directory; the system
-      # PATH keeps sshd's, where a session finds 9.5's `scp.exe` and `sftp-server.exe`. Not the MSI: it would replace
-      # the sshd under test. After the step above, which runs the `sshd` it finds on the PATH.
+      # input record that `PeekConsoleInputW` did not fill and can block in `ReadConsoleInputW` for good (`ssh -tt`
+      # with stdin a pipe). openssh-portable #806 removed that code; 10.4.0.0p1 is the first release without it. The
+      # zip, whole, goes on this job's PATH only; the system PATH keeps sshd's directory, where a session finds 9.5's
+      # `scp.exe` and `sftp-server.exe`. Not the MSI: it would replace the sshd under test.
       - name: Install the tests' ssh clients
         if: runner.os == 'Windows'
         run: |
@@ -206,7 +153,7 @@ jobs:
       # a binary has finished, so one hang hid every failure after it.
       # The pinned release must list NEXTEST_VERSION in its manifest; otherwise it falls back to
       # cargo-binstall, which needs `unzip`, and Windows runner images have none. Pinned to a release tag,
-      # not `v2`: that tag moves more often than renovate's 7-day cooldown, so its digest never updated.
+      # not `v2`: that tag moves too often to pass renovate's 7-day cooldown.
       - name: Install cargo-nextest
         uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
@@ -322,16 +269,15 @@ jobs:
           $file = 'C:\ProgramData\sb-profile-measure.log'
           if (Test-Path -LiteralPath $file) { Get-Content -LiteralPath $file } else { 'no measurement was recorded' }
 
-      # What the system recorded about logons, scheduled tasks and sshd, for a failed run to be read from the log.
+      # What the system recorded about logons and scheduled tasks, for a failed run to be read from the log.
       - name: Logon and task events
         if: failure() && runner.os == 'Windows'
         run: |
           wevtutil qe Security /q:"*[System[(EventID=4625)]]" /c:20 /rd:true /f:text
           wevtutil qe Microsoft-Windows-TaskScheduler/Operational /c:80 /rd:true /f:text
-          wevtutil qe OpenSSH/Operational /c:80 /rd:true /f:text
 
-      # sshd's log, and the shim and agent logs that failed tests kept from accounts they removed (`KEPT_LOGS_DIR` in
-      # `tests/common/sshd_rig.rs`).
+      # sshd's log, and the shim and agent logs of the accounts of failed tests (`KEPT_LOGS_DIR` in
+      # `tests/common/account.rs`).
       - name: Upload sshd's log and the kept logs
         if: failure() && runner.os == 'Windows'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -339,4 +285,4 @@ jobs:
           name: sshd-logs-windows-${{ runner.arch }}-attempt-${{ github.run_attempt }}
           path: |
             C:/ProgramData/ssh/logs/sshd.log
-            C:/ProgramData/sb-sshd-evidence/
+            C:/ProgramData/sb-kept-logs/

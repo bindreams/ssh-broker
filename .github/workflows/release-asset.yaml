@@ -1,7 +1,7 @@
 name: Release Asset
 
-# Builds the Windows release assets, one exe per target triple in `.github/scripts/asset-name.sh`, and attests them.
-# Called by draft-release.yaml; also runs on pull requests that touch what makes the assets, so the packaging is
+# Builds the Windows release assets, one exe per target triple in `.github/scripts/asset-name.sh`, attests them, and
+# runs each on a runner of its architecture. Called by draft-release.yaml; also runs on pull requests that touch what makes the assets, so the packaging is
 # exercised before any release.
 on:
   workflow_call:
@@ -26,7 +26,6 @@ env:
 jobs:
   package:
     name: Package
-    # Every target is built on the x64 runner: the arm64 exe is cross-built with Visual Studio's ARM64 tools.
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
@@ -34,6 +33,9 @@ jobs:
       # Needed by the attestation step.
       id-token: write
       attestations: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      targets: ${{ steps.targets.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -54,6 +56,7 @@ jobs:
       # The manifest is the source of truth in both modes. The pull_request trigger has no input;
       # a caller that passes one must agree with it.
       - name: Resolve the version
+        id: version
         env:
           INPUT_VERSION: ${{ inputs.version }}
         shell: bash
@@ -64,9 +67,23 @@ jobs:
               echo "::error::Cargo.toml declares $manifest but the caller asked for $INPUT_VERSION"
               exit 1
           fi
+          echo "version=$manifest" >>"$GITHUB_OUTPUT"
 
-      # +crt-static comes from .cargo/config.toml; setting RUSTFLAGS here would drop it. Each exe is checked to import
-      # only system DLLs, and staged under its asset name.
+      # Each target with the runner that runs its exe natively, for the run-asset jobs.
+      - name: List the targets
+        id: targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          triples="$(bash .github/scripts/asset-name.sh --triples)"
+          include=""
+          while IFS= read -r triple; do
+              runner="$(bash .github/scripts/asset-name.sh --runner "$triple")"
+              include+="${include:+,}{\"triple\":\"${triple}\",\"runner\":\"${runner}\"}"
+          done <<<"$triples"
+          echo "matrix={\"include\":[${include}]}" >>"$GITHUB_OUTPUT"
+
+      # +crt-static comes from .cargo/config.toml; setting RUSTFLAGS here would drop it.
       - name: Build, check and stage
         shell: bash
         run: |
@@ -80,18 +97,14 @@ jobs:
               cp "target/${triple}/release/ssh-broker.exe" "dist/${exe}"
           done <<<"$triples"
 
-      # One `<hex>  <name>` line per exe, in the order of `asset-name.sh --exes`: the form `sha256sum -c` takes.
-      # Spelled out because Git for Windows' `sha256sum` marks binary-mode entries with `*`.
       - name: Hash
         shell: bash
         run: |
           set -euo pipefail
-          exes="$(bash .github/scripts/asset-name.sh --exes)"
+          exes_text="$(bash .github/scripts/asset-name.sh --exes)"
+          readarray -t exes <<<"$exes_text"
           sums="$(bash .github/scripts/asset-name.sh --sums)"
-          while IFS= read -r exe; do
-              hash="$(sha256sum "dist/${exe}" | cut -d ' ' -f 1)"
-              printf '%s  %s\n' "$hash" "$exe"
-          done <<<"$exes" >"dist/${sums}"
+          bash .github/scripts/sums-lines.sh dist "${exes[@]}" >"dist/${sums}"
           cat "dist/${sums}"
 
       # A pull request from a fork gets a read-only token with no OIDC, so it cannot attest. It
@@ -127,36 +140,59 @@ jobs:
           name: release-asset
           path: dist
 
-      - name: Check the artifact holds exactly the assets
+      # A pull request from a fork has no attestations (see the attestation step above).
+      - name: Verify the assets
+        env:
+          ATTESTED: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
         shell: bash
         run: |
           set -euo pipefail
-          want_files="$(bash .github/scripts/asset-name.sh --assets | sort)"
-          got_files="$(ls dist | sort)"
-          if [[ "$got_files" != "$want_files" ]]; then
-              echo "::error::artifact files are not exactly the expected assets"
-              echo "want:"; echo "$want_files"; echo "got:"; echo "$got_files"
-              exit 1
+          if [[ "$ATTESTED" == true ]]; then
+              bash .github/scripts/verify-assets.sh dist "$GITHUB_SHA"
+          else
+              bash .github/scripts/verify-assets.sh dist --unattested
           fi
 
-      - name: Check the sums file is the exes' own lines
-        shell: bash
-        run: |
-          set -euo pipefail
-          sums="$(bash .github/scripts/asset-name.sh --sums)"
-          exes_text="$(bash .github/scripts/asset-name.sh --exes)"
-          readarray -t exes <<<"$exes_text"
-          bash .github/scripts/check-sums-file.sh dist "$sums" "${exes[@]}"
+  # Users run these exes as administrators. Each runs here, from the artifact, on a runner of its own architecture:
+  # `install`, then a login through sshd that runs the installed copy as sshd's `DefaultShell`.
+  run-asset:
+    name: Run asset (${{ matrix.triple }})
+    needs: package
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.package.outputs.targets) }}
+    permissions:
+      contents: read
+    steps:
+      # For the scripts under .github/scripts.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Verify the attestations
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-asset
+          path: dist
+
+      - name: Name the exe
+        env:
+          TRIPLE: ${{ matrix.triple }}
         shell: bash
         run: |
           set -euo pipefail
-          exes="$(bash .github/scripts/asset-name.sh --exes)"
-          while IFS= read -r exe; do
-              gh attestation verify "dist/${exe}" \
-                  -R "$GITHUB_REPOSITORY" \
-                  --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release-asset.yaml" \
-                  --source-digest "$GITHUB_SHA" </dev/null
-          done <<<"$exes"
+          exe="$(bash .github/scripts/asset-name.sh --exe "$TRIPLE")"
+          echo "ASSET_EXE=dist/${exe}" >>"$GITHUB_ENV"
+
+      - name: Set up sshd
+        run: .github/scripts/setup-sshd.ps1
+
+      - name: Install and log in
+        env:
+          VERSION: ${{ needs.package.outputs.version }}
+        run: .github/scripts/run-asset.ps1 -Exe $env:ASSET_EXE -Version $env:VERSION
+
+      - name: sshd's log and install's sshd step
+        if: failure()
+        run: |
+          Get-Content -Tail 200 -ErrorAction Continue -LiteralPath (Join-Path $env:ProgramData 'ssh\logs\sshd.log')
+          Get-Content -ErrorAction Continue -LiteralPath (Join-Path $env:ProgramData 'ssh-broker\install-sshd.log')

@@ -106,35 +106,13 @@ jobs:
         env:
           TAG: ${{ steps.version.outputs.tag }}
         shell: bash
-        run: |
-          set -euo pipefail
-          gh release download "$TAG" --dir draft
+        run: gh release download "$TAG" --dir draft
 
-          want="$(bash .github/scripts/asset-name.sh --assets | sort)"
-          got="$(ls draft | sort)"
-          if [[ "$got" != "$want" ]]; then
-            echo "::error::the draft's assets are not exactly the expected ones"
-            echo "want:"; echo "$want"; echo "got:"; echo "$got"
-            exit 1
-          fi
-
-      - name: Check the draft's hashes and attestations
+      - name: Check the draft's assets, hashes and attestations
         env:
           SHA: ${{ steps.release.outputs.commit_sha }}
         shell: bash
-        run: |
-          set -euo pipefail
-          exes="$(bash .github/scripts/asset-name.sh --exes)"
-          sums="$(bash .github/scripts/asset-name.sh --sums)"
-          readarray -t exe_list <<<"$exes"
-          bash .github/scripts/check-sums-file.sh draft "$sums" "${exe_list[@]}"
-          while IFS= read -r exe; do
-            gh attestation verify "draft/${exe}" \
-              -R "$GH_REPO" \
-              --signer-workflow "${GH_REPO}/.github/workflows/release-asset.yaml" \
-              --source-digest "$SHA" \
-              --source-ref refs/heads/main </dev/null
-          done <<<"$exes"
+        run: bash .github/scripts/verify-assets.sh draft "$SHA" refs/heads/main
 
       - name: Publish GitHub release
         env:
@@ -209,17 +187,8 @@ jobs:
         run: |
           set -euo pipefail
           gh release download "$TAG" --dir published
-          exes="$(bash .github/scripts/asset-name.sh --exes)"
+          bash .github/scripts/verify-assets.sh published "$SHA" refs/heads/main
           sums="$(bash .github/scripts/asset-name.sh --sums)"
-          readarray -t exe_list <<<"$exes"
-          bash .github/scripts/check-sums-file.sh published "$sums" "${exe_list[@]}"
-          while IFS= read -r exe; do
-            gh attestation verify "published/${exe}" \
-              -R "$GH_REPO" \
-              --signer-workflow "${GH_REPO}/.github/workflows/release-asset.yaml" \
-              --source-digest "$SHA" \
-              --source-ref refs/heads/main </dev/null
-          done <<<"$exes"
           {
             echo "Release published: https://github.com/${GH_REPO}/releases/tag/${TAG}"
             while IFS= read -r line; do
