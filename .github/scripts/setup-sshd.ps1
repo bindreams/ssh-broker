@@ -72,7 +72,27 @@ $text.InsertRange($at, $lines)
 Set-Content -LiteralPath $config -Value $text
 & $sshd -t
 if ($LASTEXITCODE -ne 0) { throw "$sshd -t refused $config" }
-Restart-Service sshd
+# The state and the controls sshd accepts (STOPPABLE), which the restart's STOP needs.
+'The sshd service before the restart:'
+& sc.exe queryex sshd
+try {
+    Restart-Service sshd
+} catch {
+    for ($e = $_.Exception; $e; $e = $e.InnerException) {
+        $code = if ($e -is [ComponentModel.Win32Exception]) { " (Win32 error $($e.NativeErrorCode))" } else { '' }
+        "$($e.GetType().FullName): $($e.Message)$code"
+    }
+    & sc.exe queryex sshd
+    $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
+    "Booted $($boot.ToUniversalTime().ToString('o')); the service manager's events for sshd since:"
+    Get-WinEvent -ErrorAction Continue -FilterHashtable @{
+        LogName = 'System'; ProviderName = 'Service Control Manager'; StartTime = $boot
+    } | Where-Object Message -match 'OpenSSH SSH Server|\bsshd\b' |
+        Format-Table -AutoSize -Wrap @{ n = 'Time'; e = { $_.TimeCreated.ToUniversalTime().ToString('o') } }, Id, Message
+    Get-CimInstance Win32_Process -Filter "Name = 'sshd.exe'" |
+        Format-Table -AutoSize -Wrap ProcessId, ParentProcessId, @{ n = 'Created'; e = { $_.CreationDate.ToUniversalTime().ToString('o') } }, CommandLine
+    throw
+}
 'The sshd service the tests run:'
 Show-SshdService
 
