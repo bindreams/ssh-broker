@@ -75,8 +75,17 @@ if ($LASTEXITCODE -ne 0) { throw "$sshd -t refused $config" }
 # The state and the controls sshd accepts (STOPPABLE), which the restart's STOP needs.
 'The sshd service before the restart:'
 & sc.exe queryex sshd
+# sshd refused the STOP once in about 60 x64 jobs, 2.5 min after boot (run 48701884802); the cause is not pinned, and
+# ssh-broker#142 asks whether the product is affected. A refused STOP ends the service's process instead, which the
+# service manager then marks Stopped: sshd has no recovery actions to start it again (the arm64 branch above removes
+# the MSI's). The process is held from before the STOP, so ending it cannot hit a reused id.
+$serviceId = { (Get-CimInstance Win32_Service -Filter "Name = 'sshd'").ProcessId }
+$held = [Diagnostics.Process]::GetProcessById((& $serviceId))
+# Opens the handle, which reserves the id: if the service still reports it, the held process is the service's.
+$null = $held.SafeHandle
+if ($held.Id -ne (& $serviceId)) { throw "sshd's service process changed from $($held.Id) while it was being opened" }
 try {
-    Restart-Service sshd
+    Stop-Service sshd
 } catch {
     for ($e = $_.Exception; $e; $e = $e.InnerException) {
         $code = if ($e -is [ComponentModel.Win32Exception]) { " (Win32 error $($e.NativeErrorCode))" } else { '' }
@@ -91,8 +100,14 @@ try {
         Format-Table -AutoSize -Wrap @{ n = 'Time'; e = { $_.TimeCreated.ToUniversalTime().ToString('o') } }, Id, Message
     Get-CimInstance Win32_Process -Filter "Name = 'sshd.exe'" |
         Format-Table -AutoSize -Wrap ProcessId, ParentProcessId, @{ n = 'Created'; e = { $_.CreationDate.ToUniversalTime().ToString('o') } }, CommandLine
-    throw
+    $held.Kill()
+    $held.WaitForExit()
+    "Ended sshd's process $($held.Id)."
+    # The service manager marks the service Stopped only after it sees the process exit.
+    (Get-Service sshd).WaitForStatus('Stopped')
+    'The sshd service stopped.'
 }
+Start-Service sshd
 'The sshd service the tests run:'
 Show-SshdService
 
