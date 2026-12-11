@@ -108,13 +108,20 @@ fn an_unelevated_process_is_refused_attachment_to_every_process_of_the_shims_con
         (admin.diagnostics())()
     );
     let mut ids = std::collections::BTreeSet::new();
+    let children_of = |parent: &process_list::Entry| {
+        listed
+            .iter()
+            .filter(|entry| entry.is_child_of(parent.pid, parent.created))
+            .map(|entry| entry.pid)
+            .collect::<Vec<_>>()
+    };
     for shim in &shims {
         ids.insert(shim.pid);
-        ids.insert(shim.parent);
-        for relative in &listed {
-            if relative.parent == shim.parent || relative.parent == shim.pid {
-                ids.insert(relative.pid);
-            }
+        ids.extend(children_of(shim));
+        // A parent that is no longer listed has no console to attach to.
+        if let Some(parent) = listed.iter().find(|entry| shim.is_child_of(entry.pid, entry.created)) {
+            ids.insert(parent.pid);
+            ids.extend(children_of(parent));
         }
     }
     ids.remove(&0);
@@ -146,7 +153,7 @@ fn an_unelevated_process_is_refused_attachment_to_every_process_of_the_shims_con
     let under_a_console_host = |shim: &&&process_list::Entry| {
         listed
             .iter()
-            .any(|entry| entry.pid == shim.parent && entry.exe.eq_ignore_ascii_case("conhost.exe"))
+            .any(|entry| shim.is_child_of(entry.pid, entry.created) && entry.exe.eq_ignore_ascii_case("conhost.exe"))
     };
     let of_the_login: Vec<_> = shims.iter().filter(under_a_console_host).collect();
     assert!(
