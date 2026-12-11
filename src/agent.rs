@@ -201,7 +201,7 @@ fn start_with(
         crate::userdir::open_socket_dir(&location, &user).map_err(|e| refused(Refusal::SocketFolderRefused, e))?,
     );
     // Until the log opens an error goes to stderr, which a logon task discards; a hand-run agent
-    // shows it. Serving does not need a log.
+    // shows it.
     let log = match &folder.logs {
         Ok(logs) => init_log(logs),
         Err(e) => Err(anyhow::anyhow!("{e:#}")),

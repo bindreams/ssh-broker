@@ -194,7 +194,7 @@ enum Server {
     Sshd,
 }
 
-/// The sessions the shim has run itself so far, by the log in the account's folder (flushed when the shim exits).
+/// The sessions the shim has run itself so far, by the log in the account's folder.
 /// A session with a terminal has no stderr to say it on.
 fn ran_by_shim(account: &Account) -> usize {
     let location = account.socket_location();

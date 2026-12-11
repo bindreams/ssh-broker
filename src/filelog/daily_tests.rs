@@ -17,9 +17,9 @@ fn folder_and_clock(tag: &str, start: Date) -> (TempProfile, acl::DirHandle, Arc
     (profile, dir, Arc::new(Mutex::new(start)))
 }
 
-fn clock_of(now: &Arc<Mutex<Date>>) -> impl Fn() -> Date + Send + 'static + use<> {
+fn clock_of(now: &Arc<Mutex<Date>>) -> impl Fn() -> Option<Date> + Send + 'static + use<> {
     let now = Arc::clone(now);
-    move || *now.lock().unwrap()
+    move || Some(*now.lock().unwrap())
 }
 
 #[test]
@@ -140,4 +140,54 @@ fn a_new_cause_for_the_same_failure_is_noted_again_and_the_same_cause_is_not() {
     assert!(lines[3].contains("hard link"), "the second cause: {day_one:?}");
     assert_eq!(lines[4..], ["c", "d"], "{day_one:?}");
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+}
+
+#[test]
+fn the_utc_date_of_a_clock_reading_is_none_past_the_last_date_time_holds() {
+    use std::time::{Duration, SystemTime};
+    let at = |secs: i64| match u64::try_from(secs) {
+        Ok(after) => SystemTime::UNIX_EPOCH + Duration::from_secs(after),
+        Err(_) => SystemTime::UNIX_EPOCH - Duration::from_secs(secs.unsigned_abs()),
+    };
+    // 253_402_300_800 s after the epoch is 10000-01-01T00:00:00Z.
+    let cases = [
+        (0, Some(date(1970, Month::January, 1))),
+        (86_399, Some(date(1970, Month::January, 1))),
+        (86_400, Some(date(1970, Month::January, 2))),
+        (-1, Some(date(1969, Month::December, 31))),
+        (253_402_300_799, Some(date(9999, Month::December, 31))),
+        (253_402_300_800, None),
+    ];
+    for (secs, expected) in cases {
+        assert_eq!(utc_date(at(secs)), expected, "{secs} s after the epoch");
+    }
+}
+
+#[test]
+fn a_clock_past_the_last_date_fails_the_write_and_the_next_in_range_write_goes_in() {
+    let (profile, dir, now) = folder_and_clock("range", date(2026, Month::January, 1));
+    let in_range = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let clock = {
+        let (in_range, now) = (Arc::clone(&in_range), clock_of(&now));
+        move || in_range.load(std::sync::atomic::Ordering::SeqCst).then(&now).flatten()
+    };
+    let mut log = DailyLog::new(dir, "shim.log", clock).unwrap();
+
+    in_range.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(log.write_all(b"lost\n").is_err());
+    in_range.store(true, std::sync::atomic::Ordering::SeqCst);
+    log.write_all(b"kept\n").unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(profile.0.join("shim.log.2026-01-01")).unwrap(),
+        "kept\n"
+    );
+}
+
+#[test]
+fn a_clock_past_the_last_date_is_the_error_of_making_the_log() {
+    let profile = TempProfile::new("range-new");
+    let dir = acl::open_root(&profile.0).unwrap();
+
+    assert!(DailyLog::new(dir, "shim.log", || None).is_err());
 }

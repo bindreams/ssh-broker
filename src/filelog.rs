@@ -7,7 +7,8 @@
 //! a full disk). Every setup function returns the cause; whether the caller can say it, and where,
 //! is the caller's to decide, because a PTY stream must not be written to.
 
-use std::sync::Mutex;
+use std::io::Write;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use anyhow::Context;
 
@@ -17,19 +18,16 @@ mod daily;
 
 /// Open the daily file log in `dir`, named `<prefix>.<date>`, without installing it. The folder
 /// is the handle's: the files are opened under it and never by a path.
-fn open_in(dir: &DirHandle, prefix: &str) -> anyhow::Result<impl std::io::Write + Send + use<>> {
+fn open_in(dir: &DirHandle, prefix: &str) -> anyhow::Result<impl Write + Send + use<>> {
     daily::daily(dir.try_clone()?, prefix)
         .with_context(|| format!("create the log file {prefix} in {}", dir.path().display()))
 }
 
-/// Make `log` the process's log. Each line is written to it on the thread that logs it, under the
-/// lock, so it is in the file when the logging call returns. A failed write is dropped: fmt would
-/// print it to stderr, which is the shim's PTY.
-fn install(log: impl std::io::Write + Send + 'static) -> anyhow::Result<()> {
+/// Make `log` the process's log, written on the logging thread by [`SharedLog`].
+fn install(log: impl Write + Send + 'static) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
-        .with_writer(Mutex::new(log))
+        .with_writer(SharedLog(Mutex::new(log)))
         .with_ansi(false)
-        .log_internal_errors(false)
         .try_init()
         .map_err(|e| anyhow::anyhow!("a log subscriber is already installed in this process: {e}"))
 }
@@ -40,6 +38,35 @@ fn install(log: impl std::io::Write + Send + 'static) -> anyhow::Result<()> {
 /// without one.
 pub fn init_in(dir: &DirHandle, prefix: &str) -> anyhow::Result<()> {
     install(open_in(dir, prefix)?)
+}
+
+/// The process's one log, as fmt's writer: each line is written under the lock on the thread that
+/// logs it, so it is in the file when the logging call returns. A failed write is dropped, since fmt
+/// would otherwise print it to stderr, which is the shim's PTY. A panic inside a write leaves the
+/// lock usable.
+struct SharedLog<W>(Mutex<W>);
+
+impl<'a, W: Write + 'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedLog<W> {
+    type Writer = LockedLog<'a, W>;
+
+    fn make_writer(&'a self) -> LockedLog<'a, W> {
+        LockedLog(self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// [`SharedLog`] held by the thread writing one line.
+struct LockedLog<'a, W>(MutexGuard<'a, W>);
+
+impl<W: Write> Write for LockedLog<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = self.0.write_all(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = self.0.flush();
+        Ok(())
+    }
 }
 
 #[cfg(test)]

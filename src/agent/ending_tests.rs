@@ -32,7 +32,6 @@ fn threads_that_begin_to_end_the_process_together_end_it_once() {
     assert_eq!(ends.load(Ordering::SeqCst), 1);
 }
 
-/// Records whether it was dropped.
 struct DropFlag(Arc<AtomicBool>);
 
 impl Drop for DropFlag {
