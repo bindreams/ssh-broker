@@ -180,6 +180,12 @@ jobs:
         if: runner.os == 'Windows'
         run: Start-Service seclogon
 
+      # The prompt tests' shells run in the runner's session, where other accounts can make no named object, and
+      # PSReadLine fails at every prompt without one.
+      - name: Let every account make named objects in the runner's session
+        if: runner.os == 'Windows'
+        run: .github/scripts/grant-session-named-objects.ps1
+
       - name: cargo nextest
         run: cargo nextest run --locked --profile ci
 

@@ -38,6 +38,8 @@ mod machine;
 mod password;
 #[path = "common/process_list.rs"]
 mod process_list;
+#[path = "common/psreadline.rs"]
+mod psreadline;
 #[path = "common/session_end.rs"]
 mod session_end;
 #[path = "common/sshd_rig.rs"]
@@ -55,14 +57,12 @@ use sshd_rig::{
 use stand_in::Kit;
 use whoami_groups::{TokenShown, token_shown};
 
-/// Elevated (CI only). M8: the shim as sshd's `DefaultShell`, for an account with no session. Beyond
-/// the login: the relayed shell can make a named mutex and PSReadLine does not crash in it (the
-/// prompt-path tests run their shims in the runner's session, where another user's token can make
-/// none); a second connection while the first is open uses the same agent; and the session is still
-/// there for a third after every connection has gone (the agent is not in sshd's job). A login that sets no
-/// variable gets this standard account the token its own command has, `always` is refused naming the variable
-/// (the account's agent is below High), also with a blank command, and `internal-unelevated` is an ordinary command. Last, two first
-/// connections of another new account at once.
+/// Elevated (CI only). M8: the shim as sshd's `DefaultShell`, for an account with no session. Beyond the login: the
+/// relayed shell can make a named mutex and PSReadLine does not crash in it; a second connection while the first is
+/// open uses the same agent; and the session is still there for a third after every connection has gone (the agent is
+/// not in sshd's job). A login that sets no variable gets this standard account the token its own command has, `always`
+/// is refused naming the variable (the account's agent is below High), also with a blank command, and
+/// `internal-unelevated` is an ordinary command. Last, two first connections of another new account at once.
 #[test]
 fn prompt_path_through_real_sshd() {
     // Exclusive: `Login::new` rewrites sshd's configuration and restarts it ([`accept_elevation_variable`]).

@@ -40,6 +40,8 @@ mod password;
 mod process_cwd;
 #[path = "common/process_list.rs"]
 mod process_list;
+#[path = "common/psreadline.rs"]
+mod psreadline;
 #[path = "common/session_end.rs"]
 mod session_end;
 #[path = "common/sshd_encoder.rs"]

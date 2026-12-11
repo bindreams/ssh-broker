@@ -25,7 +25,7 @@ pub fn main() {
     match args.first().map(String::as_str) {
         Some("agent") => agent(&dir, &args),
         Some("shim") => shim(Path::new(&args[1])),
-        Some("pty") => pty(Path::new(&args[1]), &args[2]),
+        Some("pty") => pty(Path::new(&args[1]), &args[2], &args[3..]),
         Some("connect") => connect(Path::new(&args[1]), Path::new(&args[2])),
         Some("console-size") => console_size(),
         // `<DefaultShell> -c <command>`: what sshd runs when this is the DefaultShell.
@@ -201,9 +201,16 @@ fn probe() {
 /// caller starts this as an account's network token, so `command` (the shim) runs as that account
 /// on a console of its own. The command runs in a kill-on-close job that allows breakaway, which is the
 /// job it has under sshd (M8), and the job closes when this process ends, as sshd's does with the
-/// session.
-fn pty(cwd: &Path, command: &str) {
+/// session. Each of `variables`, `NAME=value`, is put over this process's environment, which `command` inherits:
+/// what sshd does with the variables a client sent.
+fn pty(cwd: &Path, command: &str, variables: &[String]) {
     use std::io::{Read, Write};
+
+    for variable in variables {
+        let (name, value) = variable.split_once('=').expect("a variable is NAME=value");
+        // SAFETY: no other thread runs yet.
+        unsafe { std::env::set_var(name, value) };
+    }
 
     let job = hosted_console::job::KillOnCloseJob::create_allowing_breakaway();
     let mut console = hosted_console::HostedConsole::start(command, cwd, &job).expect("start the pseudoconsole");

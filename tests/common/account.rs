@@ -416,12 +416,12 @@ impl Account {
         self.run_with(exe, command_line, cwd, evidence, CREATE_PROCESS_LOGON_FLAGS(0), None)
     }
 
-    /// Run `exe` with `command_line` under this account's network-logon token, the way sshd runs
-    /// its shell, on a window station and desktop made for this one child (see [`desktop`]).
-    /// `logon_flags` is `CreateProcessWithTokenW`'s `dwLogonFlags`: without [`LOGON_WITH_PROFILE`]
-    /// the account's registry hive is not loaded. `environment` is a block from [`environment`]
-    /// to pass as is; without one the system makes the account's, with `USERPROFILE=C:\Users\Default`
-    /// unless the profile is loaded. Returns the exit code. A loader failure of the child ends it
+    /// Run `exe` with `command_line` under this account's network-logon token, on a window station
+    /// and desktop made for this one child (see [`desktop`]). `logon_flags` is
+    /// `CreateProcessWithTokenW`'s `dwLogonFlags`: sshd loads the account's profile for its shell,
+    /// as [`LOGON_WITH_PROFILE`] does; without it the account's registry hive is not loaded. `environment`
+    /// is a block from [`environment`] to pass as is; without one the system makes the account's, with
+    /// `USERPROFILE=C:\Users\Default` unless the profile is loaded. Returns the exit code. A loader failure of the child ends it
     /// with its NTSTATUS as the exit code (see [`hard_errors`]) rather than a message box. A child
     /// still running after [`crate::bounded_wait::CHILD_EXIT_BOUND`] fails the test with the process tree,
     /// this account's ssh-broker folder and `evidence` printed, and is killed.

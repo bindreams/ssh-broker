@@ -22,8 +22,6 @@ mod bounded_wait;
 mod command_line_probe;
 #[path = "common/desktop.rs"]
 mod desktop;
-#[path = "common/environment.rs"]
-mod environment;
 #[path = "common/hard_errors.rs"]
 mod hard_errors;
 #[path = "common/machine.rs"]
@@ -32,6 +30,8 @@ mod machine;
 mod password;
 #[path = "common/process_list.rs"]
 mod process_list;
+#[path = "common/psreadline.rs"]
+mod psreadline;
 #[path = "common/pty_client.rs"]
 mod pty_client;
 #[path = "common/stand_in.rs"]
@@ -39,7 +39,8 @@ mod stand_in;
 
 use ssh_broker::winutil::OwnedHandle;
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    CREATE_PROCESS_LOGON_FLAGS, GetExitCodeProcess, LOGON_WITH_PROFILE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE,
 };
 
 use account_fixture::Account;
@@ -62,25 +63,26 @@ fn kit(tag: &str) -> Kit {
     Kit::broker_with_helper(tag)
 }
 
-/// The shim of `account` on a console, with the logs the shim and its agent write printed when a wait
-/// for the console fails: they say how far the shim got.
+/// The shim of `account` on a console, started as sshd starts it, with the account's profile loaded. The logs the
+/// shim and its agent write are printed when a wait for the console fails: they say how far the shim got.
 fn start_run(kit: &Kit, account: &Account) -> PtyRun {
-    start_run_in(kit, account, None)
+    start_run_in(kit, account, LOGON_WITH_PROFILE, &[])
 }
 
-/// [`start_run`] for a login that asks for the level `asked` of elevation: the shim's environment holds
-/// `SSH_BROKER_ELEVATION`, as sshd gives it the variable a client sent.
+/// [`start_run`] for a login that asks for the level `asked` of elevation: `SSH_BROKER_ELEVATION` is put over the
+/// shim's environment, as sshd puts the variable a client sent.
 fn start_run_asking(kit: &Kit, account: &Account, asked: &str) -> PtyRun {
-    let mut variables: Vec<_> = std::env::vars_os()
-        .filter(|(name, _)| !name.eq_ignore_ascii_case(ElevationPolicy::VARIABLE))
-        .collect();
-    variables.push((ElevationPolicy::VARIABLE.into(), asked.into()));
-    start_run_in(kit, account, Some(&environment::block(variables)))
+    start_run_in(kit, account, LOGON_WITH_PROFILE, &[(ElevationPolicy::VARIABLE, asked)])
 }
 
-fn start_run_in(kit: &Kit, account: &Account, environment: Option<&[u16]>) -> PtyRun {
+fn start_run_in(
+    kit: &Kit,
+    account: &Account,
+    logon_flags: CREATE_PROCESS_LOGON_FLAGS,
+    variables: &[(&str, &str)],
+) -> PtyRun {
     let location = account.try_socket_location();
-    PtyRun::start_with_environment(kit, account, &kit.exe, environment).with_context(move || {
+    PtyRun::start(kit, account, &kit.exe, logon_flags, variables).with_context(move || {
         let logs = location.as_ref().map(stand_in::read_logs).unwrap_or_default();
         format!("logs of the account (shim.log, agent.log):\n{logs}")
     })
@@ -113,31 +115,13 @@ fn log_in(run: &mut PtyRun, password: &str) {
 
 /// Wait for the shell that follows a submitted password, and fail if the shim fell back to a plain one.
 fn expect_session(run: &mut PtyRun) {
-    run.read_until(SHELL_PROMPT);
+    shell_up(run);
     let shown = run.text();
     assert!(
         !shown.contains(COST),
         "the login fell back to a plain shell instead of starting a session:
 {shown}"
     );
-    without_psreadline(run);
-}
-
-/// Wait for a PowerShell prompt and then take PSReadLine out of that shell: see [`without_psreadline`].
-fn shell_up(run: &mut PtyRun) {
-    run.read_until(SHELL_PROMPT);
-    without_psreadline(run);
-}
-
-/// Take PSReadLine out of the shell, so the host's own reader reads the lines typed after this one.
-/// Under this harness the shell's PSReadLine cannot make its history mutex (`measure_named_objects`
-/// prints the denial; real sshd gives the shell a token that can, which `real_sshd_windows` asserts)
-/// and prints a crash report at every prompt. Input typed while a report is printing is no part of
-/// what these tests name, and one run lost it (the console went silent after the first character of
-/// `exit`).
-fn without_psreadline(run: &mut PtyRun) {
-    run.type_line("Remove-Module PSReadLine -ErrorAction SilentlyContinue; Write-Output ('psreadline' + '-off')");
-    run.read_until("psreadline-off");
 }
 
 /// The shell is the session's: the user's DPAPI works in it, which the plain shell of the shim's network
@@ -156,22 +140,37 @@ fn assert_relayed(run: &mut PtyRun) {
     );
 }
 
-/// Print whether the shell can make a named kernel object: a PowerShell prompt's PSReadLine makes one
-/// and crashes without it. A measurement, not a check.
-fn measure_named_objects(run: &mut PtyRun, which: &str) {
-    run.type_line(
-        "try { [void][Threading.Mutex]::new($false, 'sbprobe' + $PID); Write-Output ('mutex' + '-ok') } \
-         catch { Write-Output ('mutex' + '-failed ' + $_.Exception.GetType().Name) }",
-    );
-    let found = run.read_until_any(&["mutex-ok", "mutex-failed"]);
-    let crashed = run.text().contains("Oops, something went wrong");
-    eprintln!(
-        "named objects in {which}: a mutex can{} be made; PSReadLine crashed at its first prompt: {crashed}",
-        if found == 0 { "" } else { "not" }
+/// Wait for a PowerShell prompt, and fail unless PSReadLine is loaded in that shell: [`leave`] checks it printed
+/// no error.
+fn shell_up(run: &mut PtyRun) {
+    run.read_until(SHELL_PROMPT);
+    run.type_line(psreadline::LOADED.command);
+    let found = run.read_until_any(&psreadline::LOADED.markers);
+    assert_eq!(found, 0, "PSReadLine is not loaded in the shell:\n{}", run.text());
+}
+
+/// The shell can make a named kernel object, which PSReadLine needs for its history. These consoles run in the
+/// runner's session, where other accounts can make one only after `.github/scripts/grant-session-named-objects.ps1`.
+/// Session 0, where sshd starts shells, lets them anyway.
+fn assert_named_objects(run: &mut PtyRun) {
+    run.type_line(psreadline::NAMED_MUTEX.command);
+    let found = run.read_until_any(&psreadline::NAMED_MUTEX.markers);
+    assert_eq!(
+        found,
+        0,
+        "the shell cannot make a named mutex (see .github/scripts/grant-session-named-objects.ps1), so PSReadLine \
+         fails at every prompt:\n{}",
+        run.text()
     );
 }
 
+/// Fail if PSReadLine printed an error at any prompt the console showed, then end the shell.
 fn leave(run: &mut PtyRun) {
+    let shown = run.text();
+    assert!(
+        !psreadline::error_shown(&shown),
+        "PSReadLine printed an error in the shell:\n{shown}"
+    );
     run.type_line("exit");
     run.finish();
 }
@@ -209,7 +208,7 @@ fn prompt_then_password_relays_into_a_background_session() {
          Write-Output ('dpapi' + '-ok') } catch { Write-Output ('dpapi' + '-failed ' + $_) }",
     );
     run.read_until("dpapi-ok");
-    measure_named_objects(&mut run, "a single relayed session");
+    assert_named_objects(&mut run);
     // Links a non-administrator made resolve (no RedirectionGuard on the shell).
     run.type_line(
         "New-Item -ItemType Junction -Path \"$env:TEMP\\sbjunction\" -Target $env:USERPROFILE | Out-Null; \
@@ -311,7 +310,8 @@ fn new_account_without_profile_gets_a_profile_and_a_session() {
     let before = userdir::profile_dir_of_token(token.0).unwrap_err();
     assert!(before.downcast_ref::<userdir::NoProfile>().is_some(), "{before:#}");
 
-    let mut run = start_run(&kit, &account);
+    // Without the profile loaded, which would make it: the shim's logon is the first.
+    let mut run = start_run_in(&kit, &account, CREATE_PROCESS_LOGON_FLAGS(0), &[]);
     // No profile means no user config before the first logon, so the session's shell is the built-in
     // cmd.exe: it shows its banner, and `^` keeps the marker out of the echo of the typed line.
     run.read_until(PROMPT);
@@ -645,7 +645,7 @@ fn two_simultaneous_first_connections_end_with_one_agent_and_no_hang() {
         expect_session(run);
         assert_relayed(run);
         say(run, "made-it");
-        measure_named_objects(run, "one of two simultaneous relayed sessions");
+        assert_named_objects(run);
         parents.push(parent_pid(run));
     }
     // One agent served both shells: the parent of each is the same process, and it is an agent of this

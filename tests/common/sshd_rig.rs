@@ -17,6 +17,7 @@ use ssh_broker::provision::registry::{self, SshdShell};
 use ssh_broker::socket_loc::{self, Integrity, SocketLocation};
 
 use crate::account_fixture::Account;
+use crate::psreadline;
 use crate::stand_in::Kit;
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -715,8 +716,9 @@ impl SshSession {
         self.read_until(SHELL_PROMPT);
     }
 
-    /// The shell is the background session's and can make a named kernel object, which PSReadLine's
-    /// history needs: DPAPI and a mutex work. Returns the pid of the shell's parent, the agent.
+    /// The shell is the background session's (DPAPI works), can make a named kernel object, which PSReadLine's
+    /// history needs, and has PSReadLine loaded, so [`SshSession::leave`]'s error check has something to check.
+    /// Returns the pid of the shell's parent, the agent.
     pub fn check_relayed_shell(&mut self) -> u32 {
         self.type_line(
             "try { [void][Security.Cryptography.ProtectedData]::Protect([byte[]](1,2,3), $null, 'CurrentUser'); \
@@ -725,12 +727,13 @@ impl SshSession {
         if self.read_until_any(&["dpapi-ok", "dpapi-failed"]) != 0 {
             self.fail("the shell is not the session's (DPAPI failed)");
         }
-        self.type_line(
-            "try { [void][Threading.Mutex]::new($false, 'sbprobe' + $PID); Write-Output ('mutex' + '-ok') } \
-             catch { Write-Output ('mutex' + '-failed ' + $_.Exception.GetType().Name) }",
-        );
-        if self.read_until_any(&["mutex-ok", "mutex-failed"]) != 0 {
+        self.type_line(psreadline::NAMED_MUTEX.command);
+        if self.read_until_any(&psreadline::NAMED_MUTEX.markers) != 0 {
             self.fail("a named mutex cannot be made in the relayed shell");
+        }
+        self.type_line(psreadline::LOADED.command);
+        if self.read_until_any(&psreadline::LOADED.markers) != 0 {
+            self.fail("PSReadLine is not loaded in the relayed shell");
         }
         self.type_line("Write-Output ('parent-' + 'pid=' + (Get-Process -Id $PID).Parent.Id + ';do' + 'ne')");
         self.read_until(";done");
@@ -742,12 +745,12 @@ impl SshSession {
             .unwrap_or_else(|_| self.fail("the shell did not report its parent"))
     }
 
-    /// PSReadLine crashes at every prompt when it cannot make its named mutex, and prints it on the
-    /// console. Call after the last command, so every prompt of the session has been shown.
-    pub fn assert_no_psreadline_crash(&self) {
-        let text = self.text();
-        if text.contains("Oops, something went wrong") || text.contains("PSReadLine") {
-            self.fail("PSReadLine crashed in the relayed shell");
+    /// PSReadLine prints its errors on the console: a crash at every prompt when it cannot make its named mutex,
+    /// a history-file error when the shell's profile is not the account's. Call after the last command, so every
+    /// prompt of the session has been shown.
+    pub fn assert_no_psreadline_error(&self) {
+        if psreadline::error_shown(&self.text()) {
+            self.fail("PSReadLine printed an error in the shell");
         }
     }
 
@@ -759,7 +762,7 @@ impl SshSession {
     }
 
     pub fn leave(mut self) {
-        self.assert_no_psreadline_crash();
+        self.assert_no_psreadline_error();
         self.type_line("exit");
         let code = self.finish();
         assert_eq!(code, 0, "ssh exited with {code}");
