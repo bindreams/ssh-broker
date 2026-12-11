@@ -45,7 +45,7 @@ pub fn end_on_error(err: &anyhow::Error) -> ! {
 }
 
 mod ending;
-pub use ending::{end_process, hold_until_end, keep_log};
+pub use ending::{end_process, hold_until_end};
 #[cfg(windows)]
 mod connections;
 #[cfg(windows)]
@@ -180,7 +180,7 @@ fn start_with(
     stderr: &mut dyn std::io::Write,
     reset: impl FnOnce() -> windows::core::Result<()>,
     locate: impl FnOnce() -> anyhow::Result<SocketLocation>,
-    init_log: impl FnOnce(&crate::acl::DirHandle) -> anyhow::Result<tracing_appender::non_blocking::WorkerGuard>,
+    init_log: impl FnOnce(&crate::acl::DirHandle) -> anyhow::Result<()>,
     serve: impl FnOnce(&Arc<SocketDir>, u32) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let reset_failure = reset()
@@ -200,17 +200,20 @@ fn start_with(
     let folder = Arc::new(
         crate::userdir::open_socket_dir(&location, &user).map_err(|e| refused(Refusal::SocketFolderRefused, e))?,
     );
-    // Held to the end of the process and flushed by `end_process`, from whichever thread ends it:
-    // dropping the guard stops the writer and later lines are lost. Until the log opens an error goes
-    // to stderr, which a logon task discards; a hand-run agent shows it.
+    // Until the log opens an error goes to stderr, which a logon task discards; a hand-run agent
+    // shows it. Serving does not need a log.
     let log = match &folder.logs {
         Ok(logs) => init_log(logs),
         Err(e) => Err(anyhow::anyhow!("{e:#}")),
     };
-    if let Some(log) = keep_log_or_report(log, stderr) {
-        keep_log(log);
-        if let Some(message) = &reset_failure {
-            tracing::warn!("{message}");
+    match log {
+        Ok(()) => {
+            if let Some(message) = &reset_failure {
+                tracing::warn!("{message}");
+            }
+        }
+        Err(e) => {
+            let _ = writeln!(stderr, "ssh-broker agent: serving without a log: {e:#}");
         }
     }
     let result = serve(&folder, session);
@@ -218,21 +221,6 @@ fn start_with(
         tracing::error!("the agent stopped: {e:#}");
     }
     result
-}
-
-/// Keep the log if it opened. If not, say why on `stderr` and go on: serving does not need a log.
-#[cfg(windows)]
-fn keep_log_or_report(
-    log: anyhow::Result<tracing_appender::non_blocking::WorkerGuard>,
-    stderr: &mut dyn std::io::Write,
-) -> Option<tracing_appender::non_blocking::WorkerGuard> {
-    match log {
-        Ok(guard) => Some(guard),
-        Err(e) => {
-            let _ = writeln!(stderr, "ssh-broker agent: serving without a log: {e:#}");
-            None
-        }
-    }
 }
 
 /// Become the one agent that serves this user, then serve.

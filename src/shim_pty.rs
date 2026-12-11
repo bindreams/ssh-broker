@@ -58,8 +58,7 @@ const EVT_FOCUS: u16 = 0x0010;
 /// Windows shim entrypoint. Connect to the agent; on a completed relay exit with the child's
 /// code. On agent-unreachable, no-console, or ANY pre-spawn setup error, fail open to a local
 /// shell — never let an error reach `main()` (which would exit 1 and print to the terminal,
-/// corrupting an interactive PTY). The log guard is flushed before every `process::exit`,
-/// since `process::exit` runs no destructors and the log is the only PTY-mode diagnostic.
+/// corrupting an interactive PTY).
 ///
 /// A refusal by [`stance`] comes before a blank command ends the run, so a login that asked for `always` and
 /// cannot have it is refused even with a blank command. A value of the variable that is not one of the four
@@ -70,10 +69,11 @@ pub fn run_on(exec: Option<RawExec>, detect: impl FnOnce() -> Encoding) -> anyho
     let folder = Folder::of_current_user();
     // A log that cannot be set up never stops the shim. The cause is kept, to be said where the
     // shim already explains a fallback to the user.
-    let (log, log_failure) = match folder.logs().and_then(|logs| crate::filelog::init_in(logs, "shim.log")) {
-        Ok(guard) => (Some(guard), None),
-        Err(e) => (None, Some(format!("{e:#}"))),
-    };
+    let log_failure = folder
+        .logs()
+        .and_then(|logs| crate::filelog::init_in(logs, "shim.log"))
+        .err()
+        .map(|e| format!("{e:#}"));
     let asked = match std::env::var_os(ElevationPolicy::VARIABLE)
         .map(|value| ElevationPolicy::parse(&value))
         .transpose()
@@ -82,7 +82,6 @@ pub fn run_on(exec: Option<RawExec>, detect: impl FnOnce() -> Encoding) -> anyho
         Err(unknown) => {
             tracing::error!("{unknown}");
             let _ = writeln!(std::io::stderr(), "{}", text::unknown_elevation(&unknown.value));
-            drop(log); // flush: `process::exit` runs no destructors
             std::process::exit(255)
         }
     };
@@ -106,14 +105,12 @@ pub fn run_on(exec: Option<RawExec>, detect: impl FnOnce() -> Encoding) -> anyho
     let decided = stance(login.elevation, crate::account::elevation(), &level);
     let blank = login.exec.as_ref().is_some_and(|exec| is_blank_command(&exec.command));
     if blank_command_ends_run(&decided, blank) {
-        drop(log); // flush: `process::exit` runs no destructors
         std::process::exit(0)
     }
     let relayed = match decided {
         Stance::Refused(refusal) => {
             tracing::error!("refused a login that asked for SSH_BROKER_ELEVATION=always: {refusal:?}");
             let _ = std::io::stderr().write_all(refusal.message().as_bytes());
-            drop(log); // flush: `process::exit` runs no destructors
             std::process::exit(255)
         }
         Stance::PlainShell => {
@@ -133,7 +130,6 @@ pub fn run_on(exec: Option<RawExec>, detect: impl FnOnce() -> Encoding) -> anyho
             &mut prompting,
         ) {
             Ok(Some(code)) => {
-                drop(log); // flush the appender before process::exit
                 // Bypass main()'s Result→0/1 collapse; the i32→u32 cast is bit-preserving.
                 std::process::exit(code)
             }
@@ -147,8 +143,7 @@ pub fn run_on(exec: Option<RawExec>, detect: impl FnOnce() -> Encoding) -> anyho
     }
     // Fail open: the session runs here, through the shell the agent would have started and with the command
     // packed the same way (`shim::fail_open`), in a job so the child dies with the session
-    // (`start_local`). The log guard stays alive until the exit: dropping it stops the
-    // `tracing-appender` worker, whose lossy writer then discards every later line.
+    // (`start_local`).
     ignore_ctrl_c();
     let code = fail_open(
         &crate::shell::WindowsHost,
@@ -158,7 +153,6 @@ pub fn run_on(exec: Option<RawExec>, detect: impl FnOnce() -> Encoding) -> anyho
         start_local,
         LocalChild::finish,
     );
-    drop(log); // flush: `process::exit` runs no destructors
     // Bypass main()'s Result→0/1 collapse; the i32→u32 cast is bit-preserving.
     std::process::exit(code)
 }

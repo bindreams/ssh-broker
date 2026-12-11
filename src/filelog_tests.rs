@@ -7,7 +7,7 @@ use std::os::windows::process::CommandExt;
 
 /// The log of `user` in the folder `loc`, made if it is missing: the walk the shim and the agent make,
 /// then the log in its `logs` folder.
-fn open_for_location(loc: &SocketLocation, user: &Sid, prefix: &str) -> anyhow::Result<Sink> {
+fn open_for_location(loc: &SocketLocation, user: &Sid, prefix: &str) -> anyhow::Result<impl std::io::Write + use<>> {
     let folders = crate::userdir::open_socket_dir(loc, user)?;
     open_in(&folders.logs?, prefix)
 }
@@ -55,7 +55,9 @@ impl Drop for WriteDeniedDir {
 #[test]
 fn file_logging_is_disabled_not_fatal_when_the_log_directory_is_unwritable() {
     let dir = WriteDeniedDir::new("unwritable");
-    let err = open_in(&folder(&dir.0), "shim.log").expect_err("an unwritable folder yields no sink");
+    let err = open_in(&folder(&dir.0), "shim.log")
+        .err()
+        .expect("an unwritable folder yields no sink");
     assert!(format!("{err:#}").contains(&dir.0.display().to_string()), "{err:#}");
 }
 
@@ -142,7 +144,9 @@ fn logging_is_off_not_fatal_when_there_is_no_profile_and_the_error_says_why() {
     std::fs::remove_dir_all(profile.0.join("AppData")).unwrap();
     let me = Sid::current_user().unwrap();
 
-    let err = open_for_location(&profile.location(), &me, "shim.log").expect_err("no profile, no log");
+    let err = open_for_location(&profile.location(), &me, "shim.log")
+        .err()
+        .expect("no profile, no log");
 
     assert!(format!("{err:#}").contains("ssh-broker"), "names the folder: {err:#}");
 }
@@ -164,7 +168,9 @@ fn a_private_folder_that_is_not_the_users_is_the_reason_logging_is_off() {
     assert!(status.success(), "control: the junction was made");
     let me = Sid::current_user().unwrap();
 
-    let err = open_for_location(&loc, &me, "shim.log").expect_err("a junction is refused");
+    let err = open_for_location(&loc, &me, "shim.log")
+        .err()
+        .expect("a junction is refused");
 
     assert!(
         format!("{err:#}").contains("cannot be used as the private folder"),
@@ -190,7 +196,9 @@ fn widened(tag: &str, logs_only: bool) -> (TempProfile, SocketLocation) {
 fn a_refused_private_folder_is_said_to_be_the_reason_there_is_no_log() {
     let (_profile, loc) = widened("log-wide-dir", false);
 
-    let no_log = open_for_location(&loc, &Sid::current_user().unwrap(), "shim.log").expect_err("a widened folder");
+    let no_log = open_for_location(&loc, &Sid::current_user().unwrap(), "shim.log")
+        .err()
+        .expect("a widened folder");
 
     assert!(no_log.root_cause().is::<acl::Refused>(), "{no_log:#}");
     assert!(
@@ -203,7 +211,9 @@ fn a_refused_private_folder_is_said_to_be_the_reason_there_is_no_log() {
 fn a_refused_logs_folder_alone_costs_the_log() {
     let (_profile, loc) = widened("log-wide-logs", true);
 
-    let no_log = open_for_location(&loc, &Sid::current_user().unwrap(), "shim.log").expect_err("a widened logs folder");
+    let no_log = open_for_location(&loc, &Sid::current_user().unwrap(), "shim.log")
+        .err()
+        .expect("a widened logs folder");
 
     assert!(no_log.root_cause().is::<acl::Refused>(), "{no_log:#}");
     assert!(
@@ -234,9 +244,8 @@ fn the_log_is_not_created_outside_the_profile_when_a_directory_above_the_folder_
     let result = open_for_location(&profile.location(), &me, "shim.log");
 
     let refused = result.is_err();
-    if let Ok((mut writer, guard)) = result {
-        writer.write_all(b"a line\n").unwrap();
-        drop(guard); // flush
+    if let Ok(mut log) = result {
+        log.write_all(b"a line\n").unwrap();
     }
     assert_eq!(
         tree_state(&outside.0),
@@ -269,9 +278,8 @@ fn the_log_does_not_append_to_a_file_that_a_symlink_in_the_logs_folder_points_to
 
     let result = open_for_location(&loc, &me, "shim.log");
 
-    if let Ok((mut writer, guard)) = result {
-        writer.write_all(b"a line\n").unwrap();
-        drop(guard); // flush
+    if let Ok(mut log) = result {
+        log.write_all(b"a line\n").unwrap();
     }
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
 }
@@ -292,7 +300,7 @@ const CHILD_EXIT_CODE: i32 = 42;
 fn child_logs_a_line_and_exits() {
     let dir = std::env::var_os(EXIT_CHILD_DIR)
         .unwrap_or_else(|| panic!("this is a child half; its parent starts it with {EXIT_CHILD_DIR} set"));
-    let _log = init_in(&folder(std::path::Path::new(&dir)), "exit.log").unwrap();
+    init_in(&folder(std::path::Path::new(&dir)), "exit.log").unwrap();
     tracing::info!("{LAST_LINE}");
     std::process::exit(CHILD_EXIT_CODE)
 }

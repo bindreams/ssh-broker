@@ -17,10 +17,6 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::PCWSTR;
 
-fn guard() -> tracing_appender::non_blocking::WorkerGuard {
-    tracing_appender::non_blocking(std::io::sink()).1
-}
-
 // start -----
 
 const ME: &str = "S-1-5-21-1-2-3-1001";
@@ -196,7 +192,7 @@ fn background_agent_is_allowed_in_session_zero() {
         &mut std::io::sink(),
         || Ok(()),
         || Ok(loc.clone()),
-        |_| Ok(guard()),
+        |_| Ok(()),
         |_, session| {
             served.set(Some(session));
             Ok(())
@@ -222,7 +218,7 @@ fn start_makes_the_private_folder_then_serves_that_session_from_it() {
         || Ok(loc.clone()),
         |logs| {
             assert_eq!(logs.path(), loc.logs_dir());
-            Ok(guard())
+            Ok(())
         },
         |at, session| {
             assert!(
@@ -311,7 +307,7 @@ fn start_returns_the_error_serving_stopped_with() {
         &mut std::io::sink(),
         || Ok(()),
         || Ok(loc.clone()),
-        |_| Ok(guard()),
+        |_| Ok(()),
         |_, _| anyhow::bail!("listener broke"),
     )
     .unwrap_err();
@@ -354,7 +350,7 @@ fn failure_after_the_log_opens_exits_1_and_logs_the_cause() {
             &mut std::io::sink(),
             || Ok(()),
             || Ok(loc.clone()),
-            |_| Ok(guard()),
+            |_| Ok(()),
             |_, _| anyhow::bail!("the listener broke"),
         )
     })
@@ -415,7 +411,7 @@ fn a_failed_reset_goes_to_stderr_and_to_the_log_when_it_opens() {
             &mut stderr,
             failed_reset,
             || Ok(loc.clone()),
-            |_| Ok(guard()),
+            |_| Ok(()),
             |_, _| Ok(()),
         )
     })
@@ -488,7 +484,7 @@ fn a_background_agent_resets_then_opens_its_log_then_serves_and_signals_nothing_
         || Ok(loc.clone()),
         |_| {
             events.borrow_mut().push("log");
-            Ok(guard())
+            Ok(())
         },
         |_, _| {
             events.borrow_mut().push("serve");

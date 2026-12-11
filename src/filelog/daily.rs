@@ -108,7 +108,7 @@ impl<C: Fn() -> Date> Write for DailyLog<C> {
 }
 
 /// A [`DailyLog`] for the UTC date, which is the date `tracing-appender` names its files by.
-pub fn daily(dir: DirHandle, prefix: &str) -> anyhow::Result<DailyLog<impl Fn() -> Date + Send + 'static>> {
+pub fn daily(dir: DirHandle, prefix: &str) -> anyhow::Result<DailyLog<impl Fn() -> Date + Send + use<>>> {
     DailyLog::new(dir, prefix, || time::OffsetDateTime::now_utc().date())
 }
 
