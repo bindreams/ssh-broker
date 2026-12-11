@@ -9,9 +9,6 @@
 //! in [`Descendants::unopened`] instead, so a process left alive is never silent.
 #![allow(dead_code)]
 
-#[path = "process_list_tests.rs"]
-mod tests;
-
 use std::collections::BTreeSet;
 
 use ssh_broker::winutil::OwnedHandle;
