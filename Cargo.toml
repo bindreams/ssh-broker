@@ -33,7 +33,7 @@ libc = "0.2"                 # poll(2): the slice of the wait that waking early 
 # Windows-only dependencies. Not compiled on the macOS host, so the pure-logic
 # protocol/relay phases unit-test natively here.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", features = [
+windows = { version = "0.101.0", features = [
     "Win32_System_Console",
     "Win32_System_SystemInformation", # GetSystemDirectoryW: where the built-in cmd.exe is (src/shell/windows.rs)
     "Win32_System_Environment",    # GetCommandLineW: the shim recovers sshd's exact `-c` text
@@ -75,7 +75,7 @@ windows = { version = "0.62.2", features = [
 time = { version = "0.3", default-features = false, features = ["std"] }
 
 [target.'cfg(windows)'.dev-dependencies]
-windows = { version = "0.62.2", features = [
+windows = { version = "0.101.0", features = [
     "Win32_UI_Shell", # CommandLineToArgvW: tests/conhost_windows.rs checks the test encoder's tokenizer against it
     "Win32_NetworkManagement_NetManagement", # NetUserAdd/NetUserDel: tests/user_isolation_windows.rs makes throwaway accounts
     "Win32_System_LibraryLoader",            # LoadLibraryW/GetProcAddress: tests/common/desktop.rs binds user32 at run time
