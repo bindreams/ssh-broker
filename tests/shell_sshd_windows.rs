@@ -766,15 +766,19 @@ fn sshd_runs_in_the_drive_root_or_the_accounts_profile() {
         listed.push((entry, process, owner));
     }
     let of_account = |owner: &Option<String>| owner.as_deref() == Some(rig.account.sid_text.as_str());
-    let started_by_account: Vec<u32> = listed
+    let of_the_account: Vec<&process_list::Entry> = listed
         .iter()
         .filter(|(_, _, owner)| of_account(owner))
-        .map(|(entry, ..)| entry.parent)
+        .map(|(entry, ..)| entry)
         .collect();
     let measured: Vec<_> = listed
         .iter()
         .filter(|(entry, _, owner)| {
-            entry.pid == service || of_account(owner) || started_by_account.contains(&entry.pid)
+            entry.pid == service
+                || of_account(owner)
+                || of_the_account
+                    .iter()
+                    .any(|child| child.is_child_of(entry.pid, entry.created))
         })
         .filter_map(|(entry, process, _)| match process_cwd::current_directory(process) {
             Ok(cwd) => Some((entry.pid, entry.exe.clone(), cwd)),

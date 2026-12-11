@@ -1,12 +1,9 @@
 //! The live descendants of a process, found without mistaking a reused process id for one.
 //!
 //! Windows never updates a process's recorded parent id, and ids are reused, so "the processes
-//! whose parent id is X" can include one that is no descendant of X. The system lists each process
-//! with its recorded parent and its creation time, and a listed process counts only if it was
-//! created after its parent, which is held open (see [`children`]). Each member is held by handle,
-//! once its creation time shows the handle is on the listed process, which keeps its id from being
-//! reused while the tree is in use. A descendant that cannot be opened is not a member: it is named
-//! in [`Descendants::unopened`] instead, so a process left alive is never silent.
+//! whose parent id is X" can include one that is no descendant of X; [`Entry::is_child_of`] tells
+//! them apart. A descendant that cannot be opened is named in [`Descendants::unopened`], so a
+//! process left alive is never silent.
 #![allow(dead_code)]
 
 use std::collections::BTreeSet;
@@ -43,8 +40,8 @@ impl Member {
 /// What [`descendants`] found.
 pub struct Descendants {
     pub members: Vec<Member>,
-    /// Descendants that could not be opened, or whose creation time could not be read, and that
-    /// were still listed after, each with the reason.
+    /// Descendants that could not be opened or read, and those under them, each with the reason;
+    /// one gone from a later list is left out.
     pub unopened: Vec<String>,
 }
 
@@ -57,16 +54,22 @@ pub struct Entry {
     pub exe: String,
 }
 
-/// The children of process `parent_pid`, created at `parent_created`, among `entries`: those that name
-/// it as their parent and were created after it. The parent must have existed from its creation until
-/// after `entries` were listed (it is held open), so its id named no other process in that time, and an
-/// entry created in it that names the id was created by it. One created earlier names an earlier
-/// process that had the id. A child is never created at the same time as its parent: creation times
-/// are not rounded to a clock tick, and a process runs for milliseconds before it can start one.
+impl Entry {
+    /// Whether process `parent_pid`, created at `parent_created`, started this one: this names it
+    /// as its parent and was created after it. Holds for a parent that had its id from its creation
+    /// until this entry was listed: one held open, or one in the same list. One created earlier names
+    /// an earlier holder of the id. Strictly after, as a process runs for milliseconds before it can
+    /// start one.
+    pub fn is_child_of(&self, parent_pid: u32, parent_created: u64) -> bool {
+        self.parent == parent_pid && self.created > parent_created
+    }
+}
+
+/// The entries that [`Entry::is_child_of`] process `parent_pid`, created at `parent_created`.
 fn children(entries: &[Entry], parent_pid: u32, parent_created: u64) -> impl Iterator<Item = &Entry> {
     entries
         .iter()
-        .filter(move |entry| entry.parent == parent_pid && entry.created > parent_created)
+        .filter(move |entry| entry.is_child_of(parent_pid, parent_created))
 }
 
 /// Every process the system lists, each with its creation time, which the system gives here without
@@ -181,13 +184,12 @@ fn walk(root: HANDLE, root_pid: u32, known: &[Member]) -> Descendants {
     let root_created = creation_time(root).expect("GetProcessTimes of the root process");
     let entries = snapshot();
     let mut members: Vec<Member> = Vec::new();
-    // Children that could not be opened or read, with the reason.
     let mut refused: Vec<(&Entry, String)> = Vec::new();
     // (pid, creation time) of the processes whose children are looked for; the root first.
     let mut parents = vec![(root_pid, root_created)];
     parents.extend(known.iter().map(|m| (m.pid, m.created)));
     while let Some((parent_pid, parent_created)) = parents.pop() {
-        for entry in children(&entries, parent_pid, parent_created).filter(|e| e.pid != 0) {
+        for entry in children(&entries, parent_pid, parent_created) {
             if entry.pid == root_pid
                 || known.iter().any(|m| m.pid == entry.pid)
                 || members.iter().any(|m| m.pid == entry.pid)
@@ -232,8 +234,16 @@ fn walk(root: HANDLE, root_pid: u32, known: &[Member]) -> Descendants {
             });
         }
     }
-    // A refused child may have exited since the snapshot and left its id to a process that refuses too:
-    // it is named only if a list taken after the refusal still has it.
+    // What is under a refused entry is not opened either; the entry is in `entries`, so `children` holds for it.
+    let mut under_refused: Vec<&Entry> = refused.iter().map(|(entry, _)| *entry).collect();
+    while let Some(parent) = under_refused.pop() {
+        for child in children(&entries, parent.pid, parent.created) {
+            refused.push((child, format!("under pid {}, which was not opened", parent.pid)));
+            under_refused.push(child);
+        }
+    }
+    // An entry may have exited since the snapshot and left its id to another process: it is named only
+    // if a later list still has it.
     let unopened = if refused.is_empty() {
         Vec::new()
     } else {
