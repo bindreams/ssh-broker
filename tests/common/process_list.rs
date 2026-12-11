@@ -40,8 +40,8 @@ impl Member {
 /// What [`descendants`] found.
 pub struct Descendants {
     pub members: Vec<Member>,
-    /// Descendants that could not be opened or read, each with the reason; one gone from a later
-    /// list is left out.
+    /// Descendants that could not be opened or read, and those under them, which are not opened,
+    /// each with the reason; one gone from a later list is left out.
     pub unopened: Vec<String>,
 }
 
@@ -186,7 +186,8 @@ fn walk(root: HANDLE, root_pid: u32, known: &[Member]) -> Descendants {
     let mut members: Vec<Member> = Vec::new();
     let mut refused: Vec<(&Entry, String)> = Vec::new();
     // (pid, creation time) of the processes whose children are looked for: the root and `known`, held
-    // open, and every descendant in `entries`, opened or not, as `is_child_of` holds within one list.
+    // open, and every descendant in `entries` that was opened or has exited since the snapshot, as
+    // `is_child_of` holds within one list. One that was refused is not: its subtree is named below.
     let mut parents = vec![(root_pid, root_created)];
     parents.extend(known.iter().map(|m| (m.pid, m.created)));
     while let Some((parent_pid, parent_created)) = parents.pop() {
@@ -194,7 +195,6 @@ fn walk(root: HANDLE, root_pid: u32, known: &[Member]) -> Descendants {
             if known.iter().any(|m| m.pid == entry.pid) {
                 continue;
             }
-            parents.push((entry.pid, entry.created));
             // SAFETY: a plain open by id; the handle is closed by `OwnedHandle`.
             let opened = unsafe {
                 OpenProcess(
@@ -206,7 +206,10 @@ fn walk(root: HANDLE, root_pid: u32, known: &[Member]) -> Descendants {
             let process = match opened {
                 Ok(handle) => OwnedHandle(handle),
                 // Gone since the snapshot: not a survivor itself.
-                Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => continue,
+                Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => {
+                    parents.push((entry.pid, entry.created));
+                    continue;
+                }
                 Err(e) => {
                     refused.push((entry, e.to_string()));
                     continue;
@@ -219,6 +222,7 @@ fn walk(root: HANDLE, root_pid: u32, known: &[Member]) -> Descendants {
                     continue;
                 }
             };
+            parents.push((entry.pid, entry.created));
             // The listed process has exited since the snapshot and a newer one has its id.
             if created != entry.created {
                 continue;
@@ -230,6 +234,14 @@ fn walk(root: HANDLE, root_pid: u32, known: &[Member]) -> Descendants {
                 created,
                 process,
             });
+        }
+    }
+    // What is under a refused entry is not opened either; the entry is in `entries`, so `children` holds for it.
+    let mut under_refused: Vec<&Entry> = refused.iter().map(|(entry, _)| *entry).collect();
+    while let Some(parent) = under_refused.pop() {
+        for child in children(&entries, parent.pid, parent.created) {
+            refused.push((child, format!("under pid {}, which was not opened", parent.pid)));
+            under_refused.push(child);
         }
     }
     // An entry may have exited since the snapshot and left its id to another process: it is named only
@@ -249,11 +261,12 @@ fn walk(root: HANDLE, root_pid: u32, known: &[Member]) -> Descendants {
 
 /// Terminate `root` and the descendants reachable from it through a chain of parents each held
 /// open or in the same list as its child (a child whose parent had exited unheld before the list
-/// is not), and wait for each to exit. A pass looks only after every process ended so far has
-/// exited, and looks under all of them, so a child that one of them started before it exited is
-/// found by its recorded parent, as [`descendants`] does; the last pass finds nothing new. Returns
-/// what could not be ended: a descendant that could not be opened, terminated or waited for, each
-/// with the reason.
+/// is not), and wait for each to exit. What is under a descendant that could not be opened is
+/// named, not ended. A pass looks only after every process ended so far has exited, and looks under
+/// all of them, so a child that one of them started before it exited is found by its recorded
+/// parent, as [`descendants`] does; the last pass finds nothing new. Returns what was not ended: a
+/// descendant that could not be opened, terminated or waited for, and each process under one that
+/// could not be opened, each with the reason.
 pub fn terminate_tree(root: HANDLE, root_pid: u32) -> BTreeSet<String> {
     let mut problems = BTreeSet::new();
     end(root, &format!("root pid {root_pid}"), &mut problems);
