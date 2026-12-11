@@ -275,3 +275,61 @@ fn the_log_does_not_append_to_a_file_that_a_symlink_in_the_logs_folder_points_to
     }
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
 }
+
+// A line before the exit ---------------------------------------------------------------------
+
+/// The folder the child half of [`a_line_logged_just_before_the_process_exits_is_in_the_file`] logs into.
+const EXIT_CHILD_DIR: &str = "SSH_BROKER_FILELOG_EXIT_TEST_DIR";
+const LAST_LINE: &str = "the last line before the exit";
+/// What the child half exits with, so the parent can tell its own exit from the test harness's.
+const CHILD_EXIT_CODE: i32 = 42;
+
+/// The child half of [`a_line_logged_just_before_the_process_exits_is_in_the_file`]: not a test of its
+/// own, so it is `ignore`d and runs only when the parent asks for it by name. It ends the process as the
+/// agent and the shim do, by `std::process::exit`, which runs no destructor.
+#[test]
+#[ignore = "run as a child of filelog::filelog_tests::a_line_logged_just_before_the_process_exits_is_in_the_file"]
+fn child_logs_a_line_and_exits() {
+    let dir = std::env::var_os(EXIT_CHILD_DIR)
+        .unwrap_or_else(|| panic!("this is a child half; its parent starts it with {EXIT_CHILD_DIR} set"));
+    let _log = init_in(&folder(std::path::Path::new(&dir)), "exit.log").unwrap();
+    tracing::info!("{LAST_LINE}");
+    std::process::exit(CHILD_EXIT_CODE)
+}
+
+/// The agent and the shim end by `std::process::exit` from wherever they are, so the line logged just
+/// before it, often the reason for the exit, must already be in the file.
+#[test]
+fn a_line_logged_just_before_the_process_exits_is_in_the_file() {
+    let dir = std::env::temp_dir().join(format!("sb-logexit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "filelog::filelog_tests::child_logs_a_line_and_exits",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(EXIT_CHILD_DIR, &dir)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        out.status.code(),
+        Some(CHILD_EXIT_CODE),
+        "the child did not reach its exit: {} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let logged: String = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("exit.log"))
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .collect();
+    assert!(logged.contains(LAST_LINE), "the file holds: {logged:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
