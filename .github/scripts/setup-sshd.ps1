@@ -72,7 +72,47 @@ $text.InsertRange($at, $lines)
 Set-Content -LiteralPath $config -Value $text
 & $sshd -t
 if ($LASTEXITCODE -ne 0) { throw "$sshd -t refused $config" }
-Restart-Service sshd
+# STOPPABLE here shows whether sshd accepts the STOP below.
+'The sshd service before the restart:'
+& sc.exe queryex sshd
+# sshd can refuse the STOP (cause unknown). Its process is then ended instead; sshd has no recovery actions to start it
+# again (the arm64 branch above removes the MSI's).
+$serviceId = { (Get-CimInstance Win32_Service -Filter "Name = 'sshd'").ProcessId }
+$id = & $serviceId
+if ($id -eq 0) { throw 'sshd is not running after Start-Service' }
+$held = [Diagnostics.Process]::GetProcessById($id)
+# Opening the handle reserves the id, so the wait and the kill below cannot reach a reused one; if the service still
+# reports the id, the held process is the service's. The getter, not the property: PowerShell turns a property's
+# exception into $null.
+$null = $held.get_SafeHandle()
+if ($held.Id -ne (& $serviceId)) { throw "sshd's service process changed from $($held.Id) while it was being opened" }
+try {
+    Stop-Service sshd
+} catch {
+    $refusal = $_
+    for ($e = $refusal.Exception; $e; $e = $e.InnerException) {
+        $code = if ($e -is [ComponentModel.Win32Exception]) { " (Win32 error $($e.NativeErrorCode))" } else { '' }
+        "$($e.GetType().FullName): $($e.Message)$code"
+    }
+    & sc.exe queryex sshd
+    $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
+    "Booted $($boot.ToUniversalTime().ToString('o')); the service manager's events for sshd since:"
+    Get-WinEvent -ErrorAction Continue -FilterHashtable @{
+        LogName = 'System'; ProviderName = 'Service Control Manager'; StartTime = $boot
+    } | Where-Object Message -match 'OpenSSH SSH Server|\bsshd\b' |
+        Format-Table -AutoSize -Wrap @{ n = 'Time'; e = { $_.TimeCreated.ToUniversalTime().ToString('o') } }, Id, Message
+    Get-CimInstance Win32_Process -Filter "Name = 'sshd.exe'" |
+        Format-Table -AutoSize -Wrap ProcessId, ParentProcessId, @{ n = 'Created'; e = { $_.CreationDate.ToUniversalTime().ToString('o') } }, CommandLine
+    $message = $refusal.Exception.Message -replace '%', '%25' -replace "`r", '%0D' -replace "`n", '%0A'
+    "::warning title=sshd refused STOP::$message - ended its process instead; see this step's log (ssh-broker#142)"
+    $held.Kill()
+}
+# The service manager can report Stopped before the process exits, and after a kill only once it sees the exit.
+$held.WaitForExit()
+"sshd's process $($held.Id) exited."
+(Get-Service sshd).WaitForStatus('Stopped')
+'The sshd service stopped.'
+Start-Service sshd
 'The sshd service the tests run:'
 Show-SshdService
 
