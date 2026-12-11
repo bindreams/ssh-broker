@@ -32,42 +32,12 @@ fn threads_that_begin_to_end_the_process_together_end_it_once() {
     assert_eq!(ends.load(Ordering::SeqCst), 1);
 }
 
-/// Stands in for the log's guard: dropping the real one writes out what is queued, so what matters is
-/// that it is dropped, and before the process is left.
 struct DropFlag(Arc<AtomicBool>);
 
 impl Drop for DropFlag {
     fn drop(&mut self) {
         self.0.store(true, Ordering::SeqCst);
     }
-}
-
-/// The thread that ends the process is not the one that opened the log (the `logout` handler runs on
-/// a connection's thread; the log belongs to the thread that started the agent). The guard is dropped
-/// by the time the process is left: the process's exit runs no destructor, so nothing else would flush
-/// the writer's queue. This fails if the drop is taken out, whatever the writer's timing.
-#[test]
-fn the_log_is_flushed_before_the_process_is_left_by_whichever_thread_ends_it() {
-    let ending = Ending::new();
-    let dropped = Arc::new(AtomicBool::new(false));
-    ending.keep_log(DropFlag(dropped.clone()));
-    assert!(!dropped.load(Ordering::SeqCst), "keeping the guard must not drop it");
-
-    let dropped_when_left = std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                let mut seen = None;
-                ending.end(|| seen = Some(dropped.load(Ordering::SeqCst)));
-                seen
-            })
-            .join()
-            .unwrap()
-    });
-    assert_eq!(
-        dropped_when_left,
-        Some(true),
-        "the guard was still alive when the process was left"
-    );
 }
 
 /// What the agent holds for its successor to wait on (its session slot and user lock) is still held

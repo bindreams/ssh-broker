@@ -147,7 +147,7 @@ impl Rig {
 
     /// How many sessions the shim has run itself so far: it logs "agent unavailable" for each, whether
     /// or not the session has a terminal (which has no stderr to say it on). Compare two readings around
-    /// a session to learn whether the agent served it; the log is flushed when the shim exits.
+    /// a session to learn whether the agent served it.
     fn ran_locally(&self) -> usize {
         self.logs().matches("agent unavailable").count()
     }

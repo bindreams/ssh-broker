@@ -7,7 +7,7 @@ use std::os::windows::process::CommandExt;
 
 /// The log of `user` in the folder `loc`, made if it is missing: the walk the shim and the agent make,
 /// then the log in its `logs` folder.
-fn open_for_location(loc: &SocketLocation, user: &Sid, prefix: &str) -> anyhow::Result<Sink> {
+fn open_for_location(loc: &SocketLocation, user: &Sid, prefix: &str) -> anyhow::Result<impl std::io::Write + use<>> {
     let folders = crate::userdir::open_socket_dir(loc, user)?;
     open_in(&folders.logs?, prefix)
 }
@@ -55,7 +55,9 @@ impl Drop for WriteDeniedDir {
 #[test]
 fn file_logging_is_disabled_not_fatal_when_the_log_directory_is_unwritable() {
     let dir = WriteDeniedDir::new("unwritable");
-    let err = open_in(&folder(&dir.0), "shim.log").expect_err("an unwritable folder yields no sink");
+    let err = open_in(&folder(&dir.0), "shim.log")
+        .err()
+        .expect("an unwritable folder yields no sink");
     assert!(format!("{err:#}").contains(&dir.0.display().to_string()), "{err:#}");
 }
 
@@ -142,7 +144,9 @@ fn logging_is_off_not_fatal_when_there_is_no_profile_and_the_error_says_why() {
     std::fs::remove_dir_all(profile.0.join("AppData")).unwrap();
     let me = Sid::current_user().unwrap();
 
-    let err = open_for_location(&profile.location(), &me, "shim.log").expect_err("no profile, no log");
+    let err = open_for_location(&profile.location(), &me, "shim.log")
+        .err()
+        .expect("no profile, no log");
 
     assert!(format!("{err:#}").contains("ssh-broker"), "names the folder: {err:#}");
 }
@@ -164,7 +168,9 @@ fn a_private_folder_that_is_not_the_users_is_the_reason_logging_is_off() {
     assert!(status.success(), "control: the junction was made");
     let me = Sid::current_user().unwrap();
 
-    let err = open_for_location(&loc, &me, "shim.log").expect_err("a junction is refused");
+    let err = open_for_location(&loc, &me, "shim.log")
+        .err()
+        .expect("a junction is refused");
 
     assert!(
         format!("{err:#}").contains("cannot be used as the private folder"),
@@ -190,7 +196,9 @@ fn widened(tag: &str, logs_only: bool) -> (TempProfile, SocketLocation) {
 fn a_refused_private_folder_is_said_to_be_the_reason_there_is_no_log() {
     let (_profile, loc) = widened("log-wide-dir", false);
 
-    let no_log = open_for_location(&loc, &Sid::current_user().unwrap(), "shim.log").expect_err("a widened folder");
+    let no_log = open_for_location(&loc, &Sid::current_user().unwrap(), "shim.log")
+        .err()
+        .expect("a widened folder");
 
     assert!(no_log.root_cause().is::<acl::Refused>(), "{no_log:#}");
     assert!(
@@ -203,7 +211,9 @@ fn a_refused_private_folder_is_said_to_be_the_reason_there_is_no_log() {
 fn a_refused_logs_folder_alone_costs_the_log() {
     let (_profile, loc) = widened("log-wide-logs", true);
 
-    let no_log = open_for_location(&loc, &Sid::current_user().unwrap(), "shim.log").expect_err("a widened logs folder");
+    let no_log = open_for_location(&loc, &Sid::current_user().unwrap(), "shim.log")
+        .err()
+        .expect("a widened logs folder");
 
     assert!(no_log.root_cause().is::<acl::Refused>(), "{no_log:#}");
     assert!(
@@ -234,9 +244,8 @@ fn the_log_is_not_created_outside_the_profile_when_a_directory_above_the_folder_
     let result = open_for_location(&profile.location(), &me, "shim.log");
 
     let refused = result.is_err();
-    if let Ok((mut writer, guard)) = result {
-        writer.write_all(b"a line\n").unwrap();
-        drop(guard); // flush
+    if let Ok(mut log) = result {
+        log.write_all(b"a line\n").unwrap();
     }
     assert_eq!(
         tree_state(&outside.0),
@@ -269,9 +278,195 @@ fn the_log_does_not_append_to_a_file_that_a_symlink_in_the_logs_folder_points_to
 
     let result = open_for_location(&loc, &me, "shim.log");
 
-    if let Ok((mut writer, guard)) = result {
-        writer.write_all(b"a line\n").unwrap();
-        drop(guard); // flush
+    if let Ok(mut log) = result {
+        log.write_all(b"a line\n").unwrap();
     }
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+}
+
+// The process's log, in a child process -----------------------------------------------------
+
+// Installing a log is once per process, so each test runs its child half in a process of its own. A
+// child half is not a test of its own: it is `ignore`d, runs only when its parent asks for it by name,
+// and ends by `std::process::exit` with [`CHILD_EXIT_CODE`].
+
+/// Set by [`run_child`], so a child half run by hand says what it is instead of exiting the harness.
+const CHILD: &str = "SSH_BROKER_FILELOG_CHILD";
+/// Distinct from the test harness's exit codes, so the parent knows the child reached its own exit.
+const CHILD_EXIT_CODE: i32 = 42;
+
+/// Run the child half `name` of this module with `env`, and return what it printed once it has
+/// reached its own exit.
+fn run_child(name: &str, env: &[(&str, &std::ffi::OsStr)]) -> std::process::Output {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("filelog::filelog_tests::{name}"),
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .envs(env.iter().copied())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(CHILD_EXIT_CODE),
+        "the child did not reach its exit: {} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+/// Refuse to run unless [`run_child`] started this process.
+fn as_child() {
+    assert!(
+        std::env::var_os(CHILD).is_some(),
+        "this is a child half; a test of this module starts it"
+    );
+}
+
+/// The folder the child half of [`a_line_logged_just_before_the_process_exits_is_in_the_file`] logs into.
+const EXIT_CHILD_DIR: &str = "SSH_BROKER_FILELOG_EXIT_TEST_DIR";
+const LAST_LINE: &str = "the last line before the exit";
+
+#[test]
+#[ignore = "child half of a_line_logged_just_before_the_process_exits_is_in_the_file"]
+fn child_logs_a_line_and_exits() {
+    as_child();
+    let dir = std::env::var_os(EXIT_CHILD_DIR).unwrap();
+    init_in(&folder(std::path::Path::new(&dir)), "exit.log").unwrap();
+    tracing::info!("{LAST_LINE}");
+    std::process::exit(CHILD_EXIT_CODE)
+}
+
+/// The agent and the shim end by `std::process::exit` from wherever they are, so the line logged just
+/// before it, often the reason for the exit, must already be in the file.
+#[test]
+fn a_line_logged_just_before_the_process_exits_is_in_the_file() {
+    let dir = crate::test_support::Scratch::new();
+
+    run_child("child_logs_a_line_and_exits", &[(EXIT_CHILD_DIR, dir.0.as_os_str())]);
+
+    let logged: String = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("exit.log"))
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .collect();
+    assert!(logged.contains(LAST_LINE), "the file holds: {logged:?}");
+}
+
+thread_local! {
+    /// Whether [`ThreadMark`] was written to on this thread.
+    static WRITTEN_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A log that marks the thread it is written on.
+struct ThreadMark;
+
+impl Write for ThreadMark {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        WRITTEN_HERE.set(true);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore = "child half of a_line_is_written_on_the_logging_thread_before_the_logging_call_returns"]
+fn child_logs_into_a_log_that_marks_its_thread() {
+    as_child();
+    install(ThreadMark).unwrap();
+    tracing::info!("a line");
+    assert!(
+        WRITTEN_HERE.get(),
+        "the line was not written on this thread by the time info! returned"
+    );
+    std::process::exit(CHILD_EXIT_CODE)
+}
+
+/// What makes a line logged just before an exit safe: it is written on the logging thread, before
+/// the call returns, so no queue is left for the exit to lose.
+#[test]
+fn a_line_is_written_on_the_logging_thread_before_the_logging_call_returns() {
+    run_child("child_logs_into_a_log_that_marks_its_thread", &[]);
+}
+
+/// A log whose every write fails.
+struct Failing;
+
+impl Write for Failing {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("the disk is full"))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::Error::other("the disk is full"))
+    }
+}
+
+#[test]
+#[ignore = "child half of a_failed_write_to_the_log_puts_nothing_on_stderr"]
+fn child_logs_into_a_failing_log() {
+    as_child();
+    install(Failing).unwrap();
+    tracing::info!("a line");
+    std::process::exit(CHILD_EXIT_CODE)
+}
+
+/// The shim's stderr is the user's PTY, so a log that cannot be written must not say so there.
+#[test]
+fn a_failed_write_to_the_log_puts_nothing_on_stderr() {
+    let out = run_child("child_logs_into_a_failing_log", &[]);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("[tracing-subscriber]"), "stderr: {stderr:?}");
+}
+
+/// A log whose first write panics; later writes are counted.
+struct PanicsOnce(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Write for PanicsOnce {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            panic!("the first write panics");
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore = "child half of a_panic_inside_a_write_leaves_the_log_working"]
+fn child_logs_after_a_write_panicked() {
+    as_child();
+    let writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    install(PanicsOnce(std::sync::Arc::clone(&writes))).unwrap();
+    let first = std::thread::spawn(|| tracing::info!("the line whose write panics")).join();
+    assert!(first.is_err(), "control: the first write panicked");
+
+    tracing::info!("the next line");
+
+    assert_eq!(
+        writes.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the next line was written"
+    );
+    std::process::exit(CHILD_EXIT_CODE)
+}
+
+/// A panic inside one write must not take logging, and with it every thread that logs, down for
+/// the rest of the process.
+#[test]
+fn a_panic_inside_a_write_leaves_the_log_working() {
+    run_child("child_logs_after_a_write_panicked", &[]);
 }
