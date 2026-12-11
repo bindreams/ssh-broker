@@ -87,6 +87,7 @@ $held = [Diagnostics.Process]::GetProcessById($id)
 $null = $held.get_SafeHandle()
 if ($held.Id -ne (& $serviceId)) { throw "sshd's service process changed from $($held.Id) while it was being opened" }
 try {
+    throw 'forced refusal (throwaway branch)'
     Stop-Service sshd
 } catch {
     $refusal = $_
@@ -113,6 +114,8 @@ $held.WaitForExit()
 (Get-Service sshd).WaitForStatus('Stopped')
 'The sshd service stopped.'
 Start-Service sshd
+'Forced branch, after Start-Service:'
+& sc.exe queryex sshd
 'The sshd service the tests run:'
 Show-SshdService
 
