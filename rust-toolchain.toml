@@ -8,6 +8,6 @@
 # without a separate `rustup target add`, and so the release workflow can cross-build
 # the arm64 exe on the x64 runner.
 [toolchain]
-channel = "1.99.1"
+channel = "1.100.1"
 components = ["clippy", "rustfmt"]
 targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
