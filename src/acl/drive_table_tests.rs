@@ -1,9 +1,11 @@
 use super::*;
 use crate::acl::descriptor_from_sddl;
-use crate::test_support::{AclEntry, DeviceName, acl_entries, assert_elevated};
-use crate::winutil::own_token;
-use windows::Win32::Security::{GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION};
-use windows::core::BOOL;
+use crate::test_support::{AclEntry, acl_entries};
+use windows::Wdk::Storage::FileSystem::NtCreateDirectoryObject;
+
+/// `STANDARD_RIGHTS_REQUIRED` and every right of the kind (ntifs.h), which the `windows` crate does not have.
+const DIRECTORY_ALL_ACCESS: u32 = 0xf_000f;
+const SYMBOLIC_LINK_ALL_ACCESS: u32 = 0xf_0001;
 
 #[test]
 fn a_drive_that_fails_does_not_keep_the_others_from_being_read_and_is_named_with_its_reason() {
@@ -82,55 +84,79 @@ fn entries(object: HANDLE) -> Vec<AclEntry> {
     unsafe { acl_entries(dacl) }
 }
 
-/// Elevated (CI only): only an elevated logon's table keeps its own user out. The name is given the access list it
-/// has in a logon whose table was never opened to the user: an earlier test may have done that to this one.
-#[test]
-fn a_name_from_before_becomes_readable_and_no_more_and_granting_again_changes_nothing() {
-    assert_elevated();
-    let token = own_token().unwrap();
-    let user = Sid::of_token(token.0).unwrap().to_sddl().unwrap();
-    let name = format!("sb-drive-table-{}", std::process::id());
-    let _made = DeviceName::new(&name).expect("make a device name");
-    let table = open_table(&table_path(token.0).unwrap(), DIRECTORY_QUERY | CHANGE_DACL).unwrap();
-    let link = open(Some(table.0), &utf16(&name), |handle, attributes| {
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    /// The `windows` crate has the opening of a symbolic link and not its creation.
+    fn NtCreateSymbolicLinkObject(
+        handle: *mut HANDLE,
+        access: u32,
+        attributes: *const windows::Wdk::Foundation::OBJECT_ATTRIBUTES,
+        target: *const UNICODE_STRING,
+    ) -> NTSTATUS;
+}
+
+/// A table of the test's own, without a name, which no other test can reach: the logon's is granted by every test
+/// that makes an unelevated token. It is closed to the user, as an elevated logon's is, and so is what is made in it.
+fn closed_table() -> OwnedHandle {
+    let closed = descriptor_from_sddl("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)").unwrap();
+    let mut handle = HANDLE::default();
+    let status = with_attributes(None, &[], Some(closed.0), |attributes| {
         // SAFETY: a valid out-pointer and attributes that outlive the call.
-        unsafe { NtOpenSymbolicLinkObject(handle, CHANGE_DACL, attributes) }
+        unsafe { NtCreateDirectoryObject(&mut handle, DIRECTORY_ALL_ACCESS, attributes) }
     })
-    .unwrap()
-    .expect("the name is in the table");
-    let closed = descriptor_from_sddl("D:P(A;;0xf0001;;;SY)(A;;0xf0001;;;BA)").unwrap();
-    let (mut present, mut defaulted) = (BOOL(0), BOOL(0));
-    let mut dacl: *mut ACL = std::ptr::null_mut();
-    // SAFETY: a valid descriptor that outlives both calls, and local out-pointers.
-    unsafe {
-        GetSecurityDescriptorDacl(closed.0, &mut present, &mut dacl, &mut defaulted).unwrap();
-        SetSecurityInfo(
-            link.0,
-            SE_KERNEL_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            None,
-            None,
-            Some(dacl),
-            None,
-        )
-    }
-    .ok()
     .unwrap();
-    let of_the_user = |entries: &[AclEntry]| {
-        let own = entries.iter().filter(|entry| entry.trustee == user);
+    assert_eq!(status, STATUS_SUCCESS, "make a table");
+    OwnedHandle(handle)
+}
+
+/// A name in `table`, as a drive letter is one in a logon's.
+fn make_name(table: HANDLE, name: &str) -> OwnedHandle {
+    let mut target = utf16(r"\Device\Null");
+    let bytes = (target.len() * 2) as u16;
+    let target = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: PWSTR(target.as_mut_ptr()),
+    };
+    let mut handle = HANDLE::default();
+    let status = with_attributes(Some(table), &utf16(name), None, |attributes| {
+        // SAFETY: a valid out-pointer, and attributes and a target that outlive the call.
+        unsafe { NtCreateSymbolicLinkObject(&mut handle, SYMBOLIC_LINK_ALL_ACCESS, attributes, &target) }
+    })
+    .unwrap();
+    assert_eq!(status, STATUS_SUCCESS, "make the name {name}");
+    OwnedHandle(handle)
+}
+
+#[test]
+fn names_from_before_and_after_become_readable_and_no_more_and_granting_again_changes_nothing() {
+    let user = Sid::current_user().unwrap();
+    let text = user.to_sddl().unwrap();
+    let rights = |object: HANDLE| {
+        let own = entries(object).into_iter().filter(|entry| entry.trustee == text);
         own.map(|entry| (entry.mask, entry.flags)).collect::<Vec<_>>()
     };
-    assert_eq!(of_the_user(&entries(link.0)), [], "the user starts with no entry");
+    let table = closed_table();
+    let before = make_name(table.0, "P:");
+    assert_eq!(rights(table.0), [], "the table starts closed to the user");
+    assert_eq!(rights(before.0), [], "the name starts closed to the user");
 
-    allow_reading_drives(token.0).unwrap();
-    let (name_after, table_after) = (entries(link.0), entries(table.0));
-    assert_eq!(of_the_user(&name_after), [(READ_NAME, 0)], "{name_after:?}");
+    allow_reading(table.0, &user).unwrap();
+    let after = make_name(table.0, "X:");
     let to_names = (OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE).0 as u8;
-    for given in [(READ_TABLE, 0), (READ_NAME, to_names)] {
-        assert!(of_the_user(&table_after).contains(&given), "{given:?}: {table_after:?}");
-    }
+    let mut of_the_table = rights(table.0);
+    of_the_table.sort();
+    assert_eq!(of_the_table, [(READ_NAME, to_names), (READ_TABLE, 0)]);
+    assert_eq!(rights(before.0), [(READ_NAME, 0)], "a name from before");
+    let of_the_later: Vec<u32> = rights(after.0).iter().map(|(mask, _)| *mask).collect();
+    assert_eq!(of_the_later, [READ_NAME], "a name from after");
 
-    allow_reading_drives(token.0).unwrap();
-    assert_eq!(entries(link.0), name_after, "the name, granted again");
-    assert_eq!(entries(table.0), table_after, "the table, granted again");
+    let once = [table.0, before.0, after.0].map(entries);
+    allow_reading(table.0, &user).unwrap();
+    assert_eq!([table.0, before.0].map(entries), once[..2], "granted again");
+    assert_eq!(
+        rights(after.0).iter().fold(0, |all, (mask, _)| all | mask),
+        READ_NAME,
+        "a name from after, granted again"
+    );
 }

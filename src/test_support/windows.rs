@@ -122,12 +122,6 @@ unsafe fn sid_text(sid: windows::Win32::Security::PSID) -> String {
     owned
 }
 
-// Device names -----
-
-#[path = "../../tests/common/device_name.rs"]
-mod device_name;
-pub use device_name::DeviceName;
-
 // Changing a folder's ACL -----
 
 /// `icacls <path> <args>`, which must succeed.

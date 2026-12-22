@@ -59,28 +59,34 @@ fn open_table(path: &str, access: u32) -> anyhow::Result<OwnedHandle> {
 ///
 /// Granting again changes nothing, so sessions that start together may each do it.
 pub(crate) fn allow_reading_drives(token: HANDLE) -> anyhow::Result<()> {
-    let user = Sid::of_token(token)?;
     let path = table_path(token)?;
     let table = open_table(&path, DIRECTORY_QUERY | CHANGE_DACL)?;
+    allow_reading(table.0, &Sid::of_token(token)?).with_context(|| format!("the drive table {path}"))
+}
+
+/// Let `user` read `table`, the names in it now and the names made later.
+fn allow_reading(table: HANDLE, user: &Sid) -> anyhow::Result<()> {
     // The table first: a name made after this inherits the grant, and one made before it is in the list below.
     grant(
-        table.0,
-        &user,
+        table,
+        user,
         &[
             (READ_TABLE, NO_INHERITANCE),
             (READ_NAME, OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE),
         ],
     )
-    .with_context(|| format!("let the user read {path}"))?;
-
-    let names = names(table.0, LIST_BYTES).with_context(|| format!("list {path}"))?;
-    for_each_drive(&names, |name| {
-        let link = open(Some(table.0), name, |handle, attributes| {
-            // SAFETY: a valid out-pointer and attributes that outlive the call.
-            unsafe { NtOpenSymbolicLinkObject(handle, CHANGE_DACL, attributes) }
-        })?;
+    .context("let the user read it")?;
+    for_each_drive(&names(table, LIST_BYTES).context("list its names")?, |name| {
         // `None` is a name that was removed since it was listed.
-        link.map_or(Ok(()), |link| grant(link.0, &user, &[(READ_NAME, NO_INHERITANCE)]))
+        open_name(table, name)?.map_or(Ok(()), |link| grant(link.0, user, &[(READ_NAME, NO_INHERITANCE)]))
+    })
+}
+
+/// The name `name` of `table`, opened to change who may read it; `None` when it is not there.
+fn open_name(table: HANDLE, name: &[u16]) -> anyhow::Result<Option<OwnedHandle>> {
+    open(Some(table), name, |handle, attributes| {
+        // SAFETY: a valid out-pointer and attributes that outlive the call.
+        unsafe { NtOpenSymbolicLinkObject(handle, CHANGE_DACL, attributes) }
     })
 }
 
