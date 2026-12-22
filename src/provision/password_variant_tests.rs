@@ -1,7 +1,7 @@
 //! Host tests for `PasswordVariant`: it holds the password for a COM call and wipes it. Only the live
 //! buffer is inspected (reading a freed one is undefined behaviour).
 use super::*;
-use crate::password_entry::{PasswordEntry, Step};
+use crate::password_entry::{PasswordEntry, ReadOutcome, Step};
 use crate::vtinput::KeyEvent;
 
 fn password(text: &str) -> Password {
@@ -18,7 +18,7 @@ fn password(text: &str) -> Password {
         entry.key(&key(0x41, unit));
     }
     match entry.key(&key(0x0D, 0x0D)) {
-        Step::Submit(password) => password,
+        Step::Done(ReadOutcome::Submit(password)) => password,
         _ => panic!("empty"),
     }
 }

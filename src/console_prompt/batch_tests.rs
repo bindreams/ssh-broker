@@ -1,7 +1,7 @@
 //! Unit tests for `batch` (pure; the console queue is a fake).
 use super::*;
 use crate::console_prompt::fake_queue::{FakeQueue, characters, focus_record, key, typed};
-use crate::password_entry::{PasswordEntry, Step};
+use crate::password_entry::{PasswordEntry, ReadOutcome, Step};
 
 fn is_zeroed(records: &[INPUT_RECORD]) -> bool {
     // SAFETY: `INPUT_RECORD` is plain data.
@@ -11,7 +11,7 @@ fn is_zeroed(records: &[INPUT_RECORD]) -> bool {
 
 fn submitted(step: Step) -> String {
     match step {
-        Step::Submit(password) => String::from_utf16(password.as_wide()).unwrap(),
+        Step::Done(ReadOutcome::Submit(password)) => String::from_utf16(password.as_wide()).unwrap(),
         other => panic!("expected a submitted password, got {other:?}"),
     }
 }
@@ -25,7 +25,7 @@ fn a_password_after_an_empty_enter_in_one_batch_is_not_lost() {
     let mut entry = PasswordEntry::new();
     assert!(matches!(
         batch.step(&mut queue, &mut entry, &|| false).unwrap(),
-        Step::Empty
+        Step::Done(ReadOutcome::Empty)
     ));
     assert_eq!(queue.left(), "Secret1\r");
     assert_eq!(
@@ -79,7 +79,7 @@ fn type_ahead_after_a_cancel_stays_queued() {
     let mut entry = PasswordEntry::new();
     assert!(matches!(
         batch.step(&mut queue, &mut entry, &|| false).unwrap(),
-        Step::Cancel
+        Step::Done(ReadOutcome::Cancel)
     ));
     assert_eq!(queue.left(), "b");
 }

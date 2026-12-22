@@ -17,7 +17,7 @@ use anyhow::Context;
 
 use crate::account::LocalAccount;
 use crate::offer::{AccountKind, text};
-use crate::password_entry::{Password, Step};
+use crate::password_entry::{Password, ReadOutcome};
 use crate::provision::layout::Layout;
 use crate::provision::session_task::{TaskState, requested_sddl, task_name, task_problem, task_xml};
 
@@ -379,12 +379,12 @@ impl AutoLoginEnv for WindowsEnv {
 
 /// What the password prompt needs from the console.
 trait Prompt {
-    fn read_password(&mut self, line: &str) -> Result<Step, windows::core::Error>;
+    fn read_password(&mut self, line: &str) -> Result<ReadOutcome, windows::core::Error>;
     fn write_text(&mut self, text: &str);
 }
 
 impl Prompt for crate::console_prompt::ConsolePrompt {
-    fn read_password(&mut self, line: &str) -> Result<Step, windows::core::Error> {
+    fn read_password(&mut self, line: &str) -> Result<ReadOutcome, windows::core::Error> {
         crate::console_prompt::ConsolePrompt::read_password(self, line)
     }
 
@@ -397,10 +397,9 @@ impl Prompt for crate::console_prompt::ConsolePrompt {
 fn ask_until_answered(prompt: &mut dyn Prompt, line: &str) -> anyhow::Result<Option<Password>> {
     loop {
         match prompt.read_password(line) {
-            Ok(Step::Submit(password)) => return Ok(Some(password)),
-            Ok(Step::Empty) => prompt.write_text(EMPTY_PASSWORD_LINE),
-            Ok(Step::Cancel) => return Ok(None),
-            Ok(Step::Continue | Step::Echo(_)) => {}
+            Ok(ReadOutcome::Submit(password)) => return Ok(Some(password)),
+            Ok(ReadOutcome::Empty) => prompt.write_text(EMPTY_PASSWORD_LINE),
+            Ok(ReadOutcome::Cancel) => return Ok(None),
             Err(e) => {
                 return Err(anyhow::Error::new(e).context("ssh-broker: the console input failed; nothing was changed"));
             }

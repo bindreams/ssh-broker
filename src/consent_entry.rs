@@ -160,6 +160,10 @@ impl KeyEntry for ConsentEntry {
     fn stopped() -> ConsentStep {
         ConsentStep::Stopped
     }
+
+    fn resized() -> ConsentStep {
+        ConsentStep::Continue
+    }
 }
 
 #[cfg(test)]

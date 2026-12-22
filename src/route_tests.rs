@@ -261,7 +261,7 @@ fn auto_login_on_off_account_and_invalid() {
         route_line("ssh-broker.exe auto-login off alice"),
         args(Toggle::Off, Some("alice"))
     );
-    // An account name may start with a dash, and there are no flags here to take it for.
+    // `auto-login` takes no flags, so a leading dash is part of the account name.
     assert_eq!(
         route_line("ssh-broker.exe auto-login on -svc.build"),
         args(Toggle::On, Some("-svc.build"))

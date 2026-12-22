@@ -19,8 +19,8 @@ use windows::Win32::System::Console::{
 use crate::consent_entry::{ConsentEntry, ConsentStep};
 use crate::console_modes::ConsoleModes;
 use crate::offer::Absence;
-use crate::offer::text::CONSENT_SCREEN_ENTER;
-use crate::password_entry::{PasswordEntry, Step};
+use crate::offer::text::{CONSENT_SCREEN_ENTER, no_stars};
+use crate::password_entry::{PasswordEntry, ReadOutcome, Step, room_after};
 use crate::protocol::ConsentAnswer;
 use crate::socket_loc::SocketLocation;
 use crate::userdir::NoProfile;
@@ -75,7 +75,7 @@ impl ConsolePrompt {
     /// in the console's output code page, which is not UTF-8 unless something set it, and an account
     /// name with a non-ASCII letter then shows as other characters.
     pub fn write_text(&mut self, text: &str) {
-        let _ = write_console(self.modes.stdout, text);
+        write_or_log(self.modes.stdout, text);
     }
 
     /// Write `line` and block until what is typed after it is a submitted password, an empty Enter, or a
@@ -83,48 +83,95 @@ impl ConsolePrompt {
     /// records up to the finishing one are taken: the rest stays queued for the next read or, once the
     /// prompt is over, for the relay.
     /// The error is the console input's failure (the SSH side is gone).
-    pub fn read_password(&mut self, line: &str) -> Result<Step, windows::core::Error> {
-        self.write_text(line);
-        self.entry.show_up_to(room_on_the_line(self.modes.stdout));
+    pub fn read_password(&mut self, line: &str) -> Result<ReadOutcome, windows::core::Error> {
         let output = self.modes.stdout;
         read_password(
             &mut self.batch,
             &mut ConsoleInput(self.modes.stdin),
             &mut self.entry,
-            &mut |text| {
-                let _ = write_console(output, text);
-            },
+            line,
+            &mut |text| write_or_log(output, text),
+            &mut || cursor(output),
         )
     }
 }
 
-/// How many characters fit after the cursor without wrapping; none if the console does not say.
-fn room_on_the_line(output: HANDLE) -> usize {
-    let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
-    // SAFETY: `info` is valid for the call; the handle is the console's output.
-    if let Err(e) = unsafe { GetConsoleScreenBufferInfo(output, &mut info) } {
-        tracing::warn!("the console did not say how wide it is, so the password shows no stars: {e}");
-        return 0;
-    }
-    // The last column stays free: a character in it can already move the cursor to the next line.
-    usize::try_from(info.dwSize.X - info.dwCursorPosition.X - 1).unwrap_or(0)
+/// Where the cursor is on its line.
+#[derive(Clone, Copy)]
+struct Cursor {
+    /// The columns of the console.
+    width: i16,
+    /// The cursor's, from 0.
+    column: i16,
 }
 
-/// Feed `entry` from `queue` and `write` its echo until a step other than the echo finishes, then end the line.
+fn cursor(output: HANDLE) -> windows::core::Result<Cursor> {
+    let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
+    // SAFETY: `info` is valid for the call; the handle is the console's output.
+    unsafe { GetConsoleScreenBufferInfo(output, &mut info) }?;
+    Ok(Cursor {
+        width: info.dwSize.X,
+        column: info.dwCursorPosition.X,
+    })
+}
+
+/// Write `line`, feed `entry` from `queue`, `write` each echo, and end the line when the read ends or fails. When the
+/// console has another width, the line is ended and begun anew under it.
 fn read_password(
     batch: &mut Batch,
     queue: &mut impl InputQueue,
     entry: &mut PasswordEntry,
+    line: &str,
     write: &mut dyn FnMut(&str),
-) -> windows::core::Result<Step> {
-    loop {
-        match batch.step(queue, entry, &|| false)? {
-            Step::Echo(text) => write(&text),
-            step => {
-                write("\r\n");
-                return Ok(step);
+    cursor: &mut dyn FnMut() -> windows::core::Result<Cursor>,
+) -> windows::core::Result<ReadOutcome> {
+    let mut width = begin_line(entry, line, write, cursor);
+    let outcome = loop {
+        match batch.step(queue, entry, &|| false) {
+            Ok(Step::Continue) => {}
+            Ok(Step::Echo(text)) => write(&text),
+            // A console also sends size records that change nothing, or only its height.
+            Ok(Step::Resized) => {
+                if cursor().ok().map(|now| now.width) != width {
+                    write("\r\n");
+                    width = begin_line(entry, line, write, cursor);
+                }
             }
+            Ok(Step::Done(outcome)) => break Ok(outcome),
+            Err(e) => break Err(e),
         }
+    };
+    write("\r\n");
+    outcome
+}
+
+/// Write `line` and the stars of what `entry` holds, as many as the line has room for. Returns the width that room was
+/// measured in; `None` if the console did not say, which the person is told before the line they type on.
+fn begin_line(
+    entry: &mut PasswordEntry,
+    line: &str,
+    write: &mut dyn FnMut(&str),
+    cursor: &mut dyn FnMut() -> windows::core::Result<Cursor>,
+) -> Option<i16> {
+    write(line);
+    match cursor() {
+        Ok(Cursor { width, column }) => {
+            write(&entry.show_up_to(room_after(width, column)));
+            Some(width)
+        }
+        Err(e) => {
+            tracing::warn!("the console did not say how wide it is, so the password shows no stars: {e}");
+            entry.show_up_to(0);
+            write(&format!("\r\n{}{line}", no_stars(&e.to_string())));
+            None
+        }
+    }
+}
+
+/// [`write_console`] for text whose loss changes nothing but the screen.
+fn write_or_log(output: HANDLE, text: &str) {
+    if let Err(e) = write_console(output, text) {
+        tracing::debug!("the password prompt could not be written to the console: {e}");
     }
 }
 

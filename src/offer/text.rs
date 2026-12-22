@@ -52,6 +52,11 @@ pub fn password_line(user: &str) -> String {
     format!("Password for {user}: ")
 }
 
+/// What comes before the password line when the console does not say how wide it is; `reason` is Windows' own text.
+pub fn no_stars(reason: &str) -> String {
+    format!("ssh-broker: the characters you type will not show as stars: {reason}\r\n")
+}
+
 /// Enter on an empty line.
 pub const EMPTY_PASSWORD_LINE: &str = "ssh-broker: empty passwords are not supported yet (ssh-broker#45). \
      Enter a password, or press Ctrl+C for a plain shell.\r\n";

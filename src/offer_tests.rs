@@ -1,6 +1,6 @@
 //! Unit tests for `offer` (pure; runs on the host). The fake records every call.
 use super::*;
-use crate::password_entry::{Password, PasswordEntry, Step};
+use crate::password_entry::{Password, PasswordEntry, ReadOutcome, Step};
 use crate::protocol::ElevationPolicy;
 use crate::vtinput::KeyEvent;
 use std::collections::VecDeque;
@@ -28,7 +28,7 @@ fn password(text: &str) -> Password {
         control_key_state: 0,
         repeat_count: 1,
     }) {
-        Step::Submit(p) => p,
+        Step::Done(ReadOutcome::Submit(p)) => p,
         _ => panic!("no password typed"),
     }
 }
@@ -36,7 +36,7 @@ fn password(text: &str) -> Password {
 /// What the fake `OfferIo` saw.
 #[derive(Default)]
 struct Fake {
-    steps: VecDeque<Result<Step, Disconnected>>,
+    steps: VecDeque<Result<ReadOutcome, Disconnected>>,
     start_result: Option<Result<(), StartFailure>>,
     written: String,
     reads: usize,
@@ -44,7 +44,7 @@ struct Fake {
 }
 
 impl Fake {
-    fn with_steps(steps: Vec<Result<Step, Disconnected>>) -> Fake {
+    fn with_steps(steps: Vec<Result<ReadOutcome, Disconnected>>) -> Fake {
         Fake {
             steps: steps.into(),
             start_result: Some(Ok(())),
@@ -58,7 +58,7 @@ impl OfferIo for Fake {
         self.written.push_str(text);
     }
 
-    fn read_password(&mut self, line: &str) -> Result<Step, Disconnected> {
+    fn read_password(&mut self, line: &str) -> Result<ReadOutcome, Disconnected> {
         self.reads += 1;
         self.written.push_str(line);
         self.written.push_str("\r\n");
@@ -147,7 +147,7 @@ fn not_local_account_skips_the_prompt() {
 
 #[test]
 fn the_prompt_says_why_the_ways_out_and_ends_with_the_password_line() {
-    let mut io = Fake::with_steps(vec![Ok(Step::Cancel)]);
+    let mut io = Fake::with_steps(vec![Ok(ReadOutcome::Cancel)]);
     run_pty(&mut io);
     assert!(
         io.written.starts_with(
@@ -170,7 +170,10 @@ fn a_name_powershell_would_change_is_literal_in_the_command() {
         ("-svc.build", "'-svc.build'"),
         ("svc-1.b_c", "svc-1.b_c"),
         ("o'neil", "'o''neil'"),
+        ("o\u{2018}neil", "'o\u{2018}\u{2018}neil'"),
         ("o\u{2019}neil", "'o\u{2019}\u{2019}neil'"),
+        ("o\u{201A}neil", "'o\u{201A}\u{201A}neil'"),
+        ("o\u{201B}neil", "'o\u{201B}\u{201B}neil'"),
     ] {
         assert!(
             text::prompt(user, EXE).contains(&format!("auto-login on {shown}\r\n")),
@@ -181,7 +184,7 @@ fn a_name_powershell_would_change_is_literal_in_the_command() {
 
 #[test]
 fn a_name_with_a_space_is_quoted_in_the_command_and_not_in_the_password_line() {
-    let mut io = Fake::with_steps(vec![Ok(Step::Cancel)]);
+    let mut io = Fake::with_steps(vec![Ok(ReadOutcome::Cancel)]);
     run(
         SessionKind::Pty,
         AccountKind::Local,
@@ -195,7 +198,7 @@ fn a_name_with_a_space_is_quoted_in_the_command_and_not_in_the_password_line() {
 
 #[test]
 fn empty_enter_reprompts_and_never_means_plain() {
-    let mut io = Fake::with_steps(vec![Ok(Step::Empty), Ok(Step::Cancel)]);
+    let mut io = Fake::with_steps(vec![Ok(ReadOutcome::Empty), Ok(ReadOutcome::Cancel)]);
     let out = run_pty(&mut io);
     assert_eq!(io.reads, 2);
     assert_eq!(io.written.matches("Password for alice: ").count(), 2, "{}", io.written);
@@ -210,10 +213,10 @@ fn empty_enter_reprompts_and_never_means_plain() {
 #[test]
 fn empty_enter_three_times_then_password_starts_one_session() {
     let mut io = Fake::with_steps(vec![
-        Ok(Step::Empty),
-        Ok(Step::Empty),
-        Ok(Step::Empty),
-        Ok(Step::Submit(password("pw"))),
+        Ok(ReadOutcome::Empty),
+        Ok(ReadOutcome::Empty),
+        Ok(ReadOutcome::Empty),
+        Ok(ReadOutcome::Submit(password("pw"))),
     ]);
     let out = run_pty(&mut io);
     assert_eq!(out, Offered::Started);
@@ -223,7 +226,7 @@ fn empty_enter_three_times_then_password_starts_one_session() {
 
 #[test]
 fn ctrl_c_gives_plain_with_cost_line() {
-    let mut io = Fake::with_steps(vec![Ok(Step::Cancel)]);
+    let mut io = Fake::with_steps(vec![Ok(ReadOutcome::Cancel)]);
     let out = run_pty(&mut io);
     assert_eq!(out, Offered::Plain);
     assert!(io.written.ends_with(text::COST_LINE), "{:?}", io.written);
@@ -232,7 +235,7 @@ fn ctrl_c_gives_plain_with_cost_line() {
 
 #[test]
 fn wrong_password_is_one_attempt() {
-    let mut io = Fake::with_steps(vec![Ok(Step::Submit(password("wrong")))]);
+    let mut io = Fake::with_steps(vec![Ok(ReadOutcome::Submit(password("wrong")))]);
     io.start_result = Some(Err(StartFailure::Windows {
         reason: "The user name or password is incorrect.".into(),
     }));
@@ -257,7 +260,7 @@ fn disconnect_while_prompting_attempts_no_logon() {
 
 #[test]
 fn disconnect_during_the_logon_is_gone() {
-    let mut io = Fake::with_steps(vec![Ok(Step::Submit(password("pw")))]);
+    let mut io = Fake::with_steps(vec![Ok(ReadOutcome::Submit(password("pw")))]);
     io.start_result = Some(Err(StartFailure::Disconnected));
     assert_eq!(run_pty(&mut io), Offered::Gone);
 }
@@ -265,7 +268,7 @@ fn disconnect_during_the_logon_is_gone() {
 #[test]
 fn user_with_space_and_non_ascii_appears_verbatim_in_prompt() {
     let user = "Zoë Müller";
-    let mut io = Fake::with_steps(vec![Ok(Step::Cancel)]);
+    let mut io = Fake::with_steps(vec![Ok(ReadOutcome::Cancel)]);
     run(SessionKind::Pty, AccountKind::Local, Absence::NoAgent, user, &mut io);
     assert!(
         io.written
@@ -277,7 +280,7 @@ fn user_with_space_and_non_ascii_appears_verbatim_in_prompt() {
 
 #[test]
 fn password_is_not_in_any_written_text() {
-    let mut io = Fake::with_steps(vec![Ok(Step::Submit(password(SENTINEL)))]);
+    let mut io = Fake::with_steps(vec![Ok(ReadOutcome::Submit(password(SENTINEL)))]);
     io.start_result = Some(Err(StartFailure::Windows {
         reason: "The user name or password is incorrect.".into(),
     }));
@@ -287,7 +290,7 @@ fn password_is_not_in_any_written_text() {
 
 #[test]
 fn every_line_ends_with_crlf() {
-    let mut io = Fake::with_steps(vec![Ok(Step::Empty), Ok(Step::Cancel)]);
+    let mut io = Fake::with_steps(vec![Ok(ReadOutcome::Empty), Ok(ReadOutcome::Cancel)]);
     run_pty(&mut io);
     assert!(!io.written.replace("\r\n", "").contains('\n'), "{:?}", io.written);
     assert!(io.written.ends_with("\r\n"));
@@ -355,7 +358,7 @@ fn a_failed_start_line_names_the_reason_once() {
 
 #[test]
 fn a_stated_limit_is_said_in_its_own_sentence_and_the_plain_shell_follows() {
-    let mut io = Fake::with_steps(vec![Ok(Step::Submit(password("pw")))]);
+    let mut io = Fake::with_steps(vec![Ok(ReadOutcome::Submit(password("pw")))]);
     io.start_result = Some(Err(StartFailure::Limit {
         sentence: "ssh-broker: alice may not log on as a batch job.".into(),
     }));
@@ -375,7 +378,7 @@ fn a_stated_limit_is_said_in_its_own_sentence_and_the_plain_shell_follows() {
 
 #[test]
 fn a_failure_of_our_own_is_not_blamed_on_windows() {
-    let mut io = Fake::with_steps(vec![Ok(Step::Submit(password("pw")))]);
+    let mut io = Fake::with_steps(vec![Ok(ReadOutcome::Submit(password("pw")))]);
     io.start_result = Some(Err(StartFailure::Internal {
         reason: "could not make the ready event".into(),
     }));

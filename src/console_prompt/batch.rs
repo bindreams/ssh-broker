@@ -9,9 +9,11 @@
 //! The console merges a key-down that repeats the last queued one into that record (it raises
 //! `wRepeatCount`), so the last peeked record may differ from the one the read removes. That record is
 //! fed from the read, with the count it has by then: the password is exactly what was typed. If it is
-//! the finishing key, its further repeats are the user holding that key: the prompt ends on the first
-//! and drops the rest. Every buffer, and every copy of a record, is overwritten before the step
+//! Enter, Ctrl+C or Ctrl+D, its further repeats are the user holding that key: the prompt ends on the
+//! first and drops the rest. Every buffer, and every copy of a record, is overwritten before the step
 //! returns.
+//!
+//! A resize of the console is fed too, as [`KeyEntry::resized`]; mouse, focus and menu records are skipped.
 //!
 //! A step that has no key to feed waits for one, and the caller's `stop` ends the wait: [`super::ask_consent`] says how.
 
@@ -25,6 +27,8 @@ pub(super) const BATCH: usize = 32;
 
 /// `INPUT_RECORD.EventType` of a key record.
 const EVT_KEY: u16 = 0x0001;
+/// `INPUT_RECORD.EventType` of the record a new size of the console makes.
+const EVT_SIZE: u16 = 0x0004;
 
 /// The console's input queue.
 pub(crate) trait InputQueue {
@@ -140,26 +144,11 @@ impl Batch {
     fn feed<E: KeyEntry>(&mut self, len: usize, entry: &mut E) -> (usize, Option<E::Step>) {
         for (index, slot) in self.records[..len].iter_mut().enumerate() {
             let mut record = std::mem::replace(slot, zeroed_record());
-            if record.EventType != EVT_KEY {
-                continue;
-            }
-            // SAFETY: the event type says this is a key record.
-            let mut key = unsafe { record.Event.KeyEvent };
-            let mut event = KeyEvent {
-                virtual_key_code: key.wVirtualKeyCode,
-                virtual_scan_code: key.wVirtualScanCode,
-                // SAFETY: the character is read as the UTF-16 unit it is.
-                unicode_char: unsafe { key.uChar.UnicodeChar },
-                key_down: key.bKeyDown.as_bool(),
-                control_key_state: key.dwControlKeyState,
-                repeat_count: key.wRepeatCount,
+            let step = match record.EventType {
+                EVT_KEY => key_step(&mut record, entry),
+                EVT_SIZE => E::resized(),
+                _ => continue,
             };
-            wipe_records(std::slice::from_mut(&mut record));
-            // SAFETY: `KEY_EVENT_RECORD` is plain data; all-zero bytes are a valid value.
-            unsafe { wipe_plain(&mut key) };
-            let step = entry.key(&event);
-            // SAFETY: `KeyEvent` is integers and a `bool`; all-zero bytes are a valid value.
-            unsafe { wipe_plain(&mut event) };
             if E::finishes_step(&step) {
                 return (index + 1, Some(step));
             }
@@ -187,6 +176,29 @@ impl Drop for Batch {
     fn drop(&mut self) {
         self.wipe();
     }
+}
+
+/// Give `entry` the key event of the key record `record`, and overwrite the record and every copy of it.
+fn key_step<E: KeyEntry>(record: &mut INPUT_RECORD, entry: &mut E) -> E::Step {
+    debug_assert_eq!(record.EventType, EVT_KEY);
+    // SAFETY: the caller gives a key record.
+    let mut key = unsafe { record.Event.KeyEvent };
+    let mut event = KeyEvent {
+        virtual_key_code: key.wVirtualKeyCode,
+        virtual_scan_code: key.wVirtualScanCode,
+        // SAFETY: the character is read as the UTF-16 unit it is.
+        unicode_char: unsafe { key.uChar.UnicodeChar },
+        key_down: key.bKeyDown.as_bool(),
+        control_key_state: key.dwControlKeyState,
+        repeat_count: key.wRepeatCount,
+    };
+    wipe_records(std::slice::from_mut(record));
+    // SAFETY: `KEY_EVENT_RECORD` is plain data; all-zero bytes are a valid value.
+    unsafe { wipe_plain(&mut key) };
+    let step = entry.key(&event);
+    // SAFETY: `KeyEvent` is integers and a `bool`; all-zero bytes are a valid value.
+    unsafe { wipe_plain(&mut event) };
+    step
 }
 
 fn zeroed_record() -> INPUT_RECORD {

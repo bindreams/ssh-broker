@@ -30,12 +30,26 @@ impl std::fmt::Debug for Password {
 
 const STAR: &str = "*";
 
-/// What one key event did.
+/// How many characters fit after a cursor in `column` (from 0) of a line `width` columns wide. The last column stays
+/// free, as a character in it can already move the cursor to the next line: a cursor in it has room for none.
+pub fn room_after(width: i16, column: i16) -> usize {
+    (i32::from(width) - i32::from(column) - 1).max(0) as usize
+}
+
+/// What one record of the console's input did.
 #[derive(Debug)]
 pub enum Step {
     Continue,
     /// Write this to the console: a star per character typed, or the erase of the stars removed.
     Echo(String),
+    /// The console may have another width now, and the line another room for stars.
+    Resized,
+    Done(ReadOutcome),
+}
+
+/// How the read of a password ended.
+#[derive(Debug)]
+pub enum ReadOutcome {
     Submit(Password),
     /// Enter with nothing typed.
     Empty,
@@ -56,20 +70,18 @@ impl PasswordEntry {
     }
 
     /// Show a star for each of the first `limit` characters. What is typed past them is part of the password and is
-    /// not shown: a line that wraps cannot be erased in every terminal. Call it while the entry is empty.
-    pub fn show_up_to(&mut self, limit: usize) {
-        debug_assert!(
-            self.text.as_units().is_empty(),
-            "the stars shown would not match the text"
-        );
+    /// not shown: a line that wraps cannot be erased in every terminal. Returns the stars of what is typed so far, for
+    /// a line that shows none yet.
+    pub fn show_up_to(&mut self, limit: usize) -> String {
         self.echo_limit = limit;
+        STAR.repeat(self.stars())
     }
 
     fn stars(&self) -> usize {
         self.text.scalars().min(self.echo_limit)
     }
 
-    /// Apply one key event. `Submit` moves the text out; `Cancel` wipes it. Either leaves the
+    /// Apply one key event. A submit moves the text out; a cancel wipes it. Either leaves the
     /// entry empty and usable. A character or Backspace acts `repeat_count` times (the console
     /// merges a repeated key-down into one record); Enter and Ctrl+C or Ctrl+D act once.
     pub fn key(&mut self, k: &KeyEvent) -> Step {
@@ -87,13 +99,13 @@ impl PasswordEntry {
             }
             LineKey::Enter => {
                 if self.text.as_units().is_empty() {
-                    return Step::Empty;
+                    return Step::Done(ReadOutcome::Empty);
                 }
-                return Step::Submit(Password(std::mem::take(&mut self.text)));
+                return Step::Done(ReadOutcome::Submit(Password(std::mem::take(&mut self.text))));
             }
             LineKey::Cancel => {
                 self.text.wipe();
-                return Step::Cancel;
+                return Step::Done(ReadOutcome::Cancel);
             }
             LineKey::Other => {}
         }
@@ -126,7 +138,11 @@ impl KeyEntry for PasswordEntry {
     /// A password read is never stopped from outside (its callers pass a stop that is never true); if it were, it is
     /// a cancel.
     fn stopped() -> Step {
-        Step::Cancel
+        Step::Done(ReadOutcome::Cancel)
+    }
+
+    fn resized() -> Step {
+        Step::Resized
     }
 }
 
