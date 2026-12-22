@@ -9,7 +9,7 @@
 //!    never `&hpc` — the root cause of the 0xC0000142 DLL-init failure (microsoft/terminal
 //!    diff). Std handles are nulled + `STARTF_USESTDHANDLES` set (microsoft/terminal#4380),
 //!    since over SSH the agent's stdio are pipes that must not bleed into the child.
-//!  - **RAII on every path:** `OwnedHandle`/`OwnedHpcon`/`OwnedAttrList` free pipes, the
+//!  - **RAII on every path:** `OwnedHandle`/`Pseudoconsole`/`OwnedAttrList` free pipes, the
 //!    pseudoconsole (a conhost process), and the attribute list on every `?` early return.
 //!  - **`write_all` loops** on the returned byte count (a short write drops VT tail bytes).
 //!  - Decomposed (pipe / pseudoconsole / attribute-list / spawn).
@@ -30,6 +30,8 @@
 
 use std::path::Path;
 
+use anyhow::Context;
+
 use crate::shell::StartError;
 use crate::winutil::{ChildConsole, OwnedHandle, UnelevatedToken, spawn_suspended};
 use windows::Win32::Foundation::HANDLE;
@@ -47,18 +49,54 @@ const PSEUDOCONSOLE_WIN32_INPUT_MODE: u32 = 0x0004;
 /// `PSEUDOCONSOLE_PASSTHROUGH_MODE` (build ≥ 22621) — relay the child's VT directly.
 const PSEUDOCONSOLE_PASSTHROUGH_MODE: u32 = 0x0008;
 
-// ── RAII guard (pipe/process handles use winutil::OwnedHandle) ───────────────────────
+// ── the pseudoconsole (pipe/process handles use winutil::OwnedHandle) ────────────────
 
-/// `ClosePseudoConsole` on drop (no-op once taken/closed). Closing the pseudoconsole is
-/// what makes the output pipe deliver its buffered tail and then EOF.
-struct OwnedHpcon(HPCON);
-impl Drop for OwnedHpcon {
+/// An open pseudoconsole. Closing it, by [`Pseudoconsole::close`] or a drop, makes the output pipe deliver its
+/// buffered tail and then end; the close can wait until that output is read, so somebody must be reading it.
+pub struct Pseudoconsole(HPCON);
+
+impl Pseudoconsole {
+    /// Open a pseudoconsole of `cols`x`rows` that reads its input from `input` and writes its output to `output`.
+    /// It keeps handles of its own to both: close these, or the output never ends.
+    pub(crate) fn open(
+        cols: u16,
+        rows: u16,
+        input: &OwnedHandle,
+        output: &OwnedHandle,
+    ) -> windows::core::Result<Pseudoconsole> {
+        // SAFETY: both are open handles, which the call duplicates.
+        unsafe { create_pty(coord(cols, rows), input.0, output.0) }.map(Pseudoconsole)
+    }
+
+    /// Resize the pseudoconsole.
+    pub fn resize(&self, cols: u16, rows: u16) -> anyhow::Result<()> {
+        // SAFETY: the pseudoconsole is open for as long as `self` lives.
+        unsafe { ResizePseudoConsole(self.0, coord(cols, rows)) }.context("resize the pseudoconsole")
+    }
+
+    /// Close the pseudoconsole.
+    pub fn close(self) {
+        drop(self);
+    }
+
+    /// The pseudoconsole to start a program in; valid while `self` lives.
+    pub(crate) fn handle(&self) -> HPCON {
+        self.0
+    }
+}
+
+impl Drop for Pseudoconsole {
     fn drop(&mut self) {
-        if self.0.0 != 0 {
-            unsafe {
-                ClosePseudoConsole(self.0);
-            }
-        }
+        // SAFETY: open until here, and closed once.
+        unsafe { ClosePseudoConsole(self.0) };
+    }
+}
+
+/// The size as the console API takes it: a dimension of zero is refused, so it becomes one.
+fn coord(cols: u16, rows: u16) -> COORD {
+    COORD {
+        X: cols.max(1) as i16,
+        Y: rows.max(1) as i16,
     }
 }
 
@@ -74,16 +112,15 @@ unsafe fn create_pipe_pair() -> windows::core::Result<(OwnedHandle, OwnedHandle)
 
 /// Create the pseudoconsole, trying the full modern flag set and falling back to the base
 /// flags if passthrough is unavailable.
-unsafe fn create_pty(size: COORD, in_read: HANDLE, out_write: HANDLE) -> windows::core::Result<OwnedHpcon> {
+unsafe fn create_pty(size: COORD, in_read: HANDLE, out_write: HANDLE) -> windows::core::Result<HPCON> {
     let full = PSEUDOCONSOLE_RESIZE_QUIRK | PSEUDOCONSOLE_WIN32_INPUT_MODE | PSEUDOCONSOLE_PASSTHROUGH_MODE;
-    let hpc = match unsafe { CreatePseudoConsole(size, in_read, out_write, full) } {
-        Ok(h) => h,
+    match unsafe { CreatePseudoConsole(size, in_read, out_write, full) } {
+        Ok(h) => Ok(h),
         Err(_) => {
             let base = PSEUDOCONSOLE_RESIZE_QUIRK | PSEUDOCONSOLE_WIN32_INPUT_MODE;
-            unsafe { CreatePseudoConsole(size, in_read, out_write, base)? }
+            unsafe { CreatePseudoConsole(size, in_read, out_write, base) }
         }
-    };
-    Ok(OwnedHpcon(hpc))
+    }
 }
 
 /// Write the whole buffer to `handle`, looping on the returned byte count. Returns false
@@ -112,35 +149,13 @@ pub fn read_handle(handle: isize, buf: &mut [u8]) -> usize {
     n as usize
 }
 
-/// Resize a pseudoconsole by raw HPCON value (for the agent's input thread). A `0` handle
-/// (already closed/taken) is a no-op, symmetric with [`close_pty_raw`].
-pub fn resize_pty(hpc_raw: isize, cols: u16, rows: u16) -> windows::core::Result<()> {
-    if hpc_raw == 0 {
-        return Ok(());
-    }
-    let size = COORD {
-        X: cols.max(1) as i16,
-        Y: rows.max(1) as i16,
-    };
-    unsafe { ResizePseudoConsole(HPCON(hpc_raw), size) }
-}
-
-/// Close a pseudoconsole by raw HPCON value (the agent's teardown owns this once it has
-/// taken the HPCON via [`PtySession::take_hpc_raw`]). Makes the output pipe hit EOF.
-pub fn close_pty_raw(hpc_raw: isize) {
-    if hpc_raw != 0 {
-        unsafe {
-            ClosePseudoConsole(HPCON(hpc_raw));
-        }
-    }
-}
-
 // ── PtySession ─────────────────────────────────────────────────────────────────────
 
 /// A shell hosted in a pseudoconsole. Holds the pseudoconsole, the child process/thread,
 /// and the parent's input-write / output-read pipe ends.
 pub struct PtySession {
-    hpc: Option<OwnedHpcon>,
+    /// `None` once taken or closed.
+    console: Option<Pseudoconsole>,
     process: OwnedHandle,
     /// Kernel-enforced containment for the shell and everything it spawns. Teardown always
     /// reaps the whole tree; a normal exit is no different from a disconnect here, for the
@@ -166,16 +181,12 @@ impl PtySession {
         as_user: Option<&UnelevatedToken>,
         extra_env: &[(&str, &str)],
     ) -> Result<PtySession, StartError> {
-        let size = COORD {
-            X: cols.max(1) as i16,
-            Y: rows.max(1) as i16,
-        };
         unsafe {
             let (in_read, in_write) = create_pipe_pair()?;
             let (out_read, out_write) = create_pipe_pair()?;
 
             // The pseudoconsole owns the child-side ends; the parent keeps in_write+out_read.
-            let hpc = create_pty(size, in_read.0, out_write.0)?;
+            let console = Pseudoconsole::open(cols, rows, &in_read, &out_write)?;
             drop(in_read);
             drop(out_write);
 
@@ -189,7 +200,7 @@ impl PtySession {
             let (process, thread) = spawn_suspended(
                 command,
                 cwd,
-                ChildConsole::Pseudo(hpc.0),
+                ChildConsole::Pseudo(console.handle()),
                 [null; 3],
                 inherited.as_ref().map_or(&[], |handles| handles.as_slice()),
                 as_user,
@@ -199,7 +210,7 @@ impl PtySession {
             let job = crate::winutil::contain_and_resume(process.0, thread.0, "shell")?;
 
             Ok(PtySession {
-                hpc: Some(hpc),
+                console: Some(console),
                 process,
                 _thread: thread,
                 job: std::sync::Arc::new(job),
@@ -225,27 +236,18 @@ impl PtySession {
         self.in_write.0.0 as isize
     }
 
-    /// Hand the pseudoconsole's raw handle to the caller, who then owns closing it (via
-    /// [`close_pty_raw`]); `PtySession`'s Drop does not close it. Used by the agent
-    /// so the HPCON can be shared (behind a mutex) between the resize and teardown paths.
-    pub fn take_hpc_raw(&mut self) -> isize {
-        match self.hpc.take() {
-            Some(owned) => {
-                let raw = owned.0.0;
-                std::mem::forget(owned); // ownership transferred; don't ClosePseudoConsole here
-                raw
-            }
-            None => 0,
-        }
+    /// Hand the pseudoconsole to the caller, who then owns closing it: the agent shares it (behind a mutex)
+    /// between the resize and teardown paths. `None` once it was taken or closed.
+    pub fn take_console(&mut self) -> Option<Pseudoconsole> {
+        self.console.take()
     }
 
-    /// Resize the pseudoconsole.
-    pub fn resize(&self, cols: u16, rows: u16) -> windows::core::Result<()> {
-        let size = COORD {
-            X: cols.max(1) as i16,
-            Y: rows.max(1) as i16,
-        };
-        unsafe { ResizePseudoConsole(self.hpc_handle(), size) }
+    /// Resize the pseudoconsole. An error once it was taken or closed.
+    pub fn resize(&self, cols: u16, rows: u16) -> anyhow::Result<()> {
+        self.console
+            .as_ref()
+            .context("the session has no pseudoconsole any more")?
+            .resize(cols, rows)
     }
 
     /// Block until the child exits and return its exit code (bit-preserving `u32`→`i32`).
@@ -267,11 +269,7 @@ impl PtySession {
     /// Close the pseudoconsole. This makes the output pipe deliver its buffered tail and
     /// then hit EOF, so the agent's reader thread ends and can be joined. Idempotent.
     pub fn close_pty(&mut self) {
-        self.hpc = None; // OwnedHpcon::drop -> ClosePseudoConsole
-    }
-
-    fn hpc_handle(&self) -> HPCON {
-        self.hpc.as_ref().map(|h| h.0).unwrap_or(HPCON(0))
+        self.console = None;
     }
 }
 

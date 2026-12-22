@@ -31,6 +31,41 @@ fn conpty_resize_on_live_session_succeeds() {
     let _ = reader.join();
 }
 
+/// Closing a pseudoconsole ends its output, by `close` and by a drop alike, once its opener has let go of the pipe
+/// ends it was given.
+#[test]
+fn closing_a_pseudoconsole_ends_its_output() {
+    for close in [Pseudoconsole::close as fn(Pseudoconsole), drop] {
+        // SAFETY: no arguments.
+        let ((in_read, _in_write), (out_read, out_write)) =
+            unsafe { (create_pipe_pair().unwrap(), create_pipe_pair().unwrap()) };
+        let console = Pseudoconsole::open(80, 24, &in_read, &out_write).expect("open a pseudoconsole");
+        drop((in_read, out_write));
+        let reader = drain(out_read.raw());
+        console.resize(100, 30).expect("resize an open pseudoconsole");
+        close(console);
+        reader.join().expect("the output ended");
+    }
+}
+
+/// Whoever took the pseudoconsole owns it: the session neither resizes nor closes it, and it still works.
+#[test]
+fn a_session_whose_pseudoconsole_was_taken_leaves_it_to_the_taker() {
+    let mut session = PtySession::spawn("cmd.exe /k", 80, 24, None, None, None, &[]).unwrap();
+    let reader = drain(session.out_read_raw());
+    let console = session.take_console().expect("a new session has its pseudoconsole");
+    assert!(session.take_console().is_none(), "it was given away twice");
+    session.close_pty();
+    let by_the_session = session.resize(100, 30);
+    let by_the_taker = console.resize(120, 40);
+    session.job().kill_tree().unwrap();
+    let _ = session.wait();
+    console.close();
+    let _ = reader.join();
+    assert!(by_the_session.is_err(), "the session resized what it gave away");
+    by_the_taker.expect("the taker resizes it");
+}
+
 /// As `pipes_tests::a_file_that_cannot_start_is_an_error_and_not_a_message_box`, for a pseudoconsole.
 #[test]
 fn a_file_that_cannot_start_is_an_error_and_not_a_message_box() {

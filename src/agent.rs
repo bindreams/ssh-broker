@@ -74,7 +74,7 @@ use crate::agent_background::{Refusal, check_start, mark_listening};
 #[cfg(windows)]
 use crate::agent_lock::{SessionSlot, UserLock};
 #[cfg(windows)]
-use crate::conpty::{self, PtySession};
+use crate::conpty::{self, Pseudoconsole, PtySession};
 #[cfg(windows)]
 use crate::hangup::{HangupWatcher, Waker};
 #[cfg(windows)]
@@ -1427,7 +1427,7 @@ fn send_exit(tx: &mut impl HalfClose, code: i32) {
 #[cfg(windows)]
 fn close_unserved_pty(mut session: PtySession, observe: &(dyn Fn(Observed) + Send + Sync)) {
     let out_raw = session.out_read_raw();
-    let hpc = session.take_hpc_raw();
+    let mut console = session.take_console();
     let mut buf = [0u8; 32 * 1024];
     let mut bytes = 0usize;
     let drained = close_while_draining(
@@ -1436,11 +1436,12 @@ fn close_unserved_pty(mut session: PtySession, observe: &(dyn Fn(Observed) + Sen
             bytes += n;
             n
         },
-        || conpty::close_pty_raw(hpc),
+        || drop(console.take()),
     );
     if let Err(e) = drained {
         // Closing without a reader could block for ever; the pseudoconsole is left to the process's end.
         tracing::warn!("could not read the output of an unserved shell; its pseudoconsole stays open: {e}");
+        std::mem::forget(console);
     }
     observe(Observed::UnservedConsoleClosed { bytes });
     drop(session); // the pipe ends go after the reader has finished with them
@@ -1478,9 +1479,9 @@ fn register_session<'a>(reservation: Reservation<'a>, job: &Arc<cosca::Job>) -> 
 struct PtyTarget {
     /// `None` once [`PtyTarget::close`] has joined the writer.
     writer: Mutex<Option<HandleWriter>>,
-    /// The pseudoconsole, shared behind a mutex: a resize holds the lock across its OS call and teardown takes the
-    /// handle (`None`) and closes it under the lock, so a resize can never touch a closed one.
-    hpc: Mutex<Option<isize>>,
+    /// The pseudoconsole, shared behind a mutex: a resize holds the lock across its call, and teardown takes it
+    /// (`None`) and closes it under the lock, so a resize can never touch a closed one.
+    console: Mutex<Option<Pseudoconsole>>,
 }
 
 #[cfg(windows)]
@@ -1490,7 +1491,7 @@ impl PtyTarget {
     fn new(session: &mut PtySession) -> Self {
         PtyTarget {
             writer: Mutex::new(Some(HandleWriter::unbounded(session.in_write_raw()))),
-            hpc: Mutex::new(Some(session.take_hpc_raw())),
+            console: Mutex::new(session.take_console()),
         }
     }
 
@@ -1502,10 +1503,10 @@ impl PtyTarget {
     /// that is still being answered holds one.
     fn close(&self) {
         {
-            // Under the lock, so that a concurrent resize cannot copy the handle out and then race this close.
-            let mut hpc = self.hpc.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(raw) = hpc.take() {
-                conpty::close_pty_raw(raw);
+            // Closed under the lock: a concurrent resize is over before the close or finds `None`.
+            let mut console = self.console.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(console) = console.take() {
+                console.close();
             }
         }
         let writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner).take();
@@ -1524,11 +1525,11 @@ impl InputTarget for PtyTarget {
     }
 
     fn resize(&self, cols: u16, rows: u16) {
-        // Hold the lock across the OS call (bound guard, not a temporary) so teardown
-        // cannot close the HPCON mid-resize.
-        let hpc = self.hpc.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(raw) = *hpc {
-            let _ = conpty::resize_pty(raw, cols, rows);
+        // Hold the lock across the call (bound guard, not a temporary) so teardown cannot close the pseudoconsole
+        // mid-resize.
+        let console = self.console.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(console) = &*console {
+            let _ = console.resize(cols, rows);
         }
     }
 }
