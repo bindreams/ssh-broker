@@ -54,11 +54,11 @@ impl UnelevatedToken {
         let token = OwnedHandle(made);
 
         // Below High the logon's drive table is the user's already. Best effort: without it the session cannot
-        // look up drives, which is no reason to refuse the session.
+        // look up some drives or any, which is no reason to refuse the session.
         if integrity_of(own.0)? > INTEGRITY_MEDIUM
             && let Err(e) = allow_reading_drives(own.0)
         {
-            tracing::warn!("an unelevated session cannot look up drives: {e:#}");
+            tracing::warn!("an unelevated session cannot look up every drive: {e:#}");
         }
 
         lower_integrity(token.0, INTEGRITY_MEDIUM).context("set the token's integrity level")?;

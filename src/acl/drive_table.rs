@@ -58,18 +58,28 @@ pub(crate) fn allow_reading_drives(token: HANDLE) -> anyhow::Result<()> {
     )
     .with_context(|| format!("let the user read {path}"))?;
 
-    for name in names(table.0).with_context(|| format!("list {path}"))? {
-        let link = open(Some(table.0), &name, |handle, attributes| {
+    let names = names(table.0).with_context(|| format!("list {path}"))?;
+    for_each_drive(&names, |name| {
+        let link = open(Some(table.0), name, |handle, attributes| {
             // SAFETY: as above.
             unsafe { NtOpenSymbolicLinkObject(handle, CHANGE_DACL, attributes) }
-        });
-        let shown = String::from_utf16_lossy(&name);
+        })?;
         // `None` is a name that was removed since it was listed.
-        if let Some(link) = link.with_context(|| format!("open the drive {shown}"))? {
-            grant(link.0, &user, &[(READ_NAME, NO_INHERITANCE)])
-                .with_context(|| format!("let the user read the drive {shown}"))?;
-        }
-    }
+        link.map_or(Ok(()), |link| grant(link.0, &user, &[(READ_NAME, NO_INHERITANCE)]))
+    })
+}
+
+/// Call `allow` for every name, also after one that failed: a drive whose access list cannot be changed says
+/// nothing about the others. The error has each drive that failed with its reason.
+fn for_each_drive(names: &[Vec<u16>], mut allow: impl FnMut(&[u16]) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    let failed: Vec<String> = names
+        .iter()
+        .filter_map(|name| {
+            let error = allow(name).err()?;
+            Some(format!("{} ({error:#})", String::from_utf16_lossy(name)))
+        })
+        .collect();
+    anyhow::ensure!(failed.is_empty(), "let the user read a drive: {}", failed.join(", "));
     Ok(())
 }
 
@@ -206,3 +216,7 @@ fn grant(object: HANDLE, user: &Sid, rights: &[(u32, ACE_FLAGS)]) -> anyhow::Res
     let _ = unsafe { LocalFree(Some(HLOCAL(new.cast()))) };
     set.ok().context("write the access list")
 }
+
+#[cfg(test)]
+#[path = "drive_table_tests.rs"]
+mod drive_table_tests;
