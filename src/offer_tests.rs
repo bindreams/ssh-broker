@@ -154,13 +154,27 @@ fn the_prompt_says_why_the_ways_out_and_ends_with_the_password_line() {
             "ssh-broker: alice has no Windows session on this PC. Enter your Windows password to start one.\r\n\
              The password goes to Windows to sign you in; ssh-broker does not store it. \
              Press Ctrl+C for a plain shell.\r\n\
-             To have the session start with the PC and not be asked, run this once in an elevated prompt:\r\n    \
+             To have the session start with the PC and not be asked, run this once in an elevated PowerShell:\r\n    \
              C:\\ProgramData\\ssh-broker\\ssh-broker.exe auto-login on alice\r\n\
              Password for alice: "
         ),
         "{:?}",
         io.written
     );
+}
+
+#[test]
+fn a_name_powershell_would_change_is_literal_in_the_command() {
+    for (user, shown) in [
+        ("svc$build", "'svc$build'"),
+        ("o'neil", "'o''neil'"),
+        ("o\u{2019}neil", "'o\u{2019}\u{2019}neil'"),
+    ] {
+        assert!(
+            text::prompt(user, EXE).contains(&format!("auto-login on {shown}\r\n")),
+            "{user}"
+        );
+    }
 }
 
 #[test]
@@ -173,11 +187,7 @@ fn a_name_with_a_space_is_quoted_in_the_command_and_not_in_the_password_line() {
         "Zoë Müller",
         &mut io,
     );
-    assert!(
-        io.written.contains("auto-login on \"Zoë Müller\"\r\n"),
-        "{}",
-        io.written
-    );
+    assert!(io.written.contains("auto-login on 'Zoë Müller'\r\n"), "{}", io.written);
     assert!(io.written.contains("\r\nPassword for Zoë Müller: "), "{}", io.written);
 }
 

@@ -360,7 +360,8 @@ fn typed_password_is_never_echoed() {
     let mut run = start_run(&kit, &account);
     run.read_until(PROMPT);
     run.type_line(secret);
-    run.read_until(&"*".repeat(secret.len()));
+    // Counted, not matched as one run: the console may repaint between two stars.
+    run.read_until_count("*", secret.len());
     expect_session(&mut run);
     say(&mut run, "session-up");
     leave(&mut run);

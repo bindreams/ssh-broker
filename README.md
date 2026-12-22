@@ -156,7 +156,7 @@ A user with no session on the PC (nobody logged in at the console or over RDP) h
 ```
 ssh-broker: <user> has no Windows session on this PC. Enter your Windows password to start one.
 The password goes to Windows to sign you in; ssh-broker does not store it. Press Ctrl+C for a plain shell.
-To have the session start with the PC and not be asked, run this once in an elevated prompt:
+To have the session start with the PC and not be asked, run this once in an elevated PowerShell:
     C:\ProgramData\ssh-broker\ssh-broker.exe auto-login on <user>
 Password for <user>:
 ```

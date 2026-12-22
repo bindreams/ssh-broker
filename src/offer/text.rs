@@ -19,13 +19,27 @@ pub fn prompt(user: &str, exe: &str) -> String {
     let account = if user.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
         user.to_owned()
     } else {
-        format!("\"{user}\"")
+        // PowerShell expands nothing in single quotes; it takes the typographic ones for them too.
+        let doubled: String = user
+            .chars()
+            .flat_map(|c| {
+                std::iter::repeat_n(
+                    c,
+                    if "'\u{2018}\u{2019}\u{201A}\u{201B}".contains(c) {
+                        2
+                    } else {
+                        1
+                    },
+                )
+            })
+            .collect();
+        format!("'{doubled}'")
     };
     format!(
         "ssh-broker: {user} has no Windows session on this PC. Enter your Windows password to start one.\r\n\
          The password goes to Windows to sign you in; ssh-broker does not store it. \
          Press Ctrl+C for a plain shell.\r\n\
-         To have the session start with the PC and not be asked, run this once in an elevated prompt:\r\n    \
+         To have the session start with the PC and not be asked, run this once in an elevated PowerShell:\r\n    \
          {exe} auto-login on {account}\r\n"
     )
 }
