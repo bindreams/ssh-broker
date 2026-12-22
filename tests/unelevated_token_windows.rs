@@ -4,7 +4,8 @@
 //! The child is the child half of a test of this binary (`common/child_entry.rs`): it reads its own token,
 //! tries to open `HKLM\SOFTWARE` for writing without writing anything, looks up and tries to make device names
 //! (drive letters are such names), and starts a grandchild, and it records the answers for the parent to
-//! compare. The unit tests of `winutil::unelevated` cover what does not need an elevated parent.
+//! compare. The unit tests of `winutil::unelevated` cover what does not need an elevated parent, and those of
+//! `acl::drive_table` the rights the names are given.
 #![cfg(windows)]
 
 use std::path::{Path, PathBuf};
@@ -13,22 +14,21 @@ use ssh_broker::account::{Elevation, INTEGRITY_MEDIUM, elevation, elevation_of, 
 use ssh_broker::conpty::PtySession;
 use ssh_broker::pipes::ExecChild;
 use ssh_broker::winutil::{UnelevatedToken, own_token};
-use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError};
-use windows::Win32::Storage::FileSystem::{
-    DDD_EXACT_MATCH_ON_REMOVE, DDD_RAW_TARGET_PATH, DDD_REMOVE_DEFINITION, DefineDosDeviceW, QueryDosDeviceW,
-};
-use windows::core::{PCWSTR, w};
+use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+use windows::core::w;
 
 #[path = "common/child_entry.rs"]
 mod child_entry;
+#[path = "common/device_name.rs"]
+mod device_name;
 #[path = "common/drain.rs"]
 mod drain;
 
+use device_name::{DeviceName, look_up};
+
 const CHILD: &str = "the_unelevated_child_reports_what_it_is";
 
-/// The facts the child records, which the parent expects verbatim: Filtered, Medium, no write access to
-/// `HKLM\SOFTWARE`, the PC's drives and the logon's own device names found but none made, and a grandchild that
-/// ran and exited 0.
+/// The facts the child records, which the parent expects verbatim.
 fn expected() -> String {
     format!(
         "elevation=Filtered\nintegrity={INTEGRITY_MEDIUM}\nhklm_software_write=denied\nsystem_drive=found\n\
@@ -37,50 +37,9 @@ fn expected() -> String {
     )
 }
 
-/// A device name of this logon, as `subst` and `net use` make for a letter; removed on drop.
-struct DeviceName(Vec<u16>);
-
-const DEVICE_TARGET: PCWSTR = w!("\\Device\\Null");
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-/// The names of one pair: made before the token, made after it, and the one the child tries to make.
-fn device_name(dir: &Path, which: &str) -> String {
+/// A device name unique to `dir`'s test: `which` tells its names apart.
+fn name_of(dir: &Path, which: &str) -> String {
     format!("{}-{which}", dir.file_name().unwrap().to_str().unwrap())
-}
-
-impl DeviceName {
-    fn new(name: &str) -> DeviceName {
-        let name = wide(name);
-        // SAFETY: NUL-terminated strings.
-        unsafe { DefineDosDeviceW(DDD_RAW_TARGET_PATH, PCWSTR(name.as_ptr()), DEVICE_TARGET) }
-            .expect("make a device name");
-        DeviceName(name)
-    }
-}
-
-impl Drop for DeviceName {
-    fn drop(&mut self) {
-        let flags = DDD_RAW_TARGET_PATH | DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE;
-        // SAFETY: NUL-terminated strings.
-        if let Err(e) = unsafe { DefineDosDeviceW(flags, PCWSTR(self.0.as_ptr()), DEVICE_TARGET) } {
-            eprintln!("could not remove the device name: {e}");
-        }
-    }
-}
-
-/// What looking `name` up as a device gives this process: `found`, or the error.
-fn look_up(name: &str) -> String {
-    let name = wide(name);
-    let mut target = [0u16; 1024];
-    // SAFETY: a NUL-terminated name and a live buffer.
-    if unsafe { QueryDosDeviceW(PCWSTR(name.as_ptr()), Some(&mut target)) } == 0 {
-        // SAFETY: reads this thread's last error, set by the call above.
-        return format!("not found ({:?})", unsafe { GetLastError() });
-    }
-    "found".to_owned()
 }
 
 /// A directory for one child's input and result, removed on drop.
@@ -126,9 +85,9 @@ fn assert_result(dir: &Dir, said: &str) {
 #[test]
 fn a_child_on_pipes_with_the_unelevated_token_is_filtered_and_medium() {
     let dir = Dir::new("pipes");
-    let _before = DeviceName::new(&device_name(&dir.0, "before"));
+    let _before = DeviceName::new(&name_of(&dir.0, "before")).expect("make a device name");
     let token = unelevated_token();
-    let _after = DeviceName::new(&device_name(&dir.0, "after"));
+    let _after = DeviceName::new(&name_of(&dir.0, "after")).expect("make a device name");
     let child = ExecChild::spawn(&child_line(&dir), None, Some(&token), &[]).expect("start the child on pipes");
     // Both pipes are read from the start, so a child that fails noisily ends and says why.
     let (out, err) = (
@@ -152,9 +111,9 @@ it said:
 #[test]
 fn a_child_in_a_pseudoconsole_with_the_unelevated_token_is_filtered_and_medium() {
     let dir = Dir::new("pty");
-    let _before = DeviceName::new(&device_name(&dir.0, "before"));
+    let _before = DeviceName::new(&name_of(&dir.0, "before")).expect("make a device name");
     let token = unelevated_token();
-    let _after = DeviceName::new(&device_name(&dir.0, "after"));
+    let _after = DeviceName::new(&name_of(&dir.0, "after")).expect("make a device name");
     let mut session =
         PtySession::spawn(&child_line(&dir), 120, 30, None, None, Some(&token), &[]).expect("start the child in a pty");
     let output = drain::drain(session.out_read_raw());
@@ -196,12 +155,10 @@ fn the_unelevated_child_reports_what_it_is() {
     };
 
     let system_drive = look_up(&std::env::var("SystemDrive").expect("SystemDrive is set"));
-    let before = look_up(&device_name(&dir, "before"));
-    let after = look_up(&device_name(&dir, "after"));
-    let own = wide(&device_name(&dir, "own"));
-    // SAFETY: NUL-terminated strings. A name made against expectation goes with the machine's logon session.
-    let make = match unsafe { DefineDosDeviceW(DDD_RAW_TARGET_PATH, PCWSTR(own.as_ptr()), DEVICE_TARGET) } {
-        Ok(()) => "not denied".to_owned(),
+    let before = look_up(&name_of(&dir, "before"));
+    let after = look_up(&name_of(&dir, "after"));
+    let make = match DeviceName::new(&name_of(&dir, "own")) {
+        Ok(_) => "not denied".to_owned(),
         Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => "denied".to_owned(),
         Err(e) => format!("failed otherwise ({e})"),
     };

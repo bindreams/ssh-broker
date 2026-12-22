@@ -57,6 +57,77 @@ pub fn aces(sddl: &str) -> Vec<(&str, &str, u32, &str)> {
         .collect()
 }
 
+/// An access-allowed entry of an access list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AclEntry {
+    /// The SID as text (`S-1-5-...`, never an alias).
+    pub trustee: String,
+    pub mask: u32,
+    /// The inheritance flags.
+    pub flags: u8,
+}
+
+/// The entries of `acl`, in order; an entry that is not an access-allowed one fails the test.
+///
+/// # Safety
+/// `acl` points to a valid ACL.
+pub unsafe fn acl_entries(acl: *const windows::Win32::Security::ACL) -> Vec<AclEntry> {
+    use windows::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACL_SIZE_INFORMATION, AclSizeInformation, GetAce, GetAclInformation, PSID,
+    };
+    let mut size = ACL_SIZE_INFORMATION::default();
+    // SAFETY: `size` is the structure the class names.
+    unsafe {
+        GetAclInformation(
+            acl,
+            (&raw mut size).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    }
+    .expect("read the ACL's size information");
+    (0..size.AceCount)
+        .map(|index| {
+            let mut ace = std::ptr::null_mut();
+            // SAFETY: `index` is below the ACE count of a valid ACL.
+            unsafe { GetAce(acl, index, &mut ace) }.expect("read an ACE");
+            // SAFETY: every ACE type starts with the header, and an access-allowed one, checked first, is this.
+            let ace = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+            assert_eq!(ace.Header.AceType, 0, "an access-allowed ACE");
+            // SAFETY: an access-allowed ACE ends in the trustee's SID, which starts at `SidStart`.
+            let trustee = unsafe { sid_text(PSID((&raw const ace.SidStart).cast_mut().cast())) };
+            AclEntry {
+                trustee,
+                mask: ace.Mask,
+                flags: ace.Header.AceFlags,
+            }
+        })
+        .collect()
+}
+
+/// The SDDL text of `sid`.
+///
+/// # Safety
+/// `sid` points to a valid SID.
+unsafe fn sid_text(sid: windows::Win32::Security::PSID) -> String {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    let mut text = windows::core::PWSTR::null();
+    // SAFETY: a valid SID and out-pointer; the string is freed below.
+    unsafe { ConvertSidToStringSidW(sid, &mut text) }.expect("write the SID as text");
+    // SAFETY: the NUL-terminated string the call made.
+    let owned = unsafe { text.to_string() }.expect("the SID text is UTF-16");
+    // SAFETY: the allocation made by the call above, freed once.
+    let _ = unsafe { LocalFree(Some(HLOCAL(text.0.cast()))) };
+    owned
+}
+
+// Device names -----
+
+#[path = "../../tests/common/device_name.rs"]
+mod device_name;
+pub use device_name::DeviceName;
+
 // Changing a folder's ACL -----
 
 /// `icacls <path> <args>`, which must succeed.

@@ -20,7 +20,7 @@ use crate::protocol::ElevationPolicy;
 /// UAC takes from an administrator's (`LUA_TOKEN`: `Administrators` becomes deny-only, and the privileges
 /// but the five a standard user has go), at Medium integrity or the process's own level when that is lower,
 /// and with the default DACL UAC's filtered token has. Same logon session, so the profile, HKCU and DPAPI
-/// are the process's own, and so is the drive table, which an elevated process's user is given to read here.
+/// are the process's own, as is the drive table; above Medium, making the token lets the user read it.
 ///
 /// The default DACL is not optional. The elevated token's names `Administrators`, which is now deny-only,
 /// so the objects the child's console is made with have no usable ACE for the user, and a child on pipes
@@ -53,7 +53,7 @@ impl UnelevatedToken {
             .context("make the restricted token")?;
         let token = OwnedHandle(made);
 
-        // Below High the logon's drive table is the user's already. Best effort: without it the session cannot
+        // At Medium and below the logon's drive table is the user's already. Best effort: without it the session cannot
         // look up some drives or any, which is no reason to refuse the session.
         if integrity_of(own.0)? > INTEGRITY_MEDIUM
             && let Err(e) = allow_reading_drives(own.0)

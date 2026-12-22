@@ -6,7 +6,7 @@ use windows::Wdk::Storage::FileSystem::{NtOpenDirectoryObject, NtOpenSymbolicLin
 use windows::Wdk::System::SystemServices::{DIRECTORY_QUERY, DIRECTORY_TRAVERSE, SYMBOLIC_LINK_QUERY};
 use windows::Win32::Foundation::{
     HANDLE, HLOCAL, LocalFree, NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_MORE_ENTRIES, STATUS_NO_MORE_ENTRIES,
-    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS, UNICODE_STRING,
+    STATUS_SUCCESS, UNICODE_STRING,
 };
 use windows::Win32::Security::Authorization::{
     EXPLICIT_ACCESS_W, GRANT_ACCESS, GetSecurityInfo, SE_KERNEL_OBJECT, SetEntriesInAclW, SetSecurityInfo,
@@ -19,12 +19,35 @@ use windows::Win32::Security::{
 use windows::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC};
 use windows::core::PWSTR;
 
-use super::{LocalSd, Sid, status_error, with_attributes};
+use super::{LocalSd, OpenOutcome, Sid, classify_open, status_error, with_attributes};
 use crate::winutil::{OwnedHandle, token_information};
 
 const READ_TABLE: u32 = DIRECTORY_QUERY | DIRECTORY_TRAVERSE | READ_CONTROL.0;
 const READ_NAME: u32 = SYMBOLIC_LINK_QUERY | READ_CONTROL.0;
 const CHANGE_DACL: u32 = READ_CONTROL.0 | WRITE_DAC.0;
+/// Room for the names of any ordinary logon.
+const LIST_BYTES: usize = 0x8000;
+
+/// Where Windows keeps the drive table of the logon session of `token`.
+fn table_path(token: HANDLE) -> anyhow::Result<String> {
+    let info = token_information(token, TokenStatistics).context("read the token's logon session")?;
+    // SAFETY: every bit pattern is a valid `TOKEN_STATISTICS`.
+    let logon = unsafe { info.header::<TOKEN_STATISTICS>() }?.AuthenticationId;
+    Ok(format!(
+        r"\Sessions\0\DosDevices\{:08x}-{:08x}",
+        logon.HighPart, logon.LowPart
+    ))
+}
+
+/// The object directory at `path`, opened with `access`.
+fn open_table(path: &str, access: u32) -> anyhow::Result<OwnedHandle> {
+    open(None, &utf16(path), |handle, attributes| {
+        // SAFETY: a valid out-pointer and attributes that outlive the call.
+        unsafe { NtOpenDirectoryObject(handle, access, attributes) }
+    })
+    .with_context(|| format!("open the drive table {path}"))?
+    .with_context(|| format!("there is no drive table {path}"))
+}
 
 /// Let the user of `token` read the drive table of the token's logon session: the table, the names in it now
 /// and the names made later. The token of an elevated process is the one that may do this.
@@ -37,16 +60,8 @@ const CHANGE_DACL: u32 = READ_CONTROL.0 | WRITE_DAC.0;
 /// Granting again changes nothing, so sessions that start together may each do it.
 pub(crate) fn allow_reading_drives(token: HANDLE) -> anyhow::Result<()> {
     let user = Sid::of_token(token)?;
-    let info = token_information(token, TokenStatistics).context("read the token's logon session")?;
-    // SAFETY: every bit pattern is a valid `TOKEN_STATISTICS`.
-    let logon = unsafe { info.header::<TOKEN_STATISTICS>() }?.AuthenticationId;
-    let path = format!(r"\Sessions\0\DosDevices\{:08x}-{:08x}", logon.HighPart, logon.LowPart);
-
-    let table = open(None, &utf16(&path), |handle, attributes| {
-        // SAFETY: a valid out-pointer and attributes that outlive the call.
-        unsafe { NtOpenDirectoryObject(handle, DIRECTORY_QUERY | CHANGE_DACL, attributes) }
-    })?
-    .with_context(|| format!("there is no drive table {path}"))?;
+    let path = table_path(token)?;
+    let table = open_table(&path, DIRECTORY_QUERY | CHANGE_DACL)?;
     // The table first: a name made after this inherits the grant, and one made before it is in the list below.
     grant(
         table.0,
@@ -58,10 +73,10 @@ pub(crate) fn allow_reading_drives(token: HANDLE) -> anyhow::Result<()> {
     )
     .with_context(|| format!("let the user read {path}"))?;
 
-    let names = names(table.0).with_context(|| format!("list {path}"))?;
+    let names = names(table.0, LIST_BYTES).with_context(|| format!("list {path}"))?;
     for_each_drive(&names, |name| {
         let link = open(Some(table.0), name, |handle, attributes| {
-            // SAFETY: as above.
+            // SAFETY: a valid out-pointer and attributes that outlive the call.
             unsafe { NtOpenSymbolicLinkObject(handle, CHANGE_DACL, attributes) }
         })?;
         // `None` is a name that was removed since it was listed.
@@ -95,17 +110,16 @@ fn open(
 ) -> anyhow::Result<Option<OwnedHandle>> {
     let mut handle = HANDLE::default();
     let status = with_attributes(root, name, None, |attributes| call(&mut handle, attributes))?;
-    if status == STATUS_OBJECT_NAME_NOT_FOUND {
-        return Ok(None);
+    match classify_open(status) {
+        OpenOutcome::Opened => Ok(Some(OwnedHandle(handle))),
+        OpenOutcome::Missing => Ok(None),
+        _ => Err(status_error(status)).context("open the object"),
     }
-    if status.is_err() {
-        return Err(status_error(status)).context("open the object");
-    }
-    Ok(Some(OwnedHandle(handle)))
 }
 
-/// The names of the symbolic links in `directory`, which drive letters are.
-fn names(directory: HANDLE) -> anyhow::Result<Vec<Vec<u16>>> {
+/// The names of the symbolic links in `directory`, which drive letters are. The buffer they are read into has
+/// `bytes` at first and grows as needed.
+fn names(directory: HANDLE, bytes: usize) -> anyhow::Result<Vec<Vec<u16>>> {
     /// `OBJECT_DIRECTORY_INFORMATION`, which the `windows` crate does not have.
     #[repr(C)]
     struct Entry {
@@ -121,7 +135,7 @@ fn names(directory: HANDLE) -> anyhow::Result<Vec<Vec<u16>>> {
 
     // One call that returns every name is a consistent list; one per call could skip a name when another is
     // removed in between. So a buffer that was too small is replaced by a larger one, and the list read anew.
-    let mut buffer = vec![0u64; 0x1000];
+    let mut buffer = vec![0u64; bytes.div_ceil(8)];
     loop {
         // SAFETY: the length is the live buffer's, and `context` is a local.
         let status = unsafe {
@@ -191,7 +205,7 @@ fn grant(object: HANDLE, user: &Sid, rights: &[(u32, ACE_FLAGS)]) -> anyhow::Res
     .ok()
     .context("read the access list")?;
     let _descriptor = LocalSd(descriptor);
-    // No list admits everyone, and a list made from none would admit only the user.
+    // A null DACL admits everyone; merging into it would admit only the user.
     if old.is_null() {
         return Ok(());
     }
