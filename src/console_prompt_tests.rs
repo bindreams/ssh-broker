@@ -480,7 +480,7 @@ fn a_password_longer_than_the_room_shows_the_stars_that_fit() {
     assert_eq!(shown, format!("{PASSWORD_LINE}****\r\n"));
 }
 
-/// A new width begins the line anew, with the stars of what is typed so far under the new limit.
+/// A width that other stars fit in begins the line anew at the next character, narrower and wider alike.
 #[test]
 fn a_resize_begins_the_line_anew_with_the_stars_that_fit() {
     let narrow = PASSWORD_LINE.len() as i16 + 3;
@@ -504,6 +504,35 @@ fn a_resize_begins_the_line_anew_with_the_stars_that_fit() {
         shown,
         format!("{PASSWORD_LINE}***\r\n{PASSWORD_LINE}**\r\n{PASSWORD_LINE}*****\r\n")
     );
+}
+
+/// The widths on the way of a dragged window edge print nothing, and neither does the last while the stars fit in it;
+/// it is the one that counts from then on.
+#[test]
+fn a_window_dragged_to_another_width_repaints_nothing_while_the_stars_fit() {
+    let mut records = typed("ab");
+    records.extend((0..30).map(|_| size_record()));
+    records.extend(typed("cde\r"));
+    let mut queue = FakeQueue::with(records);
+    let last = PASSWORD_LINE.len() as i16 + 5;
+    let (outcome, shown) = read_on(&mut queue, vec![after_the_line(80), after_the_line(last)]);
+    assert_eq!(submitted(outcome), "abcde");
+    assert_eq!(shown, format!("{PASSWORD_LINE}****\r\n"), "four fit in the last width");
+}
+
+/// The character erased after a resize was still on the line, so it counts for whether the line fits.
+#[test]
+fn a_star_that_no_longer_fits_and_is_erased_begins_the_line_anew() {
+    let narrow = PASSWORD_LINE.len() as i16 + 3;
+    let mut records = typed("abc");
+    records.push(size_record());
+    records.push(key(0x08, 0x08));
+    records.extend(typed("\r"));
+    let mut queue = FakeQueue::with(records);
+    let cursors = vec![after_the_line(80), after_the_line(narrow), after_the_line(narrow)];
+    let (outcome, shown) = read_on(&mut queue, cursors);
+    assert_eq!(submitted(outcome), "ab");
+    assert_eq!(shown, format!("{PASSWORD_LINE}***\r\n{PASSWORD_LINE}**\r\n"));
 }
 
 #[test]

@@ -20,9 +20,18 @@ fn typed(ch: u16) -> KeyEvent {
     event(0x41, ch, true, 0)
 }
 
+/// `step` ends nothing and shows nothing, as every step of an entry that has been given no room for stars.
+fn assert_shows_nothing(step: Step) {
+    match step {
+        Step::Continue => {}
+        Step::Echo(text) if text.is_empty() => {}
+        other => panic!("nothing to show was expected, got {other:?}"),
+    }
+}
+
 fn type_str(entry: &mut PasswordEntry, text: &str) {
     for unit in text.encode_utf16() {
-        assert!(matches!(entry.key(&typed(unit)), Step::Continue));
+        assert_shows_nothing(entry.key(&typed(unit)));
     }
 }
 
@@ -57,7 +66,7 @@ fn enter_on_nothing_is_empty_and_the_entry_stays_usable() {
 fn backspace_removes_one_scalar_value() {
     let mut e = PasswordEntry::new();
     type_str(&mut e, "ab");
-    assert!(matches!(e.key(&event(VK_BACK, 0x08, true, 0)), Step::Continue));
+    assert_shows_nothing(e.key(&event(VK_BACK, 0x08, true, 0)));
     assert_eq!(submitted(e.key(&enter())).as_wide(), [0x61]);
 }
 
@@ -72,7 +81,7 @@ fn backspace_over_a_surrogate_pair_removes_both_units() {
 #[test]
 fn backspace_on_nothing_does_nothing() {
     let mut e = PasswordEntry::new();
-    assert!(matches!(e.key(&event(VK_BACK, 0x08, true, 0)), Step::Continue));
+    assert_shows_nothing(e.key(&event(VK_BACK, 0x08, true, 0)));
     assert!(matches!(e.key(&enter()), Step::Done(ReadOutcome::Empty)));
 }
 
@@ -141,7 +150,7 @@ fn a_character_outside_the_bmp_on_two_alt_key_ups_is_one_character_of_the_passwo
     assert_eq!(units.len(), 2);
     let mut e = PasswordEntry::new();
     for &unit in &units {
-        assert!(matches!(e.key(&event(VK_MENU, unit, false, 0)), Step::Continue));
+        assert_shows_nothing(e.key(&event(VK_MENU, unit, false, 0)));
     }
     let mut erased = PasswordEntry::new();
     for &unit in &units {

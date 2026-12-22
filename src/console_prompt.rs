@@ -105,6 +105,13 @@ struct Cursor {
     column: i16,
 }
 
+impl Cursor {
+    /// How many stars fit after it.
+    fn room(self) -> usize {
+        room_after(self.width, self.column)
+    }
+}
+
 fn cursor(output: HANDLE) -> windows::core::Result<Cursor> {
     let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
     // SAFETY: `info` is valid for the call; the handle is the console's output.
@@ -115,8 +122,11 @@ fn cursor(output: HANDLE) -> windows::core::Result<Cursor> {
     })
 }
 
-/// Write `line`, feed `entry` from `queue`, `write` each echo, and end the line when the read ends or fails. When the
-/// console has another width, the line is ended and begun anew under it.
+/// Write `line`, feed `entry` from `queue`, `write` each echo, and end the line when the read ends or fails.
+///
+/// A new width of the console is looked at when the next character is typed or erased, not when it is reported: a
+/// window dragged by its edge reports every width on the way. The line is then ended and begun anew if other stars
+/// fit on it than are shown.
 fn read_password(
     batch: &mut Batch,
     queue: &mut impl InputQueue,
@@ -125,18 +135,34 @@ fn read_password(
     write: &mut dyn FnMut(&str),
     cursor: &mut dyn FnMut() -> windows::core::Result<Cursor>,
 ) -> windows::core::Result<ReadOutcome> {
-    let mut width = begin_line(entry, line, write, cursor);
+    let mut at = begin_line(entry, line, write, cursor);
+    let mut resized = false;
+    let mut typed = 0;
     let outcome = loop {
         match batch.step(queue, entry, &|| false) {
             Ok(Step::Continue) => {}
-            Ok(Step::Echo(text)) => write(&text),
-            // A console also sends size records that change nothing, or only its height.
-            Ok(Step::Resized) => {
-                if cursor().ok().map(|now| now.width) != width {
+            Ok(Step::Echo(text)) => {
+                let before = std::mem::replace(&mut typed, entry.typed());
+                let now = if std::mem::take(&mut resized) {
+                    cursor().ok().map(|now| Cursor {
+                        width: now.width,
+                        ..at.unwrap_or(now)
+                    })
+                } else {
+                    at
+                };
+                if fits_as_before(at, now, before.max(typed)) {
+                    if let Some(now) = now {
+                        entry.show_up_to(now.room());
+                    }
+                    at = now;
+                    write(&text);
+                } else {
                     write("\r\n");
-                    width = begin_line(entry, line, write, cursor);
+                    at = begin_line(entry, line, write, cursor);
                 }
             }
+            Ok(Step::Resized) => resized = true,
             Ok(Step::Done(outcome)) => break Ok(outcome),
             Err(e) => break Err(e),
         }
@@ -145,19 +171,29 @@ fn read_password(
     outcome
 }
 
-/// Write `line` and the stars of what `entry` holds, as many as the line has room for. Returns the width that room was
-/// measured in; `None` if the console did not say, which the person is told before the line they type on.
+/// Whether a line begun at `at` shows the stars of `typed` characters the same way when the cursor's line is `now`
+/// (`None`: the console does not say).
+fn fits_as_before(at: Option<Cursor>, now: Option<Cursor>, typed: usize) -> bool {
+    match (at, now) {
+        (Some(at), Some(now)) => at.width == now.width || typed <= at.room().min(now.room()),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Write `line` and the stars of what `entry` holds, as many as the line has room for. Returns where the stars begin;
+/// `None` if the console did not say, which the person is told before the line they type on.
 fn begin_line(
     entry: &mut PasswordEntry,
     line: &str,
     write: &mut dyn FnMut(&str),
     cursor: &mut dyn FnMut() -> windows::core::Result<Cursor>,
-) -> Option<i16> {
+) -> Option<Cursor> {
     write(line);
     match cursor() {
-        Ok(Cursor { width, column }) => {
-            write(&entry.show_up_to(room_after(width, column)));
-            Some(width)
+        Ok(at) => {
+            write(&entry.show_up_to(at.room()));
+            Some(at)
         }
         Err(e) => {
             tracing::warn!("the console did not say how wide it is, so the password shows no stars: {e}");

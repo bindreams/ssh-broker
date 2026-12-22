@@ -40,7 +40,8 @@ pub fn room_after(width: i16, column: i16) -> usize {
 #[derive(Debug)]
 pub enum Step {
     Continue,
-    /// Write this to the console: a star per character typed, or the erase of the stars removed.
+    /// A character was typed or erased. Write this to the console: a star per character typed, or the erase of the
+    /// stars removed; nothing for characters past those shown.
     Echo(String),
     /// The console may have another width now, and the line another room for stars.
     Resized,
@@ -77,15 +78,20 @@ impl PasswordEntry {
         STAR.repeat(self.stars())
     }
 
+    /// How many characters are typed.
+    pub fn typed(&self) -> usize {
+        self.text.scalars()
+    }
+
     fn stars(&self) -> usize {
-        self.text.scalars().min(self.echo_limit)
+        self.typed().min(self.echo_limit)
     }
 
     /// Apply one key event. A submit moves the text out; a cancel wipes it. Either leaves the
     /// entry empty and usable. A character or Backspace acts `repeat_count` times (the console
     /// merges a repeated key-down into one record); Enter and Ctrl+C or Ctrl+D act once.
     pub fn key(&mut self, k: &KeyEvent) -> Step {
-        let before = self.stars();
+        let (typed, before) = (self.typed(), self.stars());
         match k.line_key() {
             LineKey::Text { unit, count } => {
                 for _ in 0..count {
@@ -113,6 +119,7 @@ impl PasswordEntry {
         match after.cmp(&before) {
             std::cmp::Ordering::Greater => Step::Echo(STAR.repeat(after - before)),
             std::cmp::Ordering::Less => Step::Echo(ERASE.repeat(before - after)),
+            std::cmp::Ordering::Equal if self.typed() != typed => Step::Echo(String::new()),
             std::cmp::Ordering::Equal => Step::Continue,
         }
     }
