@@ -1,0 +1,208 @@
+//! The drive table of a logon session: the object directory in which `subst`, `net use` and `DefineDosDevice`
+//! keep the letters the session made, and which Windows searches first for every letter.
+
+use anyhow::Context;
+use windows::Wdk::Storage::FileSystem::{NtOpenDirectoryObject, NtOpenSymbolicLinkObject, NtQueryDirectoryObject};
+use windows::Wdk::System::SystemServices::{DIRECTORY_QUERY, DIRECTORY_TRAVERSE, SYMBOLIC_LINK_QUERY};
+use windows::Win32::Foundation::{
+    HANDLE, HLOCAL, LocalFree, NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_MORE_ENTRIES, STATUS_NO_MORE_ENTRIES,
+    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS, UNICODE_STRING,
+};
+use windows::Win32::Security::Authorization::{
+    EXPLICIT_ACCESS_W, GRANT_ACCESS, GetSecurityInfo, SE_KERNEL_OBJECT, SetEntriesInAclW, SetSecurityInfo,
+    TRUSTEE_IS_SID, TRUSTEE_W,
+};
+use windows::Win32::Security::{
+    ACE_FLAGS, ACL, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE, NO_INHERITANCE, OBJECT_INHERIT_ACE,
+    PSECURITY_DESCRIPTOR, TOKEN_STATISTICS, TokenStatistics,
+};
+use windows::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC};
+use windows::core::PWSTR;
+
+use super::{LocalSd, Sid, status_error, with_attributes};
+use crate::winutil::{OwnedHandle, token_information};
+
+const READ_TABLE: u32 = DIRECTORY_QUERY | DIRECTORY_TRAVERSE | READ_CONTROL.0;
+const READ_NAME: u32 = SYMBOLIC_LINK_QUERY | READ_CONTROL.0;
+const CHANGE_DACL: u32 = READ_CONTROL.0 | WRITE_DAC.0;
+
+/// Let the user of `token` read the drive table of the token's logon session: the table, the names in it now
+/// and the names made later. The token of an elevated process is the one that may do this.
+///
+/// The table of an elevated logon admits `Administrators`, SYSTEM and whoever made a name. An unelevated token
+/// made from it has none of these, and then every lookup of a letter is refused, `C:` too, because the table is
+/// searched before the machine's. Making and removing names stays refused: elevated programs of the logon use
+/// the same table, and an unelevated one must not decide what a letter means to them.
+///
+/// Granting again changes nothing, so sessions that start together may each do it.
+pub(crate) fn allow_reading_drives(token: HANDLE) -> anyhow::Result<()> {
+    let user = Sid::of_token(token)?;
+    let info = token_information(token, TokenStatistics).context("read the token's logon session")?;
+    // SAFETY: every bit pattern is a valid `TOKEN_STATISTICS`.
+    let logon = unsafe { info.header::<TOKEN_STATISTICS>() }?.AuthenticationId;
+    let path = format!(r"\Sessions\0\DosDevices\{:08x}-{:08x}", logon.HighPart, logon.LowPart);
+
+    let table = open(None, &utf16(&path), |handle, attributes| {
+        // SAFETY: a valid out-pointer and attributes that outlive the call.
+        unsafe { NtOpenDirectoryObject(handle, DIRECTORY_QUERY | CHANGE_DACL, attributes) }
+    })?
+    .with_context(|| format!("there is no drive table {path}"))?;
+    // The table first: a name made after this inherits the grant, and one made before it is in the list below.
+    grant(
+        table.0,
+        &user,
+        &[
+            (READ_TABLE, NO_INHERITANCE),
+            (READ_NAME, OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE),
+        ],
+    )
+    .with_context(|| format!("let the user read {path}"))?;
+
+    for name in names(table.0).with_context(|| format!("list {path}"))? {
+        let link = open(Some(table.0), &name, |handle, attributes| {
+            // SAFETY: as above.
+            unsafe { NtOpenSymbolicLinkObject(handle, CHANGE_DACL, attributes) }
+        });
+        let shown = String::from_utf16_lossy(&name);
+        // `None` is a name that was removed since it was listed.
+        if let Some(link) = link.with_context(|| format!("open the drive {shown}"))? {
+            grant(link.0, &user, &[(READ_NAME, NO_INHERITANCE)])
+                .with_context(|| format!("let the user read the drive {shown}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn utf16(text: &str) -> Vec<u16> {
+    text.encode_utf16().collect()
+}
+
+/// The object `call` opens at `name`; `None` when nothing is there.
+fn open(
+    root: Option<HANDLE>,
+    name: &[u16],
+    call: impl FnOnce(*mut HANDLE, *const windows::Wdk::Foundation::OBJECT_ATTRIBUTES) -> NTSTATUS,
+) -> anyhow::Result<Option<OwnedHandle>> {
+    let mut handle = HANDLE::default();
+    let status = with_attributes(root, name, None, |attributes| call(&mut handle, attributes))?;
+    if status == STATUS_OBJECT_NAME_NOT_FOUND {
+        return Ok(None);
+    }
+    if status.is_err() {
+        return Err(status_error(status)).context("open the object");
+    }
+    Ok(Some(OwnedHandle(handle)))
+}
+
+/// The names of the symbolic links in `directory`, which drive letters are.
+fn names(directory: HANDLE) -> anyhow::Result<Vec<Vec<u16>>> {
+    /// `OBJECT_DIRECTORY_INFORMATION`, which the `windows` crate does not have.
+    #[repr(C)]
+    struct Entry {
+        name: UNICODE_STRING,
+        kind: UNICODE_STRING,
+    }
+    /// # Safety
+    /// `text` points to `Length` readable bytes.
+    unsafe fn units(text: &UNICODE_STRING) -> Vec<u16> {
+        // SAFETY: the caller's.
+        unsafe { std::slice::from_raw_parts(text.Buffer.0, usize::from(text.Length) / 2) }.to_vec()
+    }
+
+    // One call that returns every name is a consistent list; one per call could skip a name when another is
+    // removed in between. So a buffer that was too small is replaced by a larger one, and the list read anew.
+    let mut buffer = vec![0u64; 0x1000];
+    loop {
+        // SAFETY: the length is the live buffer's, and `context` is a local.
+        let status = unsafe {
+            let mut context = 0u32;
+            NtQueryDirectoryObject(
+                directory,
+                Some(buffer.as_mut_ptr().cast()),
+                u32::try_from(buffer.len() * 8).context("the directory has too many names")?,
+                false,
+                true,
+                &mut context,
+                None,
+            )
+        };
+        match status {
+            STATUS_NO_MORE_ENTRIES => return Ok(Vec::new()),
+            STATUS_MORE_ENTRIES | STATUS_BUFFER_TOO_SMALL => buffer = vec![0u64; buffer.len() * 2],
+            STATUS_SUCCESS => break,
+            other => return Err(status_error(other)).context("read the names of the directory"),
+        }
+    }
+    let link = utf16("SymbolicLink");
+    let mut found = Vec::new();
+    let mut entry = buffer.as_ptr().cast::<Entry>();
+    // SAFETY: a success wrote an array of entries that ends in a zeroed one, whose strings point into the buffer.
+    unsafe {
+        while !(*entry).name.Buffer.is_null() {
+            if units(&(*entry).kind) == link {
+                found.push(units(&(*entry).name));
+            }
+            entry = entry.add(1);
+        }
+    }
+    Ok(found)
+}
+
+/// Add `rights`, each with its inheritance, for `user` to the DACL of `object`, which needs [`CHANGE_DACL`].
+fn grant(object: HANDLE, user: &Sid, rights: &[(u32, ACE_FLAGS)]) -> anyhow::Result<()> {
+    let entries: Vec<EXPLICIT_ACCESS_W> = rights
+        .iter()
+        .map(|&(access, inheritance)| EXPLICIT_ACCESS_W {
+            grfAccessPermissions: access,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: inheritance,
+            Trustee: TRUSTEE_W {
+                TrusteeForm: TRUSTEE_IS_SID,
+                ptstrName: PWSTR(user.as_psid().0.cast()),
+                ..Default::default()
+            },
+        })
+        .collect();
+    let mut old: *mut ACL = std::ptr::null_mut();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: a valid handle and out-pointers; `LocalSd` frees the descriptor, which `old` points into.
+    unsafe {
+        GetSecurityInfo(
+            object,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut old),
+            None,
+            Some(&mut descriptor),
+        )
+    }
+    .ok()
+    .context("read the access list")?;
+    let _descriptor = LocalSd(descriptor);
+    // No list admits everyone, and a list made from none would admit only the user.
+    if old.is_null() {
+        return Ok(());
+    }
+    let mut new: *mut ACL = std::ptr::null_mut();
+    // SAFETY: the entries' SID and `old` outlive the call; the new list is freed below.
+    unsafe { SetEntriesInAclW(Some(&entries), Some(old), &mut new) }
+        .ok()
+        .context("make the access list")?;
+    // SAFETY: a valid handle and the list just made.
+    let set = unsafe {
+        SetSecurityInfo(
+            object,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(new),
+            None,
+        )
+    };
+    // SAFETY: the allocation of the call above, freed once.
+    let _ = unsafe { LocalFree(Some(HLOCAL(new.cast()))) };
+    set.ok().context("write the access list")
+}
