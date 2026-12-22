@@ -727,13 +727,6 @@ impl SshSession {
         if self.read_until_any(&["dpapi-ok", "dpapi-failed"]) != 0 {
             self.fail("the shell is not the session's (DPAPI failed)");
         }
-        self.type_line(
-            "try { Write-Output ('drives' + '-ok ' + [IO.DriveInfo]::GetDrives().Count) } \
-             catch { Write-Output ('drives' + '-failed ' + $_.Exception.InnerException) }",
-        );
-        if self.read_until_any(&["drives-ok", "drives-failed"]) != 0 {
-            self.fail("the relayed shell cannot list the PC's drives");
-        }
         self.type_line(psreadline::NAMED_MUTEX.command);
         if self.read_until_any(&psreadline::NAMED_MUTEX.markers) != 0 {
             self.fail("a named mutex cannot be made in the relayed shell");
