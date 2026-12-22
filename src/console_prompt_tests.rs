@@ -520,6 +520,20 @@ fn a_window_dragged_to_another_width_repaints_nothing_while_the_stars_fit() {
     assert_eq!(shown, format!("{PASSWORD_LINE}****\r\n"), "four fit in the last width");
 }
 
+/// A console reflows a wrapped line under a new width, so the stars after it move to another column.
+#[test]
+fn a_resize_begins_a_line_that_had_wrapped_anew_also_when_the_stars_fit() {
+    let mut records = typed("ab");
+    records.push(size_record());
+    records.extend(typed("c\r"));
+    let mut queue = FakeQueue::with(records);
+    let wrapped = Ok(Cursor { width: 15, column: 5 });
+    let cursors = vec![wrapped, after_the_line(30), after_the_line(30)];
+    let (outcome, shown) = read_on(&mut queue, cursors);
+    assert_eq!(submitted(outcome), "abc");
+    assert_eq!(shown, format!("{PASSWORD_LINE}**\r\n{PASSWORD_LINE}***\r\n"));
+}
+
 /// The character erased after a resize was still on the line, so it counts for whether the line fits.
 #[test]
 fn a_star_that_no_longer_fits_and_is_erased_begins_the_line_anew() {

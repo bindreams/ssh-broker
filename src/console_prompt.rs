@@ -151,7 +151,7 @@ fn read_password(
                 } else {
                     at
                 };
-                if fits_as_before(at, now, before.max(typed)) {
+                if fits_as_before(line, at, now, before.max(typed)) {
                     if let Some(now) = now {
                         entry.show_up_to(now.room());
                     }
@@ -171,11 +171,15 @@ fn read_password(
     outcome
 }
 
-/// Whether a line begun at `at` shows the stars of `typed` characters the same way when the cursor's line is `now`
-/// (`None`: the console does not say).
-fn fits_as_before(at: Option<Cursor>, now: Option<Cursor>, typed: usize) -> bool {
+/// Whether the stars of `typed` characters, which begin at `at` after `line`, are shown the same way when that place is
+/// `now` (`None`: the console does not say).
+///
+/// If `line` itself had wrapped, the console has put it, and the place after it, elsewhere under a new width. It had
+/// not if the stars begin at a column of at least its number of characters, which take at most two columns each.
+fn fits_as_before(line: &str, at: Option<Cursor>, now: Option<Cursor>, typed: usize) -> bool {
     match (at, now) {
-        (Some(at), Some(now)) => at.width == now.width || typed <= at.room().min(now.room()),
+        (Some(at), Some(now)) if at.width == now.width => true,
+        (Some(at), Some(now)) => at.column as usize >= line.chars().count() && typed <= at.room().min(now.room()),
         (None, None) => true,
         _ => false,
     }
