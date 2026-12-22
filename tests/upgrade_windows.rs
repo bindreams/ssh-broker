@@ -1,5 +1,6 @@
 //! `install` over a machine with background sessions: it ends them, restarts the auto-login ones, and
-//! leaves SSH sessions alone. Windows only; **Elevated (CI only)**.
+//! leaves SSH sessions alone. And `auto-login on` of the installed exe, typed at a console. Windows only;
+//! **Elevated (CI only)**.
 //!
 //! This installs into the machine's real install directory, registers the real tasks and writes
 //! sshd's DefaultShell and configuration files, so it takes the machine alone (`machine::exclusive()`) and
@@ -12,6 +13,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use ssh_broker::autologin::{self, PasswordSource, WindowsEnv};
+use ssh_broker::provision::session_task::{task_name, task_problem};
 use ssh_broker::provision::{self, taskscheduler};
 use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{
@@ -50,6 +52,7 @@ mod stand_in;
 use account_fixture::{Account, ServiceLogon};
 use agent_conn::{BackgroundAgent, local_account};
 use install::{Install, OPENSSH_KEY, reg};
+use sshd_rig::{ConsoleClient, assert_stars, password_line};
 use stand_in::Kit;
 
 /// How long a scheduled start may take before the test calls it failed; the start is an external event.
@@ -382,6 +385,54 @@ fn install_of_the_installed_build_leaves_a_running_auto_login_session_running() 
         scene.before,
         "the auto-login session was stopped or restarted by an install that replaced nothing\n{text}"
     );
+}
+
+/// Elevated (CI only). The command the login's prompt names, as an administrator types it: the installed exe on a
+/// console asks for the password on its line, shows a star per character, and registers a task that starts the
+/// account's session. `auto-login off` deletes the task. Here because `auto-login on` refuses an install directory
+/// that `install` did not make.
+#[test]
+fn install_then_auto_login_on_at_a_console_registers_the_task_and_off_deletes_it() {
+    let _machine = machine::exclusive();
+    let _install = Install::capture();
+    let output = run_install(Path::new(env!("CARGO_BIN_EXE_ssh-broker")));
+    assert!(
+        output.status.success(),
+        "the install failed:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let installed = provision::canonical_exe();
+    let account = Account::create("up4", true);
+    account.grant_batch_logon_right();
+    let _end = session_end::LogOutOnDrop::new(&installed, &account, ServiceLogon::TaskScheduler);
+    let _off = AutoLoginOff(local_account(&account));
+    let task = || taskscheduler::task_state(&task_name(&account.sid_text)).unwrap();
+
+    let mut on = Command::new(&installed);
+    on.args(["auto-login", "on", &account.name]);
+    let mut console = ConsoleClient::start(&on, 80, 25, String::new);
+    console.read_until(&password_line(&account));
+    console.type_line(&account.password);
+    console.read_until(&format!("auto-login is on for {}", account.name));
+    assert_stars(console.text().as_bytes(), &account, account.password.chars().count());
+    assert_eq!(console.finish(), 0);
+    let state = task().expect("the task is registered");
+    assert_eq!(
+        task_problem(&state, &installed.to_string_lossy(), &account.sid_text),
+        None
+    );
+    stand_in::wait_for_serving_marker_of_a_task(&account.socket_location(), TASK_START_BOUND);
+    session_end::log_out_running(&installed, &account, ServiceLogon::TaskScheduler);
+
+    let off = desktop::output(Command::new(&installed).args(["auto-login", "off", &account.name])).unwrap();
+    assert!(
+        off.status.success(),
+        "auto-login off failed:\n{}{}",
+        String::from_utf8_lossy(&off.stdout),
+        String::from_utf8_lossy(&off.stderr)
+    );
+    assert!(task().is_none(), "off deletes the task");
 }
 
 /// Set one of sshd's values under the real key (`Install` puts them back).

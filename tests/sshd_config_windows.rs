@@ -696,7 +696,7 @@ fn after_install_a_new_session_runs_ssh_broker_by_name() {
 
     // No agent runs for the account: the prompt starts one, after the PATH was written, so its sessions have it.
     let mut session = login.start();
-    session.log_in(&account.password);
+    session.log_in(&account);
     let found = type_where_ssh_broker_is(&mut session);
     assert!(
         found.eq_ignore_ascii_case(&canonical_exe().to_string_lossy()),
@@ -724,7 +724,7 @@ fn an_agent_that_install_did_not_restart_keeps_its_old_path_until_it_restarts() 
 
     // The agent starts with a PATH that lacks the directory.
     let mut first = login.start();
-    first.log_in(&account.password);
+    first.log_in(&account);
     assert_eq!(
         type_where_ssh_broker_is(&mut first),
         "",
@@ -746,7 +746,7 @@ fn an_agent_that_install_did_not_restart_keeps_its_old_path_until_it_restarts() 
     // Once the agent has ended, the next one starts with the PATH as it is.
     session_end::log_out_running(&canonical_exe(), &account, ServiceLogon::Sshd);
     let mut third = login.start();
-    third.log_in(&account.password);
+    third.log_in(&account);
     let found = type_where_ssh_broker_is(&mut third);
     assert!(
         found.eq_ignore_ascii_case(&canonical_exe().to_string_lossy()),
@@ -783,7 +783,7 @@ fn after_install_doctor_passes_through_a_session_the_password_prompt_started() {
     let login = Login::new(&kit, &account);
 
     let mut prompted = login.start();
-    prompted.log_in(&account.password);
+    prompted.log_in(&account);
 
     let mut doctor = login.command_asking("always");
     doctor
@@ -1199,7 +1199,7 @@ fn install_run_over_ssh_while_it_restarts_sshd_ends_with_its_exit_code_and_the_s
     );
 
     let mut session = SshSession::start(login.command_asking("always"), login.diagnostics());
-    session.log_in(&account.password);
+    session.log_in(&account);
     session.type_line(&format!(
         "& '{}' install; Write-Output ('install-exit' + '=' + $LASTEXITCODE + ';')",
         installed.display()
