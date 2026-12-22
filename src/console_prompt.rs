@@ -1,6 +1,6 @@
 //! console_prompt: the password prompt on the real console, and why the shim has no agent.
 //!
-//! The console is already in the raw mode the relay uses (`console_modes`), so nothing is echoed and
+//! The console is already in the raw mode the relay uses (`console_modes`), so the console echoes nothing and
 //! Ctrl+C arrives as a key. Records are peeked one batch at a time and fed to `PasswordEntry`
 //! (`batch`), except the last record of each peek, which is fed from the read that removes it (the
 //! console may have merged a repeat into it since); only the records fed are taken from the
@@ -11,8 +11,9 @@
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Console::{
-    GetConsoleMode, GetNumberOfConsoleInputEvents, GetStdHandle, INPUT_RECORD, PeekConsoleInputW, ReadConsoleInputW,
-    STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, WriteConsoleW,
+    CONSOLE_SCREEN_BUFFER_INFO, GetConsoleMode, GetConsoleScreenBufferInfo, GetNumberOfConsoleInputEvents,
+    GetStdHandle, INPUT_RECORD, PeekConsoleInputW, ReadConsoleInputW, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    WriteConsoleW,
 };
 
 use crate::consent_entry::{ConsentEntry, ConsentStep};
@@ -77,13 +78,53 @@ impl ConsolePrompt {
         let _ = write_console(self.modes.stdout, text);
     }
 
-    /// Block until one entry step finishes: a submitted password, an empty Enter, or a cancel. Of
-    /// the console's input only the records up to the finishing one are taken: the rest stays queued
-    /// for the next step or, once the prompt is over, for the relay.
+    /// Write `line` and block until what is typed after it is a submitted password, an empty Enter, or a
+    /// cancel, showing a star per character as far as the line has room. Of the console's input only the
+    /// records up to the finishing one are taken: the rest stays queued for the next read or, once the
+    /// prompt is over, for the relay.
     /// The error is the console input's failure (the SSH side is gone).
-    pub fn read_step(&mut self) -> Result<Step, windows::core::Error> {
-        let mut console = ConsoleInput(self.modes.stdin);
-        self.batch.step(&mut console, &mut self.entry, &|| false)
+    pub fn read_password(&mut self, line: &str) -> Result<Step, windows::core::Error> {
+        self.write_text(line);
+        self.entry.show_up_to(room_on_the_line(self.modes.stdout));
+        let output = self.modes.stdout;
+        read_password(
+            &mut self.batch,
+            &mut ConsoleInput(self.modes.stdin),
+            &mut self.entry,
+            &mut |text| {
+                let _ = write_console(output, text);
+            },
+        )
+    }
+}
+
+/// How many characters fit after the cursor without wrapping; none if the console does not say.
+fn room_on_the_line(output: HANDLE) -> usize {
+    let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
+    // SAFETY: `info` is valid for the call; the handle is the console's output.
+    if let Err(e) = unsafe { GetConsoleScreenBufferInfo(output, &mut info) } {
+        tracing::warn!("the console did not say how wide it is, so the password shows no stars: {e}");
+        return 0;
+    }
+    // The last column stays free: a character in it can already move the cursor to the next line.
+    usize::try_from(info.dwSize.X - info.dwCursorPosition.X - 1).unwrap_or(0)
+}
+
+/// Feed `entry` from `queue` and `write` its echo until a step other than the echo finishes, then end the line.
+fn read_password(
+    batch: &mut Batch,
+    queue: &mut impl InputQueue,
+    entry: &mut PasswordEntry,
+    write: &mut dyn FnMut(&str),
+) -> windows::core::Result<Step> {
+    loop {
+        match batch.step(queue, entry, &|| false)? {
+            Step::Echo(text) => write(&text),
+            step => {
+                write("\r\n");
+                return Ok(step);
+            }
+        }
     }
 }
 

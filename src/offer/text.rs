@@ -13,13 +13,26 @@ pub const SESSION_ENDS_WITH_CONNECTION_LINE: &str = "ssh-broker: this connection
 /// Shown when the session just started lives in a job that may close with the connection.
 pub const SESSION_MAY_END_WITH_CONNECTION_LINE: &str = "ssh-broker: this connection may not let the Windows session outlive it; if so, the session ends when you disconnect.\r\n";
 
-/// The prompt: the owner's sentence, then the sentence that names the way out.
-pub fn prompt(user: &str) -> String {
+/// What a login that is asked for the password reads first: why, the ways out, and the command after which the
+/// session starts with the PC. [`password_line`] follows it.
+pub fn prompt(user: &str, exe: &str) -> String {
+    let account = if user.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
+        user.to_owned()
+    } else {
+        format!("\"{user}\"")
+    };
     format!(
-        "ssh-broker: {user} has no Windows session on this PC. Enter your Windows password to start one. \
-         (The password goes to Windows to sign you in; ssh-broker does not store it.) \
-         Press Ctrl+C for a plain shell.\r\n"
+        "ssh-broker: {user} has no Windows session on this PC. Enter your Windows password to start one.\r\n\
+         The password goes to Windows to sign you in; ssh-broker does not store it. \
+         Press Ctrl+C for a plain shell.\r\n\
+         To have the session start with the PC and not be asked, run this once in an elevated prompt:\r\n    \
+         {exe} auto-login on {account}\r\n"
     )
+}
+
+/// The start of the line the password of `user` is typed on.
+pub fn password_line(user: &str) -> String {
+    format!("Password for {user}: ")
 }
 
 /// Enter on an empty line.

@@ -63,8 +63,9 @@ pub enum StartFailure {
 pub trait OfferIo {
     /// Write to the terminal. Line ends are CRLF.
     fn write(&mut self, text: &str);
-    /// Block until one entry step finishes.
-    fn read_password(&mut self) -> Result<Step, Disconnected>;
+    /// Write `line` and read what is typed after it, as stars, until a password, an empty Enter or a cancel ends it.
+    /// The line is ended then.
+    fn read_password(&mut self, line: &str) -> Result<Step, Disconnected>;
     /// Sign the user on with `password` and start the background session. Returns once the
     /// logon call has; waiting for the agent to serve is the caller's.
     fn start_session(&mut self, password: &Password) -> Result<(), StartFailure>;
@@ -80,8 +81,16 @@ pub enum Offered {
     Gone,
 }
 
-/// Run the offer for `user`. One password attempt per call.
-pub fn offer(kind: SessionKind, account: AccountKind, absence: Absence, user: &str, io: &mut dyn OfferIo) -> Offered {
+/// Run the offer for `user`. One password attempt per call. `exe` is the installed exe's full path, for the command
+/// the notice names.
+pub fn offer(
+    kind: SessionKind,
+    account: AccountKind,
+    absence: Absence,
+    user: &str,
+    exe: &str,
+    io: &mut dyn OfferIo,
+) -> Offered {
     if kind == SessionKind::ExecOrNoTerminal || absence == Absence::Other {
         return Offered::Plain;
     }
@@ -90,11 +99,12 @@ pub fn offer(kind: SessionKind, account: AccountKind, absence: Absence, user: &s
         io.write(text::COST_LINE);
         return Offered::Plain;
     }
-    io.write(&text::prompt(user));
+    io.write(&text::prompt(user, exe));
+    let line = text::password_line(user);
     loop {
-        match io.read_password() {
+        match io.read_password(&line) {
             Err(Disconnected) => return Offered::Gone,
-            Ok(Step::Continue) => {}
+            Ok(Step::Continue | Step::Echo(_)) => {}
             Ok(Step::Empty) => io.write(text::EMPTY_PASSWORD_LINE),
             Ok(Step::Cancel) => {
                 io.write(text::COST_LINE);

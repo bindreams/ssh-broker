@@ -6,6 +6,7 @@ use crate::vtinput::KeyEvent;
 use std::collections::VecDeque;
 
 const SENTINEL: &str = "hunter2-sentinel";
+const EXE: &str = r"C:\ProgramData\ssh-broker\ssh-broker.exe";
 
 fn password(text: &str) -> Password {
     let mut entry = PasswordEntry::new();
@@ -57,8 +58,10 @@ impl OfferIo for Fake {
         self.written.push_str(text);
     }
 
-    fn read_password(&mut self) -> Result<Step, Disconnected> {
+    fn read_password(&mut self, line: &str) -> Result<Step, Disconnected> {
         self.reads += 1;
+        self.written.push_str(line);
+        self.written.push_str("\r\n");
         self.steps
             .pop_front()
             .expect("the offer read more steps than the test gave")
@@ -71,7 +74,7 @@ impl OfferIo for Fake {
 }
 
 fn run(kind: SessionKind, account: AccountKind, absence: Absence, user: &str, io: &mut Fake) -> Offered {
-    offer(kind, account, absence, user, io)
+    offer(kind, account, absence, user, EXE, io)
 }
 
 fn run_pty(io: &mut Fake) -> Offered {
@@ -143,14 +146,17 @@ fn not_local_account_skips_the_prompt() {
 }
 
 #[test]
-fn the_prompt_is_the_owners_sentence_then_the_ctrl_c_sentence() {
+fn the_prompt_says_why_the_ways_out_and_ends_with_the_password_line() {
     let mut io = Fake::with_steps(vec![Ok(Step::Cancel)]);
     run_pty(&mut io);
     assert!(
         io.written.starts_with(
-            "ssh-broker: alice has no Windows session on this PC. Enter your Windows password to start one. \
-             (The password goes to Windows to sign you in; ssh-broker does not store it.) \
-             Press Ctrl+C for a plain shell.\r\n"
+            "ssh-broker: alice has no Windows session on this PC. Enter your Windows password to start one.\r\n\
+             The password goes to Windows to sign you in; ssh-broker does not store it. \
+             Press Ctrl+C for a plain shell.\r\n\
+             To have the session start with the PC and not be asked, run this once in an elevated prompt:\r\n    \
+             C:\\ProgramData\\ssh-broker\\ssh-broker.exe auto-login on alice\r\n\
+             Password for alice: "
         ),
         "{:?}",
         io.written
@@ -158,10 +164,29 @@ fn the_prompt_is_the_owners_sentence_then_the_ctrl_c_sentence() {
 }
 
 #[test]
+fn a_name_with_a_space_is_quoted_in_the_command_and_not_in_the_password_line() {
+    let mut io = Fake::with_steps(vec![Ok(Step::Cancel)]);
+    run(
+        SessionKind::Pty,
+        AccountKind::Local,
+        Absence::NoAgent,
+        "Zoë Müller",
+        &mut io,
+    );
+    assert!(
+        io.written.contains("auto-login on \"Zoë Müller\"\r\n"),
+        "{}",
+        io.written
+    );
+    assert!(io.written.contains("\r\nPassword for Zoë Müller: "), "{}", io.written);
+}
+
+#[test]
 fn empty_enter_reprompts_and_never_means_plain() {
     let mut io = Fake::with_steps(vec![Ok(Step::Empty), Ok(Step::Cancel)]);
     let out = run_pty(&mut io);
     assert_eq!(io.reads, 2);
+    assert_eq!(io.written.matches("Password for alice: ").count(), 2, "{}", io.written);
     assert_eq!(out, Offered::Plain);
     assert!(
         io.written

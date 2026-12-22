@@ -423,3 +423,23 @@ fn a_console_that_cannot_be_read_or_written_is_not_asked() {
     );
     assert!(outcome.is_err());
 }
+
+// The password line -----
+
+#[test]
+fn the_password_line_shows_stars_ends_at_enter_and_leaves_what_follows_queued() {
+    let mut queue = fake_queue::FakeQueue::with(fake_queue::typed("pw\rdir\r"));
+    let mut entry = PasswordEntry::new();
+    entry.show_up_to(10);
+    let mut shown = String::new();
+    let step = read_password(&mut Batch::new(), &mut queue, &mut entry, &mut |text| {
+        shown.push_str(text)
+    })
+    .unwrap();
+    let Step::Submit(password) = step else {
+        panic!("expected a password, got {step:?}");
+    };
+    assert_eq!(password.as_wide(), "pw".encode_utf16().collect::<Vec<_>>());
+    assert_eq!(shown, "**\r\n");
+    assert_eq!(queue.left(), "dir\r");
+}

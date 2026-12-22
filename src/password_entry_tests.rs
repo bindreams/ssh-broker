@@ -188,3 +188,74 @@ fn debug_output_contains_no_password_text() {
     let shown = format!("{p:?} {shown_entry}");
     assert!(!shown.contains("hunter2"), "{shown}");
 }
+
+// The echo -----
+
+/// What the console shows for `keys`, given to `entry` in turn.
+fn shown(entry: &mut PasswordEntry, keys: &[KeyEvent]) -> Vec<String> {
+    keys.iter()
+        .map(|k| match entry.key(k) {
+            Step::Echo(text) => text,
+            Step::Continue => String::new(),
+            other => panic!("the entry finished: {other:?}"),
+        })
+        .collect()
+}
+
+fn backspace(count: u16) -> KeyEvent {
+    KeyEvent {
+        repeat_count: count,
+        ..event(VK_BACK, 0x08, true, 0)
+    }
+}
+
+fn echoing(limit: usize) -> PasswordEntry {
+    let mut e = PasswordEntry::new();
+    e.show_up_to(limit);
+    e
+}
+
+#[test]
+fn a_character_shows_a_star_and_backspace_erases_it() {
+    let mut e = echoing(10);
+    let keys = [typed(0x61), typed(0x62), backspace(1), backspace(1), backspace(1)];
+    assert_eq!(shown(&mut e, &keys), ["*", "*", "\x08 \x08", "\x08 \x08", ""]);
+}
+
+#[test]
+fn a_repeated_key_shows_and_erases_as_many_stars_as_it_repeats() {
+    let mut e = echoing(10);
+    let held = KeyEvent {
+        repeat_count: 3,
+        ..typed(0x61)
+    };
+    assert_eq!(
+        shown(&mut e, &[held, backspace(9)]),
+        ["***", "\x08 \x08".repeat(3).as_str()]
+    );
+}
+
+#[test]
+fn a_surrogate_pair_is_one_star() {
+    let mut e = echoing(10);
+    assert_eq!(
+        shown(&mut e, &[typed(0xD83D), typed(0xDE00), backspace(1)]),
+        ["*", "", "\x08 \x08"]
+    );
+}
+
+#[test]
+fn past_the_limit_nothing_is_shown_and_the_password_is_whole() {
+    let mut e = echoing(2);
+    let keys = [
+        typed(0x61),
+        typed(0x62),
+        typed(0x63),
+        backspace(1),
+        backspace(1),
+        typed(0x64),
+        typed(0x65),
+    ];
+    assert_eq!(shown(&mut e, &keys), ["*", "*", "", "", "\x08 \x08", "*", ""]);
+    assert_eq!(submitted(e.key(&enter())).as_wide(), [0x61, 0x64, 0x65]);
+}

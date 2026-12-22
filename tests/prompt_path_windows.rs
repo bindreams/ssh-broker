@@ -48,9 +48,9 @@ use agent_conn::AgentConn;
 use pty_client::PtyRun;
 use stand_in::{Kit, RealAgent};
 
-/// What the prompt says first (the owner's sentence).
+/// The end of the first line the prompt says.
 const PROMPT: &str = "Enter your Windows password to start one.";
-/// The second sentence of the prompt.
+/// The end of the prompt's second line.
 const WAY_OUT: &str = "Press Ctrl+C for a plain shell.";
 /// The start of the line that states the cost of the plain shell.
 const COST: &str = "starting a plain shell, without DPAPI";
@@ -349,8 +349,8 @@ fn log_in_expecting_plain(run: &mut PtyRun, password: &str) {
     shell_up(run);
 }
 
-/// Elevated (CI only). The sentinel password is typed through the console; nothing the console
-/// shows, in any case or as UTF-16, contains it.
+/// Elevated (CI only). The sentinel password is typed through the console, which shows a star per character;
+/// nothing the console shows, in any case or as UTF-16, contains it.
 #[test]
 fn typed_password_is_never_echoed() {
     let _machine = machine::shared();
@@ -358,7 +358,10 @@ fn typed_password_is_never_echoed() {
     let secret = "Sentinel-7q2x!Aa";
     let account = Account::create_named(&format!("sb ec{:x}", std::process::id()), secret, true);
     let mut run = start_run(&kit, &account);
-    log_in(&mut run, secret);
+    run.read_until(PROMPT);
+    run.type_line(secret);
+    run.read_until(&"*".repeat(secret.len()));
+    expect_session(&mut run);
     say(&mut run, "session-up");
     leave(&mut run);
 

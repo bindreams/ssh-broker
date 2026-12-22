@@ -1,8 +1,9 @@
 //! The state machine behind the password prompt: console key events in, one finished step out.
 //!
 //! Pure and host-testable. The console reader (`console_prompt`) feeds it key records; nothing here
-//! echoes, logs or formats the text.
+//! logs or formats the text, and the echo is a star per character.
 
+use crate::consent_entry::ERASE;
 use crate::secret::SecretUnits;
 use crate::vtinput::{KeyEntry, KeyEvent, LineKey};
 
@@ -27,10 +28,14 @@ impl std::fmt::Debug for Password {
     }
 }
 
+const STAR: &str = "*";
+
 /// What one key event did.
 #[derive(Debug)]
 pub enum Step {
     Continue,
+    /// Write this to the console: a star per character typed, or the erase of the stars removed.
+    Echo(String),
     Submit(Password),
     /// Enter with nothing typed.
     Empty,
@@ -40,17 +45,35 @@ pub enum Step {
 #[derive(Debug, Default)]
 pub struct PasswordEntry {
     text: SecretUnits,
+    /// How many stars are shown at most.
+    echo_limit: usize,
 }
 
 impl PasswordEntry {
+    /// An entry that shows nothing until [`PasswordEntry::show_up_to`] says how much there is room for.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Show a star for each of the first `limit` characters. What is typed past them is part of the password and is
+    /// not shown: a line that wraps cannot be erased in every terminal. Call it while the entry is empty.
+    pub fn show_up_to(&mut self, limit: usize) {
+        debug_assert!(
+            self.text.as_units().is_empty(),
+            "the stars shown would not match the text"
+        );
+        self.echo_limit = limit;
+    }
+
+    fn stars(&self) -> usize {
+        self.text.scalars().min(self.echo_limit)
     }
 
     /// Apply one key event. `Submit` moves the text out; `Cancel` wipes it. Either leaves the
     /// entry empty and usable. A character or Backspace acts `repeat_count` times (the console
     /// merges a repeated key-down into one record); Enter and Ctrl+C or Ctrl+D act once.
     pub fn key(&mut self, k: &KeyEvent) -> Step {
+        let before = self.stars();
         match k.line_key() {
             LineKey::Text { unit, count } => {
                 for _ in 0..count {
@@ -74,7 +97,12 @@ impl PasswordEntry {
             }
             LineKey::Other => {}
         }
-        Step::Continue
+        let after = self.stars();
+        match after.cmp(&before) {
+            std::cmp::Ordering::Greater => Step::Echo(STAR.repeat(after - before)),
+            std::cmp::Ordering::Less => Step::Echo(ERASE.repeat(before - after)),
+            std::cmp::Ordering::Equal => Step::Continue,
+        }
     }
 
     /// The whole store, for tests.
