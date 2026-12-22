@@ -11,7 +11,7 @@ use crate::vtinput::{KeyEntry, KeyEvent, LineKey};
 /// What the console shows for a character it cannot be sure takes one cell, and for one that is not text.
 const SHOWN_INSTEAD: char = '?';
 /// Erases the character before the cursor.
-const ERASE: &str = "\x08 \x08";
+pub(crate) const ERASE: &str = "\x08 \x08";
 
 /// What one key event did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,6 +159,10 @@ impl KeyEntry for ConsentEntry {
 
     fn stopped() -> ConsentStep {
         ConsentStep::Stopped
+    }
+
+    fn resized() -> ConsentStep {
+        ConsentStep::Continue
     }
 }
 

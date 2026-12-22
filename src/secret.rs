@@ -35,6 +35,11 @@ impl SecretUnits {
         self.len += 1;
     }
 
+    /// How many times [`SecretUnits::pop_scalar`] removes something: a surrogate pair counts once.
+    pub fn scalars(&self) -> usize {
+        char::decode_utf16(self.as_units().iter().copied()).count()
+    }
+
     /// Remove the last scalar value: two units for a surrogate pair, one otherwise, nothing when
     /// empty. The removed units are zeroed.
     pub fn pop_scalar(&mut self) {

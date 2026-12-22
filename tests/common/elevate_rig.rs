@@ -44,7 +44,7 @@ impl<'a> Started<'a> {
         set_default_shell_under(OPENSSH_KEY, &kit.exe.to_string_lossy(), &no_shell_to_carry())
             .expect("set the shim as DefaultShell");
         let mut first = login.start();
-        first.log_in(&account.password);
+        first.log_in(account);
         Started {
             kit,
             account,

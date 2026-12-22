@@ -1,7 +1,7 @@
 //! Unit tests for `batch` (pure; the console queue is a fake).
 use super::*;
 use crate::console_prompt::fake_queue::{FakeQueue, characters, focus_record, key, typed};
-use crate::password_entry::{PasswordEntry, Step};
+use crate::password_entry::{PasswordEntry, ReadOutcome, Step};
 
 fn is_zeroed(records: &[INPUT_RECORD]) -> bool {
     // SAFETY: `INPUT_RECORD` is plain data.
@@ -11,8 +11,18 @@ fn is_zeroed(records: &[INPUT_RECORD]) -> bool {
 
 fn submitted(step: Step) -> String {
     match step {
-        Step::Submit(password) => String::from_utf16(password.as_wide()).unwrap(),
+        Step::Done(ReadOutcome::Submit(password)) => String::from_utf16(password.as_wide()).unwrap(),
         other => panic!("expected a submitted password, got {other:?}"),
+    }
+}
+
+/// Step until the read of a password ends. The entry has no room for stars, so no step before that shows any.
+fn finish(batch: &mut Batch, queue: &mut FakeQueue, entry: &mut PasswordEntry) -> Step {
+    loop {
+        match batch.step(queue, entry, &|| false).unwrap() {
+            Step::Echo(text) => assert_eq!(text, ""),
+            step => return step,
+        }
     }
 }
 
@@ -24,14 +34,11 @@ fn a_password_after_an_empty_enter_in_one_batch_is_not_lost() {
     let mut batch = Batch::new();
     let mut entry = PasswordEntry::new();
     assert!(matches!(
-        batch.step(&mut queue, &mut entry, &|| false).unwrap(),
-        Step::Empty
+        finish(&mut batch, &mut queue, &mut entry),
+        Step::Done(ReadOutcome::Empty)
     ));
     assert_eq!(queue.left(), "Secret1\r");
-    assert_eq!(
-        submitted(batch.step(&mut queue, &mut entry, &|| false).unwrap()),
-        "Secret1"
-    );
+    assert_eq!(submitted(finish(&mut batch, &mut queue, &mut entry)), "Secret1");
     assert_eq!(queue.left(), "");
 }
 
@@ -41,7 +48,7 @@ fn type_ahead_after_the_password_stays_queued() {
     let mut queue = FakeQueue::with(typed("pw\rls\r"));
     let mut batch = Batch::new();
     let mut entry = PasswordEntry::new();
-    assert_eq!(submitted(batch.step(&mut queue, &mut entry, &|| false).unwrap()), "pw");
+    assert_eq!(submitted(finish(&mut batch, &mut queue, &mut entry)), "pw");
     assert_eq!(queue.left(), "ls\r");
     assert_eq!(queue.removed, 3, "only the records fed to the entry are taken");
 }
@@ -53,7 +60,7 @@ fn type_ahead_longer_than_a_batch_stays_queued_in_order() {
     let mut queue = FakeQueue::with(typed(&format!("pw\r{command}")));
     let mut batch = Batch::new();
     let mut entry = PasswordEntry::new();
-    assert_eq!(submitted(batch.step(&mut queue, &mut entry, &|| false).unwrap()), "pw");
+    assert_eq!(submitted(finish(&mut batch, &mut queue, &mut entry)), "pw");
     assert_eq!(queue.left(), command);
 }
 
@@ -64,7 +71,7 @@ fn input_that_arrives_after_the_finishing_key_follows_the_type_ahead() {
     let mut queue = FakeQueue::with(typed("pw\rls\r"));
     let mut batch = Batch::new();
     let mut entry = PasswordEntry::new();
-    assert_eq!(submitted(batch.step(&mut queue, &mut entry, &|| false).unwrap()), "pw");
+    assert_eq!(submitted(finish(&mut batch, &mut queue, &mut entry)), "pw");
     queue.type_more(typed("pwd\r"));
     assert_eq!(queue.left(), "ls\rpwd\r");
 }
@@ -78,8 +85,8 @@ fn type_ahead_after_a_cancel_stays_queued() {
     let mut batch = Batch::new();
     let mut entry = PasswordEntry::new();
     assert!(matches!(
-        batch.step(&mut queue, &mut entry, &|| false).unwrap(),
-        Step::Cancel
+        finish(&mut batch, &mut queue, &mut entry),
+        Step::Done(ReadOutcome::Cancel)
     ));
     assert_eq!(queue.left(), "b");
 }
@@ -92,7 +99,7 @@ fn records_that_are_not_keys_stay_queued() {
     let mut queue = FakeQueue::with(records);
     let mut batch = Batch::new();
     let mut entry = PasswordEntry::new();
-    submitted(batch.step(&mut queue, &mut entry, &|| false).unwrap());
+    submitted(finish(&mut batch, &mut queue, &mut entry));
     let types: Vec<u16> = queue.queue.iter().map(|r| r.EventType).collect();
     assert_eq!(types, vec![focus_record().EventType]);
 }
@@ -104,10 +111,7 @@ fn a_password_longer_than_a_batch_is_one_password() {
     let mut queue = FakeQueue::with(typed(&format!("{password}\r")));
     let mut batch = Batch::new();
     let mut entry = PasswordEntry::new();
-    assert_eq!(
-        submitted(batch.step(&mut queue, &mut entry, &|| false).unwrap()),
-        password
-    );
+    assert_eq!(submitted(finish(&mut batch, &mut queue, &mut entry)), password);
     assert_eq!(queue.removed, password.len() + 1);
     assert_eq!(queue.left(), "");
 }
@@ -120,7 +124,7 @@ fn a_step_that_finds_the_queue_empty_waits_and_takes_only_what_it_feeds() {
     queue.arrivals.push_back(typed("pw\rls"));
     let mut batch = Batch::new();
     let mut entry = PasswordEntry::new();
-    assert_eq!(submitted(batch.step(&mut queue, &mut entry, &|| false).unwrap()), "pw");
+    assert_eq!(submitted(finish(&mut batch, &mut queue, &mut entry)), "pw");
     assert_eq!(queue.left(), "ls");
 }
 
@@ -131,7 +135,7 @@ fn the_buffer_is_overwritten_when_a_step_returns() {
     let mut queue = FakeQueue::with(typed("pw\rls\r"));
     let mut batch = Batch::new();
     let mut entry = PasswordEntry::new();
-    submitted(batch.step(&mut queue, &mut entry, &|| false).unwrap());
+    submitted(finish(&mut batch, &mut queue, &mut entry));
     assert!(is_zeroed(&batch.records), "a record kept its content");
 }
 
@@ -166,10 +170,7 @@ fn a_key_the_console_repeats_into_the_last_peeked_record_is_typed_every_time() {
     queue.arrivals.push_back(typed("\r"));
     let mut batch = Batch::new();
     let mut entry = PasswordEntry::new();
-    assert_eq!(
-        submitted(batch.step(&mut queue, &mut entry, &|| false).unwrap()),
-        "abbb"
-    );
+    assert_eq!(submitted(finish(&mut batch, &mut queue, &mut entry)), "abbb");
     assert_eq!(queue.left(), "");
 }
 
@@ -182,7 +183,7 @@ fn a_repeat_merged_into_the_finishing_enter_submits_once() {
     queue.merge_into_tail_after_peek = Some(4);
     let mut batch = Batch::new();
     let mut entry = PasswordEntry::new();
-    assert_eq!(submitted(batch.step(&mut queue, &mut entry, &|| false).unwrap()), "pw");
+    assert_eq!(submitted(finish(&mut batch, &mut queue, &mut entry)), "pw");
     assert_eq!(queue.removed, 3);
     assert_eq!(queue.left(), "");
     assert!(entry.backing().iter().all(|unit| *unit == 0), "the entry kept text");
@@ -199,7 +200,7 @@ fn a_backspace_the_console_repeats_into_the_last_peeked_record_deletes_every_tim
     queue.arrivals.push_back(typed("\r"));
     let mut batch = Batch::new();
     let mut entry = PasswordEntry::new();
-    assert_eq!(submitted(batch.step(&mut queue, &mut entry, &|| false).unwrap()), "a");
+    assert_eq!(submitted(finish(&mut batch, &mut queue, &mut entry)), "a");
     assert_eq!(queue.left(), "");
 }
 

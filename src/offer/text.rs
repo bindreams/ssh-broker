@@ -13,13 +13,48 @@ pub const SESSION_ENDS_WITH_CONNECTION_LINE: &str = "ssh-broker: this connection
 /// Shown when the session just started lives in a job that may close with the connection.
 pub const SESSION_MAY_END_WITH_CONNECTION_LINE: &str = "ssh-broker: this connection may not let the Windows session outlive it; if so, the session ends when you disconnect.\r\n";
 
-/// The prompt: the owner's sentence, then the sentence that names the way out.
-pub fn prompt(user: &str) -> String {
+/// What a login that is asked for the password reads first: why, the ways out, and the command after which the
+/// session starts with the PC. [`password_line`] follows it.
+pub fn prompt(user: &str, exe: &str) -> String {
+    // Windows PowerShell 5.1 splits a bare argument that starts with `-` at a dot.
+    let bare = user.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && user.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    let account = if bare {
+        user.to_owned()
+    } else {
+        // PowerShell expands nothing in single quotes; it takes the typographic ones for them too.
+        let doubled: String = user
+            .chars()
+            .flat_map(|c| {
+                std::iter::repeat_n(
+                    c,
+                    if "'\u{2018}\u{2019}\u{201A}\u{201B}".contains(c) {
+                        2
+                    } else {
+                        1
+                    },
+                )
+            })
+            .collect();
+        format!("'{doubled}'")
+    };
     format!(
-        "ssh-broker: {user} has no Windows session on this PC. Enter your Windows password to start one. \
-         (The password goes to Windows to sign you in; ssh-broker does not store it.) \
-         Press Ctrl+C for a plain shell.\r\n"
+        "ssh-broker: {user} has no Windows session on this PC. Enter your Windows password to start one.\r\n\
+         The password goes to Windows to sign you in; ssh-broker does not store it. \
+         Press Ctrl+C for a plain shell.\r\n\
+         To have the session start with the PC and not be asked, run this once in an elevated PowerShell:\r\n    \
+         {exe} auto-login on {account}\r\n"
     )
+}
+
+/// The start of the line the password of `user` is typed on.
+pub fn password_line(user: &str) -> String {
+    format!("Password for {user}: ")
+}
+
+/// What comes before the password line when the console does not say how wide it is; `reason` is Windows' own text.
+pub fn no_stars(reason: &str) -> String {
+    format!("ssh-broker: the characters you type will not show as stars: {reason}\r\n")
 }
 
 /// Enter on an empty line.

@@ -154,10 +154,14 @@ The limits of elevated sessions are in [Limits worth knowing](#limits-worth-know
 A user with no session on the PC (nobody logged in at the console or over RDP) has no interactive session to relay into. An interactive SSH login then asks for the Windows password:
 
 ```
-ssh-broker: <user> has no Windows session on this PC. Enter your Windows password to start one. (The password goes to Windows to sign you in; ssh-broker does not store it.) Press Ctrl+C for a plain shell.
+ssh-broker: <user> has no Windows session on this PC. Enter your Windows password to start one.
+The password goes to Windows to sign you in; ssh-broker does not store it. Press Ctrl+C for a plain shell.
+To have the session start with the PC and not be asked, run this once in an elevated PowerShell:
+    C:\ProgramData\ssh-broker\ssh-broker.exe auto-login on <user>
+Password for <user>:
 ```
 
-The password is not echoed, goes to Windows and nowhere else (`CreateProcessWithLogonW`; for an administrator `LogonUserW`, as a batch logon, which needs the account to hold "Log on as a batch job", as administrators do by default, and then `CreateProcessWithTokenW`, which needs the login to hold "Impersonate a client after authentication", as administrators do by default too), and is wiped from the buffers ssh-broker holds as soon as the call returns. Windows signs the account in and starts `ssh-broker agent --background` in a new logon session with a loaded profile; the login relays into it. The session has no desktop and lasts until the PC restarts or you run `logout`. If you sign in at the desktop afterwards, no second agent starts: the background session keeps serving.
+Each character typed shows as a star, as far as the line has room; the rest of a longer password is read and not shown. The password goes to Windows and nowhere else (`CreateProcessWithLogonW`; for an administrator `LogonUserW`, as a batch logon, which needs the account to hold "Log on as a batch job", as administrators do by default, and then `CreateProcessWithTokenW`, which needs the login to hold "Impersonate a client after authentication", as administrators do by default too), and is wiped from the buffers ssh-broker holds as soon as the call returns. Windows signs the account in and starts `ssh-broker agent --background` in a new logon session with a loaded profile; the login relays into it. The session has no desktop and lasts until the PC restarts or you run `logout`. If you sign in at the desktop afterwards, no second agent starts: the background session keeps serving.
 
 Three ways out of the prompt, none of which starts a session:
 

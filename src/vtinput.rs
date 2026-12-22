@@ -100,6 +100,9 @@ pub trait KeyEntry {
 
     /// The step a read returns when it is stopped from outside while it waits for a key.
     fn stopped() -> Self::Step;
+
+    /// What a resize of the console does.
+    fn resized() -> Self::Step;
 }
 
 /// Encode a key event as a win32-input-mode CSI sequence. BOTH key-down and key-up are

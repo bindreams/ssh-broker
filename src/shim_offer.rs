@@ -24,7 +24,7 @@ use crate::offer::{
     Absence, AccountKind, Disconnected, OfferIo, Offered, SessionKind, StartFailure, non_interactive_notice, offer,
     text,
 };
-use crate::password_entry::{Password, Step};
+use crate::password_entry::{Password, ReadOutcome};
 use crate::protocol::ElevationPolicy;
 use crate::provision::procwait;
 use crate::socket_loc::{Integrity, SocketLocation, StepDown};
@@ -633,8 +633,8 @@ impl OfferIo for LiveIo {
         self.prompt.write_text(text);
     }
 
-    fn read_password(&mut self) -> Result<Step, Disconnected> {
-        self.prompt.read_step().map_err(|e| {
+    fn read_password(&mut self, line: &str) -> Result<ReadOutcome, Disconnected> {
+        self.prompt.read_password(line).map_err(|e| {
             tracing::warn!("the console input failed: {e}");
             Disconnected
         })
@@ -698,7 +698,15 @@ fn run_offer(account: LocalAccount, kind_of_absence: Absence, logon: LogonKind) 
         logon,
         started: None,
     };
-    match offer(SessionKind::Pty, account.kind, kind_of_absence, &account.name, &mut io) {
+    let exe = io.exe.display().to_string();
+    match offer(
+        SessionKind::Pty,
+        account.kind,
+        kind_of_absence,
+        &account.name,
+        &exe,
+        &mut io,
+    ) {
         Offered::Gone => Rescued::Gone,
         Offered::Plain => Rescued::Plain,
         Offered::Started => {

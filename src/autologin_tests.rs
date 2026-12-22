@@ -2,7 +2,7 @@
 //! (no elevation, no account, no task, no console).
 use super::*;
 use crate::offer::AccountKind;
-use crate::password_entry::{PasswordEntry, Step};
+use crate::password_entry::{PasswordEntry, ReadOutcome, Step};
 use crate::provision::session_task::{TaskState, task_name, task_xml};
 use crate::vtinput::KeyEvent;
 
@@ -23,7 +23,7 @@ fn password(text: &str) -> Password {
         entry.key(&key(0x41, unit));
     }
     match entry.key(&key(0x0D, 0x0D)) {
-        Step::Submit(p) => p,
+        Step::Done(ReadOutcome::Submit(p)) => p,
         _ => panic!("empty"),
     }
 }
@@ -830,14 +830,17 @@ fn the_real_env_holds_the_install_lock_file_until_its_guard_is_dropped() {
     second.join().unwrap();
 }
 
+const LINE: &str = "Password for alice: ";
+
 /// A prompt that answers with a script and records what it is told to show.
 struct ScriptedPrompt {
-    answers: std::collections::VecDeque<Result<Step, windows::core::Error>>,
+    answers: std::collections::VecDeque<Result<ReadOutcome, windows::core::Error>>,
     shown: Vec<String>,
 }
 
 impl Prompt for ScriptedPrompt {
-    fn read_step(&mut self) -> Result<Step, windows::core::Error> {
+    fn read_password(&mut self, line: &str) -> Result<ReadOutcome, windows::core::Error> {
+        self.shown.push(line.to_string());
         self.answers.pop_front().expect("the prompt was read past its script")
     }
     fn write_text(&mut self, text: &str) {
@@ -845,7 +848,7 @@ impl Prompt for ScriptedPrompt {
     }
 }
 
-fn scripted(answers: Vec<Result<Step, windows::core::Error>>) -> ScriptedPrompt {
+fn scripted(answers: Vec<Result<ReadOutcome, windows::core::Error>>) -> ScriptedPrompt {
     ScriptedPrompt {
         answers: answers.into(),
         shown: Vec::new(),
@@ -856,7 +859,7 @@ fn scripted(answers: Vec<Result<Step, windows::core::Error>>) -> ScriptedPrompt 
 fn a_console_that_fails_to_read_says_why() {
     let cause = windows::core::Error::new(windows::core::HRESULT(0x8007_0006_u32 as i32), "the handle is invalid");
     let mut prompt = scripted(vec![Err(cause)]);
-    let text = format!("{:#}", ask_until_answered(&mut prompt).expect_err("an error"));
+    let text = format!("{:#}", ask_until_answered(&mut prompt, LINE).expect_err("an error"));
     assert!(
         text.starts_with("ssh-broker: the console input failed; nothing was changed"),
         "{text}"
@@ -866,18 +869,14 @@ fn a_console_that_fails_to_read_says_why() {
 
 #[test]
 fn an_empty_enter_asks_again_and_the_next_password_is_the_answer() {
-    let mut prompt = scripted(vec![
-        Ok(Step::Empty),
-        Ok(Step::Continue),
-        Ok(Step::Submit(password("pw"))),
-    ]);
-    let answer = ask_until_answered(&mut prompt).unwrap().expect("a password");
+    let mut prompt = scripted(vec![Ok(ReadOutcome::Empty), Ok(ReadOutcome::Submit(password("pw")))]);
+    let answer = ask_until_answered(&mut prompt, LINE).unwrap().expect("a password");
     assert_eq!(answer.as_wide(), "pw".encode_utf16().collect::<Vec<_>>());
-    assert_eq!(prompt.shown, [EMPTY_PASSWORD_LINE]);
+    assert_eq!(prompt.shown, [LINE, EMPTY_PASSWORD_LINE, LINE]);
 }
 
 #[test]
 fn a_cancel_is_no_password() {
-    let mut prompt = scripted(vec![Ok(Step::Cancel)]);
-    assert!(ask_until_answered(&mut prompt).unwrap().is_none());
+    let mut prompt = scripted(vec![Ok(ReadOutcome::Cancel)]);
+    assert!(ask_until_answered(&mut prompt, LINE).unwrap().is_none());
 }

@@ -20,9 +20,18 @@ fn typed(ch: u16) -> KeyEvent {
     event(0x41, ch, true, 0)
 }
 
+/// `step` ends nothing and shows nothing, as every step of an entry that has been given no room for stars.
+fn assert_shows_nothing(step: Step) {
+    match step {
+        Step::Continue => {}
+        Step::Echo(text) if text.is_empty() => {}
+        other => panic!("nothing to show was expected, got {other:?}"),
+    }
+}
+
 fn type_str(entry: &mut PasswordEntry, text: &str) {
     for unit in text.encode_utf16() {
-        assert!(matches!(entry.key(&typed(unit)), Step::Continue));
+        assert_shows_nothing(entry.key(&typed(unit)));
     }
 }
 
@@ -32,7 +41,7 @@ fn enter() -> KeyEvent {
 
 fn submitted(step: Step) -> Password {
     match step {
-        Step::Submit(p) => p,
+        Step::Done(ReadOutcome::Submit(p)) => p,
         _ => panic!("expected Submit"),
     }
 }
@@ -47,8 +56,8 @@ fn enter_submits_what_was_typed() {
 #[test]
 fn enter_on_nothing_is_empty_and_the_entry_stays_usable() {
     let mut e = PasswordEntry::new();
-    assert!(matches!(e.key(&enter()), Step::Empty));
-    assert!(matches!(e.key(&enter()), Step::Empty));
+    assert!(matches!(e.key(&enter()), Step::Done(ReadOutcome::Empty)));
+    assert!(matches!(e.key(&enter()), Step::Done(ReadOutcome::Empty)));
     type_str(&mut e, "x");
     assert_eq!(submitted(e.key(&enter())).as_wide(), [0x78]);
 }
@@ -57,7 +66,7 @@ fn enter_on_nothing_is_empty_and_the_entry_stays_usable() {
 fn backspace_removes_one_scalar_value() {
     let mut e = PasswordEntry::new();
     type_str(&mut e, "ab");
-    assert!(matches!(e.key(&event(VK_BACK, 0x08, true, 0)), Step::Continue));
+    assert_shows_nothing(e.key(&event(VK_BACK, 0x08, true, 0)));
     assert_eq!(submitted(e.key(&enter())).as_wide(), [0x61]);
 }
 
@@ -72,8 +81,8 @@ fn backspace_over_a_surrogate_pair_removes_both_units() {
 #[test]
 fn backspace_on_nothing_does_nothing() {
     let mut e = PasswordEntry::new();
-    assert!(matches!(e.key(&event(VK_BACK, 0x08, true, 0)), Step::Continue));
-    assert!(matches!(e.key(&enter()), Step::Empty));
+    assert_shows_nothing(e.key(&event(VK_BACK, 0x08, true, 0)));
+    assert!(matches!(e.key(&enter()), Step::Done(ReadOutcome::Empty)));
 }
 
 #[test]
@@ -82,7 +91,7 @@ fn a_surrogate_pair_in_separate_records_is_one_character() {
     e.key(&typed(0xD83D));
     e.key(&typed(0xDE00));
     e.key(&event(VK_BACK, 0x08, true, 0));
-    assert!(matches!(e.key(&enter()), Step::Empty));
+    assert!(matches!(e.key(&enter()), Step::Done(ReadOutcome::Empty)));
 }
 
 #[test]
@@ -112,7 +121,10 @@ fn cancel_leaves_the_entry_backing_zero() {
     let mut e = PasswordEntry::new();
     type_str(&mut e, "secret");
     assert!(e.backing().iter().any(|&u| u != 0));
-    assert!(matches!(e.key(&event(0x43, 0x03, true, LEFT_CTRL)), Step::Cancel));
+    assert!(matches!(
+        e.key(&event(0x43, 0x03, true, LEFT_CTRL)),
+        Step::Done(ReadOutcome::Cancel)
+    ));
     assert!(e.backing().iter().all(|&u| u == 0));
 }
 
@@ -138,7 +150,7 @@ fn a_character_outside_the_bmp_on_two_alt_key_ups_is_one_character_of_the_passwo
     assert_eq!(units.len(), 2);
     let mut e = PasswordEntry::new();
     for &unit in &units {
-        assert!(matches!(e.key(&event(VK_MENU, unit, false, 0)), Step::Continue));
+        assert_shows_nothing(e.key(&event(VK_MENU, unit, false, 0)));
     }
     let mut erased = PasswordEntry::new();
     for &unit in &units {
@@ -146,7 +158,7 @@ fn a_character_outside_the_bmp_on_two_alt_key_ups_is_one_character_of_the_passwo
     }
     erased.key(&event(VK_BACK, 0x08, true, 0));
     assert!(
-        matches!(erased.key(&enter()), Step::Empty),
+        matches!(erased.key(&enter()), Step::Done(ReadOutcome::Empty)),
         "one Backspace removes both units"
     );
     assert_eq!(submitted(e.key(&enter())).as_wide(), units.as_slice());
@@ -187,4 +199,103 @@ fn debug_output_contains_no_password_text() {
     let p = submitted(e.key(&enter()));
     let shown = format!("{p:?} {shown_entry}");
     assert!(!shown.contains("hunter2"), "{shown}");
+}
+
+// The echo -----
+
+/// What the console shows for `keys`, given to `entry` in turn.
+fn shown(entry: &mut PasswordEntry, keys: &[KeyEvent]) -> Vec<String> {
+    keys.iter()
+        .map(|k| match entry.key(k) {
+            Step::Echo(text) => text,
+            Step::Continue => String::new(),
+            other => panic!("the entry finished: {other:?}"),
+        })
+        .collect()
+}
+
+fn backspace(count: u16) -> KeyEvent {
+    KeyEvent {
+        repeat_count: count,
+        ..event(VK_BACK, 0x08, true, 0)
+    }
+}
+
+fn echoing(limit: usize) -> PasswordEntry {
+    let mut e = PasswordEntry::new();
+    e.show_up_to(limit);
+    e
+}
+
+#[test]
+fn a_character_shows_a_star_and_backspace_erases_it() {
+    let mut e = echoing(10);
+    let keys = [typed(0x61), typed(0x62), backspace(1), backspace(1), backspace(1)];
+    assert_eq!(shown(&mut e, &keys), ["*", "*", "\x08 \x08", "\x08 \x08", ""]);
+}
+
+#[test]
+fn a_repeated_key_shows_and_erases_as_many_stars_as_it_repeats() {
+    let mut e = echoing(10);
+    let held = KeyEvent {
+        repeat_count: 3,
+        ..typed(0x61)
+    };
+    assert_eq!(
+        shown(&mut e, &[held, backspace(9)]),
+        ["***", "\x08 \x08".repeat(3).as_str()]
+    );
+}
+
+#[test]
+fn a_surrogate_pair_is_one_star() {
+    let mut e = echoing(10);
+    assert_eq!(
+        shown(&mut e, &[typed(0xD83D), typed(0xDE00), backspace(1)]),
+        ["*", "", "\x08 \x08"]
+    );
+}
+
+#[test]
+fn past_the_limit_nothing_is_shown_and_the_password_is_whole() {
+    let mut e = echoing(2);
+    let keys = [
+        typed(0x61),
+        typed(0x62),
+        typed(0x63),
+        backspace(1),
+        backspace(1),
+        typed(0x64),
+        typed(0x65),
+    ];
+    assert_eq!(shown(&mut e, &keys), ["*", "*", "", "", "\x08 \x08", "*", ""]);
+    assert_eq!(submitted(e.key(&enter())).as_wide(), [0x61, 0x64, 0x65]);
+}
+
+/// A line begun anew for another width shows what is typed already, and the erases after it match those stars.
+#[test]
+fn a_new_limit_gives_the_stars_of_what_is_typed_so_far() {
+    let mut e = echoing(10);
+    shown(&mut e, &[typed(0x61), typed(0x62), typed(0x63)]);
+    assert_eq!(e.show_up_to(2), "**", "a narrower line");
+    assert_eq!(shown(&mut e, &[backspace(1), backspace(1)]), ["", "\x08 \x08"]);
+    shown(&mut e, &[typed(0x64), typed(0x65)]);
+    assert_eq!(e.show_up_to(10), "***", "a wider line");
+    assert_eq!(submitted(e.key(&enter())).as_wide(), [0x61, 0x64, 0x65]);
+}
+
+#[test]
+fn the_room_after_the_cursor_leaves_the_last_column_free() {
+    for (width, column, room) in [
+        (80, 0, 79),
+        (80, 20, 59),
+        (80, 78, 1),
+        (80, 79, 0),
+        // A cursor that waits past the last column.
+        (80, 80, 0),
+        (1, 0, 0),
+        (i16::MAX, 0, 32766),
+    ] {
+        assert_eq!(room_after(width, column), room, "column {column} of {width}");
+    }
 }

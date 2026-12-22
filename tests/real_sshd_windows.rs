@@ -93,7 +93,7 @@ fn prompt_path_through_real_sshd() {
     set_default_shell_under(OPENSSH_KEY, &kit.exe.to_string_lossy(), &no_shell_to_carry())
         .expect("set the shim as DefaultShell");
     let mut first = login.start();
-    first.log_in(&account.password);
+    first.log_in(&account);
     first.type_line("Write-Output ('profile=' + $env:USERPROFILE + '.')");
     first.read_until(&format!("profile={}.", account.profile().display()));
     first.type_line("Write-Output ('session-id=' + (Get-Process -Id $PID).SessionId + '.')");
@@ -417,7 +417,7 @@ fn an_administrators_session_through_real_sshd_is_unelevated_unless_the_login_as
     // The account's session, started at the password prompt; it stays up for the sessions below. A login that sets
     // no variable gets an unelevated shell, as a desktop's ordinary PowerShell is.
     let mut first = login.start();
-    first.log_in(&account.password);
+    first.log_in(&account);
     assert_eq!(
         token_of_shell(&mut first),
         unelevated,
@@ -590,7 +590,7 @@ fn a_backup_operators_account_gets_the_stated_limit_at_the_prompt_and_is_served_
     set_default_shell_under(OPENSSH_KEY, &kit.exe.to_string_lossy(), &no_shell_to_carry())
         .expect("set the shim as DefaultShell");
     let mut prompted = login.start();
-    prompted.log_in(&account.password);
+    prompted.log_in(&account);
     let shown = squeezed(&screen_text(&prompted.transcript));
     let sentence = squeezed(&ssh_broker::offer::text::impersonate_right_missing(&account.name));
     assert!(
