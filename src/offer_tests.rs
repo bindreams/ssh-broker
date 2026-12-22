@@ -167,6 +167,8 @@ fn the_prompt_says_why_the_ways_out_and_ends_with_the_password_line() {
 fn a_name_powershell_would_change_is_literal_in_the_command() {
     for (user, shown) in [
         ("svc$build", "'svc$build'"),
+        ("-svc.build", "'-svc.build'"),
+        ("svc-1.b_c", "svc-1.b_c"),
         ("o'neil", "'o''neil'"),
         ("o\u{2019}neil", "'o\u{2019}\u{2019}neil'"),
     ] {

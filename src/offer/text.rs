@@ -16,7 +16,10 @@ pub const SESSION_MAY_END_WITH_CONNECTION_LINE: &str = "ssh-broker: this connect
 /// What a login that is asked for the password reads first: why, the ways out, and the command after which the
 /// session starts with the PC. [`password_line`] follows it.
 pub fn prompt(user: &str, exe: &str) -> String {
-    let account = if user.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
+    // Windows PowerShell 5.1 splits a bare argument that starts with `-` at a dot.
+    let bare = user.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && user.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    let account = if bare {
         user.to_owned()
     } else {
         // PowerShell expands nothing in single quotes; it takes the typographic ones for them too.
