@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 
-use super::wire::{Answer, Ends, Request, Start, read_message, write_message};
+use super::wire::{Answer, Ends, Failure, Request, Start, read_message, write_message};
 use crate::conpty::LocalPseudoconsole;
 use crate::handle_value::HandleValue;
 use crate::shell::StartError;
@@ -17,31 +17,29 @@ use crate::{conpty, pipes};
 /// `session-host`: serve the agent that started this process, on its standard input and output, to the end of the
 /// session.
 pub fn run() -> anyhow::Result<()> {
-    crate::agent::reset_inherited_start_state().context("clear the inherited ignore of Ctrl+C")?;
-    serve(&mut std::io::stdin().lock(), &mut std::io::stdout().lock())
+    let ready = crate::agent::reset_inherited_start_state().context("clear the inherited ignore of Ctrl+C");
+    serve(ready, &mut std::io::stdin().lock(), &mut std::io::stdout().lock())
 }
 
 /// Create the program the first of `requests` asks for, answer, and then carry out resizes until `requests` ends,
-/// which closes the pseudoconsole. An error before the answer leaves the agent without one, which it takes for a host
-/// that failed.
+/// which closes the pseudoconsole. A host that is not `ready`, or cannot read what it is asked, answers with the reason.
 ///
 /// The process and thread handles of an answer are never closed here: the agent takes them out of this process.
-fn serve(requests: &mut impl Read, answers: &mut impl Write) -> anyhow::Result<()> {
-    let start = match read_message(requests)? {
-        None => return Ok(()),
-        Some(Request::Start(start)) => start,
-        Some(Request::Resize { .. }) => anyhow::bail!("the agent asked for a resize before a start"),
+fn serve(ready: anyhow::Result<()>, requests: &mut impl Read, answers: &mut impl Write) -> anyhow::Result<()> {
+    let start = match ready.and_then(|()| read_start(requests)) {
+        Ok(Some(start)) => start,
+        Ok(None) => return Ok(()),
+        Err(cause) => {
+            write_message(answers, &Answer::Failed(Failure::Host(format!("{cause:#}"))))?;
+            // An agent that is still writing its start reads the answer after that.
+            std::io::copy(requests, &mut std::io::sink())?;
+            return Err(cause);
+        }
     };
     // SAFETY: the agent put the handles of `start` into this process for this one start.
     let (answer, console) = match unsafe { create(start) } {
         Ok((answer, console)) => (answer, console),
-        Err(error) => (
-            Answer::Failed {
-                program: matches!(error, StartError::Program(_)),
-                cause: error.to_string(),
-            },
-            None,
-        ),
+        Err(error) => (Answer::Failed(error.into()), None),
     };
     write_message(answers, &answer)?;
     while let Some(request) = read_message(requests)? {
@@ -53,6 +51,15 @@ fn serve(requests: &mut impl Read, answers: &mut impl Write) -> anyhow::Result<(
     }
     drop(console);
     Ok(())
+}
+
+/// The start the agent asks for; `None` when it ended before it asked.
+fn read_start(requests: &mut impl Read) -> anyhow::Result<Option<Start>> {
+    match read_message(requests)? {
+        None => Ok(None),
+        Some(Request::Start(start)) => Ok(Some(start)),
+        Some(Request::Resize { .. }) => anyhow::bail!("the agent asked for a resize before a start"),
+    }
 }
 
 /// Create the program of `start` suspended, with this process's token and environment. Every handle `start` names is
@@ -75,7 +82,9 @@ unsafe fn create(start: Start) -> Result<(Answer, Option<LocalPseudoconsole>), S
         } => {
             // SAFETY: the caller's promise.
             let (input, output, handoff) = unsafe { (owned(input), owned(output), handoff.map(|h| owned(h))) };
-            let console = LocalPseudoconsole::open(cols, rows, &input, &output)?;
+            let console = LocalPseudoconsole::open(cols, rows, &input, &output)
+                .context("open the pseudoconsole")
+                .map_err(StartError::Host)?;
             let made = conpty::create_suspended(&start.line, &console, cwd, handoff.as_ref(), None, &[])?;
             (Some(console), made)
         }
@@ -86,8 +95,8 @@ unsafe fn create(start: Start) -> Result<(Answer, Option<LocalPseudoconsole>), S
         }
     };
     let answer = Answer::Started {
-        process: HandleValue::of(process.0).map_err(|e| StartError::Other(e.into()))?,
-        thread: HandleValue::of(thread.0).map_err(|e| StartError::Other(e.into()))?,
+        process: HandleValue::of(process.0).map_err(|e| StartError::Host(e.into()))?,
+        thread: HandleValue::of(thread.0).map_err(|e| StartError::Host(e.into()))?,
     };
     // The agent's from here on.
     std::mem::forget((process, thread));

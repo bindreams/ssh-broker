@@ -25,8 +25,13 @@ struct Host {
 
 impl Host {
     fn new() -> Host {
+        Host::started(Ok(()))
+    }
+
+    fn started(ready: anyhow::Result<()>) -> Host {
         let ((requests_read, requests), (answers, answers_write)) = (pipe(), pipe());
-        let serving = std::thread::spawn(move || serve(&mut File::from(requests_read), &mut File::from(answers_write)));
+        let serving =
+            std::thread::spawn(move || serve(ready, &mut File::from(requests_read), &mut File::from(answers_write)));
         Host {
             requests: requests.into(),
             answers: answers.into(),
@@ -188,8 +193,7 @@ fn a_resize_reaches_the_program_and_its_first_size_is_the_start_s() {
     exit_code(&program); // the close of its console ended it
 }
 
-/// The hand-off is inherited under the value the host was given, which is the one the program's line names, and the
-/// host keeps no copy that would hide a dead reader from the agent's write.
+/// The hand-off is inherited under the value the host was given, which is the one the program's line names.
 #[test]
 fn a_terminal_program_inherits_the_hand_off_under_the_value_the_host_has() {
     let mut host = Host::new();
@@ -212,6 +216,29 @@ fn a_terminal_program_inherits_the_hand_off_under_the_value_the_host_has() {
     let shown = text_of(shown);
     assert_eq!(code, 0, "{shown}");
     assert!(shown.contains("read:handed over"), "{shown}");
+}
+
+/// The host keeps no copy of the hand-off: with one, the agent's write to a program that is gone would wait for a reader.
+#[test]
+fn a_hand_off_whose_program_ended_without_reading_it_refuses_the_write_while_the_host_serves() {
+    let mut host = Host::new();
+    let (handoff, mut write) = pipe_for_a_file();
+    let (mut start, _input, output) = a_terminal("cmd.exe /c exit 3");
+    let Ends::Terminal { handoff: slot, .. } = &mut start.ends else {
+        unreachable!("a_terminal makes a terminal")
+    };
+    *slot = Some(give(handoff, true));
+    let program = run_program(host.ask(start));
+    let shown = drain(output.raw());
+    let code = exit_code(&program);
+    let written = std::io::Write::write_all(&mut write, b"for nobody");
+    host.end().expect("the host served to the end of the requests");
+    let shown = text_of(shown);
+    assert_eq!(code, 3, "{shown}");
+    assert_eq!(
+        written.expect_err("somebody still holds the read end").kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
 }
 
 fn pipe_for_a_file() -> (OwnedHandle, File) {
@@ -253,14 +280,69 @@ fn a_program_that_cannot_start_is_told_from_a_directory_that_is_not_there() {
     let _ = std::fs::remove_dir_all(&dir);
     for answer in [on_pipes, in_a_terminal] {
         assert!(
-            matches!(answer, Some(Answer::Failed { program: true, .. })),
+            matches!(answer, Some(Answer::Failed(Failure::Program(_)))),
             "{answer:?}"
         );
     }
     assert!(
-        matches!(&no_directory, Some(Answer::Failed { program: false, cause }) if cause.contains("gone")),
+        matches!(&no_directory, Some(Answer::Failed(Failure::Other(cause))) if cause.contains("gone")),
         "{no_directory:?}"
     );
+}
+
+/// The answer that the host could not do its part, which costs the session its host and not its start.
+#[track_caller]
+fn assert_the_host_failed(answer: Option<Answer>, why: &str) {
+    assert!(
+        matches!(&answer, Some(Answer::Failed(Failure::Host(cause))) if cause.contains(why)),
+        "{answer:?}"
+    );
+}
+
+/// The agent can open a pseudoconsole itself where the host cannot.
+#[test]
+fn a_pseudoconsole_that_cannot_be_opened_is_the_host_s_failure() {
+    let mut host = Host::new();
+    let (mut start, ..) = a_terminal("cmd.exe /c exit");
+    let Ends::Terminal { input, .. } = &mut start.ends else {
+        unreachable!("a_terminal makes a terminal")
+    };
+    *input = HandleValue::try_from(0x7FFF_FFF0).unwrap(); // open nowhere
+    assert_the_host_failed(host.ask(start), "pseudoconsole");
+    host.end()
+        .expect("a failed start is answered, not an error of the host");
+}
+
+/// The answer comes to an agent that has not finished writing: the start is larger than the pipe.
+#[test]
+fn a_host_that_is_not_ready_answers_a_long_start_with_the_reason() {
+    let mut host = Host::started(Err(anyhow::anyhow!("access is denied").context("get ready")));
+    let (start, ..) = a_command(&format!("cmd.exe /c rem {}", "x".repeat(30_000)));
+    assert_the_host_failed(host.ask(start), "get ready: access is denied");
+    assert!(host.end().is_err());
+}
+
+#[test]
+fn a_request_the_host_cannot_read_is_answered_with_the_reason() {
+    let mut host = Host::new();
+    std::io::Write::write_all(&mut host.requests, &[1, 0, 0, 0, 7]).unwrap(); // no request has the tag 7
+    assert_the_host_failed(read_message(&mut host.answers).unwrap(), "decode");
+    assert!(host.end().is_err());
+}
+
+/// One host creates one program, and a session on pipes has no console to resize.
+#[test]
+fn a_second_start_and_a_resize_of_a_command_end_the_host_with_an_error() {
+    let again = Request::Start(a_command("cmd.exe /c exit").0);
+    for refused in [again, Request::Resize { cols: 101, rows: 41 }] {
+        let mut host = Host::new();
+        let (start, ..) = a_command("cmd.exe /c exit 5");
+        assert_eq!(exit_code(&run_program(host.ask(start))), 5);
+        write_message(&mut host.requests, &refused).unwrap();
+        let answer = read_message::<Answer>(&mut host.answers).unwrap();
+        assert!(answer.is_none(), "{refused:?} was answered: {answer:?}");
+        assert!(host.end().is_err(), "{refused:?} was served");
+    }
 }
 
 /// An agent that ended before it asked leaves a host with nothing to do; one that was cut off while asking, or asks
@@ -275,6 +357,6 @@ fn a_host_without_a_whole_start_creates_nothing_and_ends() {
 
     let mut host = Host::new();
     write_message(&mut host.requests, &Request::Resize { cols: 1, rows: 1 }).unwrap();
-    assert!(read_message::<Answer>(&mut host.answers).unwrap().is_none());
+    assert_the_host_failed(read_message(&mut host.answers).unwrap(), "before a start");
     assert!(host.end().is_err(), "a resize before the start was served");
 }

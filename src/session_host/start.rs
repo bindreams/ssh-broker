@@ -189,11 +189,7 @@ impl Host {
             .with_context(|| format!("the session host failed ({})", self.exit_status()))
             .map_err(StartError::Host)?;
         match answer {
-            Answer::Failed { program, cause } => Err(if program {
-                StartError::Program(anyhow::anyhow!(cause))
-            } else {
-                StartError::Other(anyhow::anyhow!(cause))
-            }),
+            Answer::Failed(failure) => Err(failure.into()),
             Answer::Started { process, thread } => Ok(HostedProgram {
                 process: self.take(process)?,
                 thread: self.take(thread)?,

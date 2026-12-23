@@ -11,6 +11,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::handle_value::HandleValue;
+use crate::shell::StartError;
 use crate::shell::pack::MAX_LINE_UNITS;
 
 /// The size of the largest message: a [`Start`] with the longest line and directory Windows takes (one unit less than
@@ -72,8 +73,37 @@ pub enum Ends {
 pub enum Answer {
     /// The program is created and suspended. The handles are the host's, for the agent to take out of it.
     Started { process: HandleValue, thread: HandleValue },
-    /// Nothing was created: a [`crate::shell::StartError`], `Program` when `program`.
-    Failed { program: bool, cause: String },
+    /// No program was created, or none that will be used: the agent ends this host.
+    Failed(Failure),
+}
+
+/// A [`StartError`] of the host, with its cause as text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Failure {
+    Program(String),
+    Other(String),
+    Host(String),
+}
+
+impl From<StartError> for Failure {
+    fn from(error: StartError) -> Failure {
+        let cause = error.to_string();
+        match error {
+            StartError::Program(_) => Failure::Program(cause),
+            StartError::Other(_) => Failure::Other(cause),
+            StartError::Host(_) => Failure::Host(cause),
+        }
+    }
+}
+
+impl From<Failure> for StartError {
+    fn from(failure: Failure) -> StartError {
+        match failure {
+            Failure::Program(cause) => StartError::Program(anyhow::anyhow!(cause)),
+            Failure::Other(cause) => StartError::Other(anyhow::anyhow!(cause)),
+            Failure::Host(cause) => StartError::Host(anyhow::anyhow!(cause)),
+        }
+    }
 }
 
 /// Write `message` whole.

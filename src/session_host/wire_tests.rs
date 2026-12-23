@@ -69,16 +69,32 @@ fn an_answer_comes_back_as_it_was_sent() {
             process: value(0x90),
             thread: value(0x94),
         },
-        Answer::Failed {
-            program: true,
-            cause: "not a program ✗".into(),
-        },
-        Answer::Failed {
-            program: false,
-            cause: String::new(),
-        },
+        Answer::Failed(Failure::Program("not a program ✗".into())),
+        Answer::Failed(Failure::Other(String::new())),
+        Answer::Failed(Failure::Host("no console".into())),
     ] {
         assert_eq!(read(&bytes_of(&answer)).unwrap(), Some(answer));
+    }
+}
+
+/// The agent falls back to another shell for a program at fault and to another token for a host at fault, so the kind
+/// has to arrive, and what the user and the log are told is the cause.
+#[test]
+fn a_failed_start_is_the_same_error_at_the_agent_as_in_the_host() {
+    let cause = || anyhow::anyhow!("access is denied").context("start it");
+    for error in [
+        StartError::Program(cause()),
+        StartError::Other(cause()),
+        StartError::Host(cause()),
+    ] {
+        let kind = std::mem::discriminant(&error);
+        let answer = Answer::Failed(Failure::from(error));
+        let Some(Answer::Failed(failure)) = read(&bytes_of(&answer)).unwrap() else {
+            panic!("a failure did not come back as one")
+        };
+        let arrived = StartError::from(failure);
+        assert_eq!(std::mem::discriminant(&arrived), kind, "{arrived:?}");
+        assert_eq!(arrived.to_string(), "start it: access is denied");
     }
 }
 
