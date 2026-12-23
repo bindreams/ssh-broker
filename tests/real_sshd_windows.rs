@@ -479,6 +479,33 @@ fn an_administrators_session_through_real_sshd_is_unelevated_unless_the_login_as
     first.leave();
 }
 
+/// Elevated (CI only). PowerShell's line editor works in an unelevated session opened while an elevated one of the
+/// same account is open, as at the desktop: the two share a named mutex, which here the elevated one made. Through
+/// sshd, because it shows in session 0 only: in a desktop's session the folder of named objects decides who may open
+/// them, not the token that made them.
+#[test]
+fn powershell_works_in_an_unelevated_session_opened_beside_an_elevated_one() {
+    let _machine = machine::exclusive();
+    account_fixture::assert_elevated();
+    let kit = Kit::broker_with_helper("sshp");
+    let account = Account::create("sshp", true);
+    account.make_administrator();
+    // The session started at the password prompt is ended with `logout` before the account goes.
+    let _end = session_end::LogOutOnDrop::new(&kit.exe, &account, ServiceLogon::Sshd);
+    let login = Login::new(&kit, &account);
+    set_default_shell_under(OPENSSH_KEY, &kit.exe.to_string_lossy(), &no_shell_to_carry())
+        .expect("set the shim as DefaultShell");
+
+    let mut elevated = SshSession::start(login.command_asking("always"), login.diagnostics());
+    elevated.log_in(&account);
+    assert_eq!(token_of_shell(&mut elevated), TokenShown::new("High", "enabled"));
+    let mut beside = login.start_into_running_session();
+    assert_eq!(token_of_shell(&mut beside), TokenShown::new("Medium", "deny-only"));
+    // Each fails on an error PSReadLine printed.
+    beside.leave();
+    elevated.leave();
+}
+
 /// Elevated (CI only). With no agent running, the fail-open shell of a login that sets no variable is the
 /// unelevated one, and one that asks for `always` is the elevated one sshd gave the shim.
 #[test]

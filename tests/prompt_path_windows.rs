@@ -451,26 +451,6 @@ fn an_administrators_prompt_session_is_elevated_when_the_login_asks_for_always()
     leave(&mut run);
 }
 
-/// Elevated (CI only). PowerShell's line editor works in an unelevated session while an elevated one of the same
-/// account has it open too, as at the desktop: the two share a named mutex, which the elevated one made here.
-/// [`leave`] fails on an error it printed.
-#[test]
-fn powershell_works_in_an_unelevated_session_beside_an_elevated_one() {
-    let _machine = machine::shared();
-    account_fixture::assert_elevated();
-    let kit = kit("ppbe");
-    let account = Account::create("ppbe", true);
-    account.make_administrator();
-    let mut elevated = start_run_asking(&kit, &account, "always");
-    log_in(&mut elevated, &account.password);
-    assert_eq!(whoami_groups(&mut elevated), "wg-label=High wg-admin=True");
-    let mut beside = start_run(&kit, &account);
-    shell_up(&mut beside);
-    assert_eq!(whoami_groups(&mut beside), "wg-label=Medium wg-admin=False");
-    leave(&mut beside);
-    leave(&mut elevated);
-}
-
 /// Elevated (CI only). A standard account's prompt session is Medium, with no Administrators in the token.
 #[test]
 fn a_standard_accounts_prompt_session_is_medium() {
