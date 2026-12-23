@@ -301,20 +301,16 @@ fn terminal_token(agent: &Agent) {
     assert_is_the_desktop_s(&shown);
 }
 
-/// The services an account may query are those the list has. The token cut from the batch logon is the control: it
-/// is refused many of them.
+/// Windows lets an interactive logon list the services. The token cut from the batch logon is the control: it is
+/// refused the list itself.
 fn services(agent: &Agent) {
-    let listed = |on| {
-        let list = agent.run(on, "sc.exe query state= all", b"");
-        assert_eq!(list.code, 0, "{list:?}");
-        list.out.matches("SERVICE_NAME:").count()
-    };
+    let list = |on| agent.run(on, "sc.exe query state= all", b"");
+    let interactive = list(agent.on());
+    assert_eq!(interactive.code, 0, "the interactive logon: {interactive:?}");
+    assert!(interactive.out.contains("SERVICE_NAME:"), "{interactive:?}");
     let cut = UnelevatedToken::of_this_process().expect("cut this process's token");
-    let (interactive, batch) = (listed(agent.on()), listed(SessionToken::Cut(&cut)));
-    assert!(
-        interactive > batch,
-        "the interactive logon lists {interactive} services, the cut batch logon {batch}"
-    );
+    let batch = list(SessionToken::Cut(&cut));
+    assert_eq!(batch.code, 5, "the token cut from the batch logon: {batch:?}"); // ERROR_ACCESS_DENIED
 }
 
 fn command_streams(agent: &Agent) {
