@@ -59,6 +59,7 @@ pub mod relay;
 pub mod request;
 pub mod route;
 pub mod secret;
+pub mod session_host;
 pub mod shell;
 pub mod shim;
 #[cfg(windows)]
