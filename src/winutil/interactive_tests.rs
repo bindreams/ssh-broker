@@ -3,10 +3,17 @@ use super::*;
 use crate::test_support::own_token_at;
 
 fn own_logon() -> Arc<InteractiveLogon> {
-    Arc::new(InteractiveLogon::new(
-        own_token_at(INTEGRITY_MEDIUM),
-        PathBuf::from("ssh-broker.exe"),
-    ))
+    let token = own_token_at(INTEGRITY_MEDIUM);
+    Arc::new(InteractiveLogon::new(token, PathBuf::from("ssh-broker.exe")).expect("a token at Medium"))
+}
+
+/// Unelevated sessions would run on it as it is. Only a process at High (CI) can show the refusal.
+#[test]
+fn a_token_above_medium_is_no_logon_for_unelevated_sessions() {
+    let at_high = integrity().unwrap() == crate::socket_loc::Integrity::High;
+    let own = crate::winutil::own_token().unwrap();
+    let logon = InteractiveLogon::new(own, PathBuf::from("ssh-broker.exe"));
+    assert_eq!(logon.is_err(), at_high, "{:?}", logon.err());
 }
 
 /// The agent's maker of the step-down follows the table of [`crate::account::step_down`] for this process's own level:

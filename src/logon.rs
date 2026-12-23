@@ -333,9 +333,17 @@ pub fn log_on(account: &LocalAccount, password: &Password, logon_type: LogonType
 struct SignedOn {
     /// What the agent runs on.
     agent: OwnedHandle,
-    /// The interactive logon for the unelevated sessions, when the agent does not run on it itself.
-    sessions: Option<Handover>,
-    no_interactive_logon: Option<anyhow::Error>,
+    sessions: SessionLogon,
+}
+
+/// The logon of an agent's unelevated sessions.
+enum SessionLogon {
+    /// The agent's.
+    Agent,
+    /// An interactive one, which the agent is to be handed.
+    HandOver(Handover),
+    /// The agent's, because the interactive one failed.
+    Refused(anyhow::Error),
 }
 
 /// Sign `account` on as a batch job and then interactively. The batch logon comes first and is the one that must
@@ -347,22 +355,20 @@ fn sign_on(account: &LocalAccount, password: &Password) -> Result<SignedOn, Logo
             tracing::info!("Windows does not split this account's logons: the agent runs on the interactive one");
             return Ok(SignedOn {
                 agent,
-                sessions: None,
-                no_interactive_logon: None,
+                sessions: SessionLogon::Agent,
             });
         }
         Ok(InteractiveToken::Half(token)) => Handover::prepare(token),
         Err(e) => Err(e),
     };
-    let (sessions, no_interactive_logon) = match half {
-        Ok(handover) => (Some(handover), None),
-        Err(e) => (None, Some(e)),
-    };
-    Ok(SignedOn {
-        agent: batch,
-        sessions,
-        no_interactive_logon,
-    })
+    let sessions = half.map_or_else(
+        |e| {
+            tracing::warn!("no interactive logon for the unelevated sessions: {e:#}");
+            SessionLogon::Refused(e)
+        },
+        SessionLogon::HandOver,
+    );
+    Ok(SignedOn { agent: batch, sessions })
 }
 
 /// Sign `account` on with `password` as `kind` says and start `exe agent --background` as that
@@ -378,18 +384,15 @@ pub fn start_background_agent(
     exe: &Path,
     kind: LogonKind,
 ) -> Result<StartedAgent, LogonFailure> {
-    let (token, handover, mut no_interactive_logon) = match kind {
-        LogonKind::Interactive => (None, None, None),
+    let (token, sessions) = match kind {
+        LogonKind::Interactive => (None, SessionLogon::Agent),
         LogonKind::Batch => {
-            let signed_on = sign_on(account, password)?;
-            (
-                Some(signed_on.agent),
-                signed_on.sessions,
-                signed_on.no_interactive_logon,
-            )
+            let SignedOn { agent, sessions } = sign_on(account, password)?;
+            (Some(agent), sessions)
         }
     };
-    let mut command = wide(&command_line(exe, &account.sid, handover.is_some()));
+    let hands_over = matches!(sessions, SessionLogon::HandOver(_));
+    let mut command = wide(&command_line(exe, &account.sid, hands_over));
     let exe_w = wide(&exe.to_string_lossy());
     // The caller's directory may be one the account cannot enter; the install directory is
     // readable by every user.
@@ -399,7 +402,7 @@ pub fn start_background_agent(
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
         ..Default::default()
     };
-    if let Some(handover) = &handover {
+    if let SessionLogon::HandOver(handover) = &sessions {
         startup.dwFlags = STARTF_USESTDHANDLES;
         [startup.hStdInput, startup.hStdOutput, startup.hStdError] = handover.std_handles();
     }
@@ -453,12 +456,13 @@ pub fn start_background_agent(
         Ok(((), kept_breakaway)) => {
             drop(OwnedHandle(info.hThread));
             let process = OwnedHandle(info.hProcess);
-            if let Some(handover) = handover {
-                no_interactive_logon = handover.give(&process).err();
-            }
-            if let Some(e) = &no_interactive_logon {
-                tracing::warn!("the agent has no interactive logon for its unelevated sessions: {e:#}");
-            }
+            let no_interactive_logon = match sessions {
+                SessionLogon::Agent => None,
+                SessionLogon::Refused(e) => Some(e),
+                SessionLogon::HandOver(handover) => handover.give(&process).err().inspect(|e| {
+                    tracing::warn!("the agent did not get the interactive logon for its unelevated sessions: {e:#}");
+                }),
+            };
             let survival = survival_of(&job, probe, kept_breakaway);
             // The child's own membership is logged for comparison with the probe's.
             let child_job = ChildJob::of_process(process.0);

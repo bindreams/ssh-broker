@@ -795,7 +795,8 @@ fn hooks_with_a_failing_host(host: TestHost, make: UnelevatedMaker) -> Hooks {
     let logon = InteractiveLogon::new(
         crate::test_support::own_token_at(crate::account::INTEGRITY_MEDIUM),
         PathBuf::from("ssh-broker.exe"),
-    );
+    )
+    .unwrap();
     Hooks {
         shell_host: Box::new(host),
         logon: Some(Arc::new(logon)),
@@ -878,7 +879,8 @@ fn the_start_after_a_failed_host_has_the_cut_token_and_says_so_first() {
     let logon = InteractiveLogon::new(
         crate::test_support::own_token_at(crate::account::INTEGRITY_MEDIUM),
         PathBuf::from("ssh-broker.exe"),
-    );
+    )
+    .unwrap();
     let token = token::LoginToken::prepare(
         |asked, logon| with_the_logon(asked, logon, cuts_a_token),
         None,

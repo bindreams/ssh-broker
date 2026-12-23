@@ -29,14 +29,15 @@ unsafe impl Sync for InteractiveLogon {}
 
 impl InteractiveLogon {
     /// `token` is the logon's primary token, with the access `LogonUserW` gives; `broker` is the ssh-broker program,
-    /// which the account must be able to run. The token is not above Medium integrity: unelevated sessions run on it as
-    /// it is, and the shim hands over no other (`logon::interactive`).
-    pub fn new(token: OwnedHandle, broker: PathBuf) -> InteractiveLogon {
-        debug_assert!(
-            integrity_of(token.0).is_ok_and(|level| level <= INTEGRITY_MEDIUM),
-            "an elevated token for unelevated sessions"
+    /// which the account must be able to run. A token above Medium integrity is refused: unelevated sessions run on it
+    /// as it is.
+    pub fn new(token: OwnedHandle, broker: PathBuf) -> anyhow::Result<InteractiveLogon> {
+        let level = integrity_of(token.0).context("read the integrity level of the interactive logon")?;
+        anyhow::ensure!(
+            level <= INTEGRITY_MEDIUM,
+            "the interactive logon is at integrity level {level:#x}, above that of an unelevated session"
         );
-        InteractiveLogon { token, broker }
+        Ok(InteractiveLogon { token, broker })
     }
 
     /// Let the unelevated sessions open what this process's elevated sessions make without an access list of its own,
