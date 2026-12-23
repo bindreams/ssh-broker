@@ -52,10 +52,14 @@ pub(crate) struct HostProcess {
 }
 
 impl HostProcess {
-    /// Wait until the host has ended and return its exit code: 0 when it ended because its requests did. Close them
-    /// first, and have the output read to its end, or the host does not end.
-    pub fn wait(&self) -> windows::core::Result<u32> {
-        wait_for_exit(&self.process)
+    /// End the host, if it still runs, and return its exit code: 0 when it ran until now or ended because its requests
+    /// did, the code it ended with otherwise. Nothing the host does can hold this up. Have the output read to its end
+    /// first: the pseudoconsole ends with the host.
+    pub fn end(self) -> windows::core::Result<u32> {
+        let HostProcess { _job: job, process } = self;
+        // Closing the job ends what is in it with code 0, and leaves the code of a process that has ended.
+        drop(job);
+        wait_for_exit(&process)
     }
 }
 

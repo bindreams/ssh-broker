@@ -246,7 +246,7 @@ fn finish_with_host(mut session: PtySession, output: JoinHandle<Vec<u8>>) -> (i3
     let code = session.wait();
     session.close_pty(); // the output ends once the pseudoconsole is closed
     let shown = drain::text_of(output);
-    let host = session.wait_for_host().expect("the terminal has a host");
+    let host = session.end_host().expect("the terminal has a host");
     (code.expect("the exit code"), shown, host.expect("the host's exit code"))
 }
 

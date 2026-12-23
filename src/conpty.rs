@@ -353,11 +353,11 @@ impl PtySession {
         wait_for_exit(&self.process).map(|code| code as i32)
     }
 
-    /// Wait for the session host to end and return its exit code; `None` for a session without one. Call it once the
-    /// pseudoconsole is closed and the output was read to its end, which is what ends the host, with 0. Any other code
-    /// is that of a host that ended before, and took the pseudoconsole with it.
-    pub fn wait_for_host(&self) -> Option<windows::core::Result<u32>> {
-        self.host.as_ref().map(HostProcess::wait)
+    /// End the session host and return its exit code; `None` for a session without one. Call it once the pseudoconsole
+    /// is closed and the output was read to its end. Any code but 0 is that of a host that ended before, and took the
+    /// pseudoconsole with it.
+    pub fn end_host(&mut self) -> Option<windows::core::Result<u32>> {
+        self.host.take().map(HostProcess::end)
     }
 
     /// A share of the containment handle, for a relay thread that must tear the tree down

@@ -1343,7 +1343,7 @@ fn handle_pty(
 /// elevated command that holds its screen (`Link::end_hosting`).
 #[cfg(windows)]
 fn end_pty(
-    session: PtySession,
+    mut session: PtySession,
     target: &PtyTarget,
     pump: std::thread::JoinHandle<()>,
     after_reap: impl FnOnce(),
@@ -1355,17 +1355,15 @@ fn end_pty(
     after_reap();
     target.close();
     if pump.join().is_err() {
-        // A session host may still be waiting for a reader, so it is not waited for.
         tracing::error!("the output pump panicked; the last of the output may be missing");
-    } else {
-        warn_of_a_lost_host(session.wait_for_host());
     }
+    warn_of_a_lost_host(session.end_host());
     // The writer is joined and the pump is, so nothing reads or writes the handles `session` closes.
     drop(session);
     Ok(waited?)
 }
 
-/// Log how a session host ended (see [`PtySession::wait_for_host`]) if it did not end with its session: the session then
+/// Log how a session host ended (see [`PtySession::end_host`]) if it did not end with its session: the session then
 /// looks like one whose shell exited.
 #[cfg(windows)]
 fn warn_of_a_lost_host(ended: Option<windows::core::Result<u32>>) {
