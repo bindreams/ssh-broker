@@ -1180,7 +1180,7 @@ mod agent_reply_tests;
 
 // ── PTY relay ────────────────────────────────────────────────────────────────────────
 
-/// This program's path, looked up once for all the agent's sessions: the hidden `console-fallback`
+/// This program's path, looked up once for all the agent's sessions: the hidden `session-shell`
 /// verb is started from it. `None` (with one warning) when it cannot be found, and then what a terminal session has
 /// to say goes out ahead of the shell.
 #[cfg(windows)]
@@ -1219,7 +1219,7 @@ fn handle_pty(
     } = env;
     let id = reservation.id().to_string();
     let session_env = [(SESSION_VARIABLE, id.as_str())];
-    // What the session has to say is said by `console-fallback` inside the pseudoconsole, which clears the screen after
+    // What the session has to say is said by `session-shell` inside the pseudoconsole, which clears the screen after
     // anything written ahead of it. What that verb could not take goes out here, before the output threads exist:
     // after `Serving`.
     let mut notices = Vec::new();

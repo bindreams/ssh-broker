@@ -72,7 +72,7 @@ pub(super) fn launch_line<'a>(hs: &'a Handshake, host: &dyn shell::Host) -> Resu
 pub(super) enum Spawn<'a> {
     /// `line`, as it is.
     Line(&'a str),
-    /// The hidden `console-fallback` verb of the program at `exe`, handed `request` (see [`crate::handoff`]): it says
+    /// The hidden `session-shell` verb of the program at `exe`, handed `request` (see [`crate::handoff`]): it says
     /// the notices on its console and runs the session there, through the shell it works out itself.
     Verb { exe: &'a Path, request: &'a SessionRequest },
 }
@@ -130,7 +130,7 @@ pub(super) fn start<T>(
                     }
                     Err(StartError::Host(cause)) => return Err(StartError::Host(cause)),
                     Err(e) => tracing::warn!(
-                        "could not start the console-fallback verb, so what it was to say goes out ahead of the \
+                        "could not start the session-shell verb, so what it was to say goes out ahead of the \
                          shell: {e}"
                     ),
                 }

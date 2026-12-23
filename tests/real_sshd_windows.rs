@@ -460,7 +460,7 @@ fn an_administrators_session_through_real_sshd_is_unelevated_unless_the_login_as
     }
     assert_the_old_word_is_an_ordinary_command(&kit, &login);
 
-    // A terminal session whose configured shell cannot start gets the `console-fallback` verb's shell, which is
+    // A terminal session whose configured shell cannot start gets the `session-shell` verb's shell, which is
     // started with the same token.
     let broken = kit.path("not-a-program.exe");
     std::fs::write(&broken, "this is not a program").unwrap();
@@ -468,7 +468,7 @@ fn an_administrators_session_through_real_sshd_is_unelevated_unless_the_login_as
     assert_eq!(
         token_of_command_with_terminal(&kit, &login, None, "whoami /groups", Server::Agent),
         unelevated,
-        "through the console-fallback verb"
+        "through the session-shell verb"
     );
     assert_eq!(
         token_of_command_with_terminal(&kit, &login, Some("always"), "whoami /groups", Server::Agent),

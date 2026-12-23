@@ -964,7 +964,7 @@ fn parent_pid(run: &mut PtyRun) -> u32 {
     let parent = digits
         .parse()
         .unwrap_or_else(|_| panic!("the shell did not report its parent:\n{text}"));
-    if command_line_of(parent).contains("console-fallback") {
+    if command_line_of(parent).contains("session-shell") {
         let above = process_property(parent, "ParentProcessId");
         return above
             .parse()

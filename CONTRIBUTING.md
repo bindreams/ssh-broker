@@ -7,7 +7,7 @@ negotiable.
 ## Architecture
 
 One binary, the verbs in the table below, selected by argv ([`src/route.rs`](src/route.rs)). `install-sshd`,
-`doctor-probe`, `session-host` and `console-fallback` are run by the product itself and not typed. The shim is
+`doctor-probe`, `session-host` and `session-shell` are run by the product itself and not typed. The shim is
 the *default* action because `DefaultShell` is a bare path and cannot carry a subcommand: a
 known verb in first position selects a subcommand, anything else is the shim.
 
@@ -23,7 +23,7 @@ known verb in first position selects a subcommand, anything else is the shim.
 | `install-sshd <generation>` | `provision`, `provision::sshd_task` | the hidden verb of the task `ssh-broker-install-sshd`, as SYSTEM: `install`'s sshd step (the drop-in, the `Include` and the restart of sshd), done only when `generation` is the ticket in `install-sshd.step`. It writes every line of the step, as a note or a warning, to `install-sshd.log` in the install directory, and its error, when it fails, to `install-sshd.err`; `install` runs it as a task so the step finishes even if `install` is ended (see README, the sshd step) |
 | `doctor-probe` | `provision` | the child the **agent** spawns in its interactive session, driven through the relay by `doctor` |
 | `session-host` | `session_host` | the child an administrator's **agent** starts on its interactive logon, one per unelevated session: it creates the session's program (and its pseudoconsole) there, which the agent's own token cannot, and hands the program back to the agent, which relays, waits and tears down as for any other |
-| `console-fallback [--login] <handle>` | `shim`, `shim_pty`, `handoff` | the program of a terminal session through the agent that has something to say first (a notice of the login's, or a shell that cannot be used): reads the notices and the command from the pipe handle the agent gave it alone (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`) until the agent closes its end, prints them on its pseudoconsole (which clears anything written ahead of it), runs the session there through the shell it works out itself, as the shim does without an agent (`shim::run_shell`), and exits with its code; it keeps through Ctrl+C for the shell, and when it cannot read the pipe it runs the shell for a login (`--login`) and exits 255 for a command |
+| `session-shell [--login] <handle>` | `shim`, `shim_pty`, `handoff` | the program of a terminal session through the agent that has something to say first (a notice of the login's, or a shell that cannot be used): reads the notices and the command from the pipe handle the agent gave it alone (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`) until the agent closes its end, prints them on its pseudoconsole (which clears anything written ahead of it), runs the session there through the shell it works out itself, as the shim does without an agent (`shim::run_shell`), and exits with its code; it keeps through Ctrl+C for the shell, and when it cannot read the pipe it runs the shell for a login (`--login`) and exits 255 for a command |
 
 Supporting modules: `protocol` (frame codec and handshake), `relay` (transport-agnostic
 pumping), `afunix` + `acl` (the socket and its security boundary), `socket_loc` + `userdir` (where a

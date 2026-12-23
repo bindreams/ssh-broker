@@ -1,4 +1,4 @@
-//! Starting the hidden `console-fallback` verb with its session in an inherited pipe.
+//! Starting the hidden `session-shell` verb with its session in an inherited pipe.
 
 use std::path::Path;
 
@@ -28,7 +28,7 @@ pub(super) fn start<T>(
     let exe = exe.to_string_lossy();
     let verb_line = |handle: usize| {
         let value = handle.to_string();
-        let mut args: Vec<&str> = vec![&exe, "console-fallback"];
+        let mut args: Vec<&str> = vec![&exe, crate::route::SESSION_SHELL_VERB];
         if request.command.is_none() {
             args.push("--login");
         }

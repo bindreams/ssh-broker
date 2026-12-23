@@ -573,7 +573,7 @@ fn agent_gives_prompt_never_and_auto_approve_the_stepped_down_token_at_high() {
             Some("whoami"),
         );
         at_high(&format!("stepped-pty-{n}"), policy, TestHost::new(), Mode::Pty, None);
-        // A shell that cannot be used is started through the `console-fallback` verb first, and that start is
+        // A shell that cannot be used is started through the `session-shell` verb first, and that start is
         // given the token too.
         at_high(&format!("stepped-verb-{n}"), policy, broken(), Mode::Pty, None);
         assert_eq!(

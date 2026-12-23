@@ -487,7 +487,7 @@ pub struct LocalChild {
 /// job so the child dies with the session. With `as_user` the child has that token, not ours. Callers
 /// [`ignore_ctrl_c`] first: the child shares the console.
 ///
-/// This is the path of every session the shim runs itself, and of the `console-fallback` verb's. The line is already
+/// This is the path of every session the shim runs itself, and of the `session-shell` verb's. The line is already
 /// the shell's: `shim::run_shell` built it with the same planner the agent uses, so the command reaches the shell packed as it
 /// would have been under the agent. The child writes raw to sshd's pipes, exactly as the original
 /// DefaultShell did.
@@ -621,7 +621,7 @@ extern "system" fn ctrl_handler(event: u32) -> windows::core::BOOL {
     (event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT).into()
 }
 
-/// `console-fallback`: say on this console what the agent handed over through the pipe handle `handle` (see
+/// `session-shell`: say on this console what the agent handed over through the pipe handle `handle` (see
 /// [`crate::handoff`]), then run the session on it as the shim runs one without an agent ([`run_shell`]), but with
 /// this process's own token, which the agent chose. Returns the session's exit code, or 255, this crate's code for a
 /// broker-side failure, when it cannot be run.
@@ -637,7 +637,7 @@ extern "system" fn ctrl_handler(event: u32) -> windows::core::BOOL {
 ///
 /// When the pipe cannot be read, the error is printed on the console. A login (`login`) still gets its shell, because
 /// a broken hand-off must not become a lockout; a command exits 255.
-pub fn console_fallback(handle: usize, login: bool) -> i32 {
+pub fn session_shell(handle: usize, login: bool) -> i32 {
     // First, so that no Ctrl+C ends this process, and with it the session's job, while the hand-off
     // is read.
     ignore_ctrl_c();

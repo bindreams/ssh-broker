@@ -1,8 +1,8 @@
 //! argv dispatch.
 //!
 //! The **shim** (the SSH `DefaultShell`) is the default action; `agent`/`install`/
-//! `doctor` are explicit verbs (and `install-sshd`, `doctor-probe`, `console-fallback` and `session-host` hidden
-//! ones).
+//! `doctor` are explicit verbs (and `install-sshd`, `doctor-probe`, `session-host` and `session-shell` hidden
+//! ones: the last two run a session's program for the agent).
 //! `DefaultShell` is a bare path and cannot carry a subcommand argument, which is exactly why the shim is the
 //! default: a known verb in first position selects a subcommand, anything else (bare, or sshd's `-c "cmd"`) is
 //! the shim.
@@ -19,6 +19,10 @@ pub const INSTALL_SSHD_VERB: &str = "install-sshd";
 /// The hidden verb of a session host, which the agent names in the command line it starts one with
 /// (see `session_host`).
 pub const SESSION_HOST_VERB: &str = "session-host";
+
+/// The hidden verb that runs a terminal session with something to say first, which the agent names in the command line
+/// it starts one with (see `handoff`).
+pub const SESSION_SHELL_VERB: &str = "session-shell";
 
 /// The flag of [`BackgroundArgs::unelevated_logon`], which the shim passes and the route reads.
 pub const UNELEVATED_LOGON_FLAG: &str = "--unelevated-logon";
@@ -57,7 +61,7 @@ pub enum Route {
     /// value of an inherited pipe that holds the notices and the session's command (see `handoff`); the verb prints
     /// the notices on its console, runs the session there and exits with its code. `login`: the session has no
     /// command, for a verb that cannot read the pipe.
-    ConsoleFallback {
+    SessionShell {
         handle: usize,
         login: bool,
     },
@@ -71,7 +75,7 @@ pub enum Verb {
     Agent,
     Logout,
     Elevate,
-    ConsoleFallback,
+    SessionShell,
     SessionHost,
     DoctorProbe,
     InstallSshd,
@@ -144,9 +148,9 @@ pub fn route(args: &[String], command_line: &str) -> Route {
         },
         Some("doctor") => Route::Doctor,
         Some("doctor-probe") => probe_link(&args[1..]).map_or(Route::Usage(Verb::DoctorProbe), Route::DoctorProbe),
-        Some("console-fallback") => console_fallback_args(&args[1..])
-            .map_or(Route::Usage(Verb::ConsoleFallback), |(handle, login)| {
-                Route::ConsoleFallback { handle, login }
+        Some(SESSION_SHELL_VERB) => session_shell_args(&args[1..])
+            .map_or(Route::Usage(Verb::SessionShell), |(handle, login)| {
+                Route::SessionShell { handle, login }
             }),
         Some(SESSION_HOST_VERB) if args.len() == 1 => Route::SessionHost,
         Some(SESSION_HOST_VERB) => Route::Usage(Verb::SessionHost),
@@ -179,7 +183,7 @@ fn probe_link(rest: &[String]) -> Option<ProbeLink> {
 }
 
 /// `[--login] <handle>`: the value of the inherited pipe handle, and whether the session is a login.
-fn console_fallback_args(rest: &[String]) -> Option<(usize, bool)> {
+fn session_shell_args(rest: &[String]) -> Option<(usize, bool)> {
     let (login, handle) = match rest {
         [handle] => (false, handle),
         [flag, handle] if flag == "--login" => (true, handle),

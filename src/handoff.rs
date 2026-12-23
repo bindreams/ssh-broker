@@ -1,9 +1,9 @@
-//! What the agent writes into the pipe it hands the hidden `console-fallback` verb: what to say, and the session to
+//! What the agent writes into the pipe it hands the hidden `session-shell` verb: what to say, and the session to
 //! run.
 //!
 //! A pseudoconsole clears the screen after anything written ahead of its program, so the agent starts the verb there
 //! when it has something to say: the verb says it from inside the console and then runs the session's shell, which it
-//! works out itself (`shim_pty::console_fallback`). The command can be as long as `CreateProcessW` takes, which leaves
+//! works out itself (`shim_pty::session_shell`). The command can be as long as `CreateProcessW` takes, which leaves
 //! no room for it in the verb's own command line; the verb reads all of it from an inherited pipe until the agent
 //! closes its end.
 

@@ -2028,7 +2028,7 @@ fn the_shims_own_wake_record_is_of_a_kind_the_relay_never_forwards() {
 
 // The root process of a console keeps running through Ctrl+C -----------------------------
 
-/// A shell started under the shim, or under the `console-fallback` verb in a pseudoconsole, shares the
+/// A shell started under the shim, or under the `session-shell` verb in a pseudoconsole, shares the
 /// console with the process that started it, and a Ctrl+C is raised in every process on the console. The
 /// shell answers it itself (cmd.exe clears its line, a running program ends); the process that started the
 /// shell must stay, or the session ends with it.

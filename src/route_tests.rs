@@ -400,45 +400,45 @@ fn doctor_probe_takes_the_directory_to_make_a_junction_in_or_to_follow() {
 /// inherited, and `--login` before it for a session without a command; any other shape is a usage
 /// error, never the shim.
 #[test]
-fn console_fallback_takes_the_value_of_its_handle() {
+fn session_shell_takes_the_value_of_its_handle() {
     let args = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
     assert_eq!(
-        route(&args(&["console-fallback", "1234"]), "ignored"),
-        Route::ConsoleFallback {
+        route(&args(&["session-shell", "1234"]), "ignored"),
+        Route::SessionShell {
             handle: 1234,
             login: false
         }
     );
     assert_eq!(
-        route(&args(&["console-fallback", "--login", "88"]), "ignored"),
-        Route::ConsoleFallback {
+        route(&args(&["session-shell", "--login", "88"]), "ignored"),
+        Route::SessionShell {
             handle: 88,
             login: true
         }
     );
     for args in [
-        vec!["console-fallback"],
-        vec!["console-fallback", "a notice", "cmd.exe"],
-        vec!["console-fallback", "C:/a b/file"],
-        vec!["console-fallback", "-1"],
+        vec!["session-shell"],
+        vec!["session-shell", "a notice", "cmd.exe"],
+        vec!["session-shell", "C:/a b/file"],
+        vec!["session-shell", "-1"],
         // A NULL handle is never valid; a sign is not part of a handle's value; a value that does not
         // fit is not one.
-        vec!["console-fallback", "0"],
-        vec!["console-fallback", "00"],
-        vec!["console-fallback", "+5"],
-        vec!["console-fallback", "-0"],
-        vec!["console-fallback", "18446744073709551616"],
-        vec!["console-fallback", "99999999999999999999999999"],
-        vec!["console-fallback", "--login", "0"],
-        vec!["console-fallback", "--login", "+5"],
-        vec!["console-fallback", ""],
-        vec!["console-fallback", " 5"],
-        vec!["console-fallback", "--login"],
-        vec!["console-fallback", "--login", "x"],
-        vec!["console-fallback", "12", "--login"],
+        vec!["session-shell", "0"],
+        vec!["session-shell", "00"],
+        vec!["session-shell", "+5"],
+        vec!["session-shell", "-0"],
+        vec!["session-shell", "18446744073709551616"],
+        vec!["session-shell", "99999999999999999999999999"],
+        vec!["session-shell", "--login", "0"],
+        vec!["session-shell", "--login", "+5"],
+        vec!["session-shell", ""],
+        vec!["session-shell", " 5"],
+        vec!["session-shell", "--login"],
+        vec!["session-shell", "--login", "x"],
+        vec!["session-shell", "12", "--login"],
     ] {
         let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
-        assert_eq!(route(&args, "ignored"), Route::Usage(Verb::ConsoleFallback), "{args:?}");
+        assert_eq!(route(&args, "ignored"), Route::Usage(Verb::SessionShell), "{args:?}");
     }
 }
 
@@ -462,7 +462,7 @@ fn a_command_named_like_a_verb_is_still_shim_exec() {
         "install",
         "doctor",
         "doctor-probe",
-        "console-fallback",
+        "session-shell",
         "session-host",
         "logout",
         "elevate",

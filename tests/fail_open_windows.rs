@@ -392,20 +392,20 @@ fn run_session_without_command(home: &Home) {
 
 // The verb that runs a terminal session through the agent =====
 
-/// What a run of `console-fallback` left: its exit code, and its stdout and stderr in the order they were written.
+/// What a run of `session-shell` left: its exit code, and its stdout and stderr in the order they were written.
 struct VerbRun {
     code: Option<i32>,
     shown: String,
 }
 
-/// Run `console-fallback` the way the agent does: with the read end of a pipe inherited and its value as
+/// Run `session-shell` the way the agent does: with the read end of a pipe inherited and its value as
 /// the argument, then `send` the hand-off. The verb's stdin is empty, and `home` configures the shell.
 fn run_verb(home: &Home, login: bool, send: impl FnOnce(ssh_broker::winutil::Handoff)) -> VerbRun {
     use std::io::Read as _;
     let pipe = ssh_broker::winutil::Handoff::new(0).expect("make the hand-off pipe");
     let (mut output, both) = std::io::pipe().expect("make the output pipe");
     let mut verb = std::process::Command::new(env!("CARGO_BIN_EXE_ssh-broker"));
-    verb.arg("console-fallback");
+    verb.arg("session-shell");
     if login {
         verb.arg("--login");
     }
@@ -414,13 +414,13 @@ fn run_verb(home: &Home, login: bool, send: impl FnOnce(ssh_broker::winutil::Han
         .stdin(std::process::Stdio::null())
         .stdout(both.try_clone().expect("copy the output pipe"))
         .stderr(both);
-    let mut child = verb.spawn().expect("start console-fallback");
+    let mut child = verb.spawn().expect("start session-shell");
     drop(verb); // its ends of the output pipe
     send(pipe);
     let mut shown = Vec::new();
     output.read_to_end(&mut shown).expect("read the verb's output");
     VerbRun {
-        code: child.wait().expect("wait for console-fallback").code(),
+        code: child.wait().expect("wait for session-shell").code(),
         shown: String::from_utf8_lossy(&shown).into_owned(),
     }
 }
@@ -453,7 +453,7 @@ fn assert_in_order(shown: &str, texts: &[&str]) {
 /// The verb finds the shell itself, by the configuration in its own environment, and packs the command as the client
 /// sent it.
 #[test]
-fn console_fallback_runs_the_session_through_the_configured_shell() {
+fn session_shell_runs_the_session_through_the_configured_shell() {
     for (command, arguments) in [(Some("echo \"a  b\" c"), " -c echo \"a  b\" c"), (None, "")] {
         let home = Home::probe_shell("sb-verb-probe");
         let run = run_verb(&home, command.is_none(), handed(&["the notice"], command));
@@ -466,7 +466,7 @@ fn console_fallback_runs_the_session_through_the_configured_shell() {
 }
 
 #[test]
-fn console_fallback_says_the_notices_a_line_each_then_runs_the_command_and_exits_with_its_code() {
+fn session_shell_says_the_notices_a_line_each_then_runs_the_command_and_exits_with_its_code() {
     let home = Home::with_config("sb-verb-code", "shell: cmd.exe\n");
     let run = run_verb(
         &home,
@@ -484,7 +484,7 @@ fn console_fallback_says_the_notices_a_line_each_then_runs_the_command_and_exits
 /// A configured shell that is there and cannot start is no lockout: the warning follows the notice, and the built-in
 /// `cmd.exe` runs the session.
 #[test]
-fn console_fallback_replaces_a_configured_shell_that_cannot_start_after_the_notice_and_a_warning() {
+fn session_shell_replaces_a_configured_shell_that_cannot_start_after_the_notice_and_a_warning() {
     let home = Home::probe_shell("sb-verb-stub");
     std::fs::write(home.probe(), b"MZ").unwrap(); // no program any more
     let run = run_verb(
@@ -504,7 +504,7 @@ fn console_fallback_replaces_a_configured_shell_that_cannot_start_after_the_noti
 
 /// A shell whose DLL is missing starts, says nothing and ends with the loader's status. The verb says so, once.
 #[test]
-fn console_fallback_reports_a_shell_that_ends_with_dll_not_found_once() {
+fn session_shell_reports_a_shell_that_ends_with_dll_not_found_once() {
     use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetErrorMode};
     // SAFETY: no pointers. This process's own mode, which the children inherit, so that the loader ends the program
     // instead of raising a box.
@@ -520,7 +520,7 @@ fn console_fallback_reports_a_shell_that_ends_with_dll_not_found_once() {
 
 /// A session that cannot be run is the broker's failure (255), and says why.
 #[test]
-fn console_fallback_with_a_command_too_long_for_a_line_exits_255() {
+fn session_shell_with_a_command_too_long_for_a_line_exits_255() {
     let home = Home::probe_shell("sb-verb-long");
     let run = run_verb(&home, false, handed(&[], Some(&"x".repeat(40_000))));
     assert_eq!(run.code, Some(255), "{}", run.shown);
@@ -530,7 +530,7 @@ fn console_fallback_with_a_command_too_long_for_a_line_exits_255() {
 
 /// A hand-off that is cut short is never read as a shorter command. A command runs nothing and exits 255.
 #[test]
-fn console_fallback_with_a_hand_off_cut_short_runs_nothing_for_a_command() {
+fn session_shell_with_a_hand_off_cut_short_runs_nothing_for_a_command() {
     let home = Home::probe_shell("sb-verb-cut");
     let bytes = hand_off(&["the notice"], Some("echo must-not-run"));
     let run = run_verb(&home, false, |pipe| pipe.send(&bytes[..bytes.len() / 2]).unwrap());
@@ -541,7 +541,7 @@ fn console_fallback_with_a_hand_off_cut_short_runs_nothing_for_a_command() {
 
 /// ...and a login still gets its shell, so a broken hand-off is no lockout.
 #[test]
-fn console_fallback_with_an_unreadable_hand_off_starts_the_configured_shell_for_a_login() {
+fn session_shell_with_an_unreadable_hand_off_starts_the_configured_shell_for_a_login() {
     let home = Home::probe_shell("sb-verb-unread");
     let run = run_verb(&home, true, |pipe| pipe.send(b"").unwrap());
     assert_eq!(run.code, Some(0), "{}", run.shown);
@@ -570,7 +570,7 @@ fn read_console_until(output: isize, seen: &mut String, needle: &str) {
 /// The test clears the "ignore Ctrl+C" setting it may have inherited from whatever ran it, so the verb and
 /// probe start as from a clean process.
 #[test]
-fn console_fallback_stays_through_a_ctrl_c_that_the_shell_answers() {
+fn session_shell_stays_through_a_ctrl_c_that_the_shell_answers() {
     use ssh_broker::conpty::{Program, PtySession, write_all_handle};
     use ssh_broker::vtinput::{KeyEvent, encode_key_event};
     use ssh_broker::winutil::SessionToken;
@@ -586,7 +586,7 @@ fn console_fallback_stays_through_a_ctrl_c_that_the_shell_answers() {
     let verb_line = |handle: usize| {
         join_args(&[
             env!("CARGO_BIN_EXE_ssh-broker"),
-            "console-fallback",
+            "session-shell",
             "--login",
             &handle.to_string(),
         ])

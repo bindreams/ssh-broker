@@ -63,7 +63,7 @@ fn the_verb_names_its_parents_value_of_the_handle_and_reads_the_session_from_it(
     for command in [Some(long.as_str()), None] {
         let request = request(command);
         let (routed, got) = given(&request);
-        let Route::ConsoleFallback { handle, login } = routed else {
+        let Route::SessionShell { handle, login } = routed else {
             panic!("{routed:?}")
         };
         assert_eq!(handle, 4711, "the line names another value than its parent has");

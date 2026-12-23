@@ -1419,7 +1419,7 @@ fn a_shell_launch_runs_the_command_through_the_configured_shell() {
 
 /// A command without a terminal whose shell cannot be used falls to the real `cmd.exe`, after one
 /// warning and before any output of the command. A terminal session's warning is printed inside
-/// its pseudoconsole by `console-fallback`, which these tests cannot run (the test binary is not
+/// its pseudoconsole by `session-shell`, which these tests cannot run (the test binary is not
 /// the broker); `tests/shell_sshd_windows.rs` covers it.
 #[test]
 fn a_broken_config_sends_one_warning_then_runs_cmd_exe() {

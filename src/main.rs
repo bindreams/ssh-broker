@@ -35,7 +35,7 @@ fn main() -> anyhow::Result<()> {
         Route::InstallSshd(generation) => provision::install_sshd(generation),
         Route::Doctor => provision::doctor(),
         Route::DoctorProbe(link) => provision::doctor_probe(link),
-        Route::ConsoleFallback { handle, login } => console_fallback_command(handle, login),
+        Route::SessionShell { handle, login } => session_shell_command(handle, login),
         Route::SessionHost => session_host_command(),
     }
 }
@@ -45,7 +45,7 @@ fn usage(verb: Verb) -> &'static str {
         Verb::Agent => "usage: ssh-broker agent [--background [--expect-user <sid>] [--unelevated-logon]]",
         Verb::Logout => "usage: ssh-broker logout",
         Verb::Elevate => ssh_broker::offer::text::elevate_usage(),
-        Verb::ConsoleFallback => "usage: ssh-broker console-fallback [--login] <handle> (internal)",
+        Verb::SessionShell => "usage: ssh-broker session-shell [--login] <handle> (internal)",
         Verb::SessionHost => "usage: ssh-broker session-host (internal: the agent starts it for a session)",
         Verb::InstallSshd => {
             "usage: ssh-broker install-sshd <generation> (internal: the task that install starts runs it)"
@@ -56,17 +56,17 @@ fn usage(verb: Verb) -> &'static str {
     }
 }
 
-/// `console-fallback`: print what the agent handed over through the inherited pipe `handle` on this console, run the
+/// `session-shell`: print what the agent handed over through the inherited pipe `handle` on this console, run the
 /// session there and exit with its code. The agent starts this as the program of a pseudoconsole, because anything it
 /// writes to one ahead of its program is cleared (see `agent::launch`). `login`: the session has no command.
 #[cfg(windows)]
-fn console_fallback_command(handle: usize, login: bool) -> anyhow::Result<()> {
-    std::process::exit(ssh_broker::shim_pty::console_fallback(handle, login))
+fn session_shell_command(handle: usize, login: bool) -> anyhow::Result<()> {
+    std::process::exit(ssh_broker::shim_pty::session_shell(handle, login))
 }
 
 #[cfg(not(windows))]
-fn console_fallback_command(_handle: usize, _login: bool) -> anyhow::Result<()> {
-    anyhow::bail!("console-fallback runs a session for the agent and runs only on Windows")
+fn session_shell_command(_handle: usize, _login: bool) -> anyhow::Result<()> {
+    anyhow::bail!("session-shell runs a session for the agent and runs only on Windows")
 }
 
 #[cfg(windows)]
