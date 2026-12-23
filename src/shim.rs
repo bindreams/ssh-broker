@@ -462,19 +462,14 @@ pub fn decide_fallback(connect_err: bool) -> Fallback {
 }
 
 /// Fail open: run the session locally, through the same shell and with the same packing as the
-/// agent would have used, and return the exit code. `start` starts a line; `finish` waits for what
-/// it started and returns its exit code. Only a failed `start` falls back to another line: once
-/// the shell runs, a failure of `finish` is reported and nothing is run again.
+/// agent would have used ([`run_shell`]), and return the exit code.
 ///
 /// Starts the session's lines with what [`crate::account::step_down`] returns for `unelevate(asked)`, called
 /// once and first: `Refused` prints [`text::always_below_high`] and exits 255; an error is refused with
 /// [`text::unelevated_unavailable`] when the login asked for a level; `Fallback` runs the shell with sshd's
 /// token after [`text::unelevated_fallback`]. A replacement line is started with the same token.
 ///
-/// The shell is resolved here, in the shim's own environment (`host`), by the one function the agent
-/// uses ([`shell::plan`]). When the configured shell cannot be used, the built-in `cmd.exe` runs
-/// instead and the reason goes to `stderr` first. A line that cannot be made, or a spawn that
-/// fails, exits 255: this crate's code for a broker-side failure, which 1 would hide among a
+/// A session that cannot be run exits 255: this crate's code for a broker-side failure, which 1 would hide among a
 /// command's own failures.
 pub fn fail_open<T, K>(
     host: &dyn shell::Host,
@@ -518,48 +513,46 @@ pub fn fail_open<T, K>(
             return 255;
         }
     };
-    let plan = match shell::plan(host, &session) {
-        Ok(plan) => plan,
+    match run_shell(host, &session, stderr, |line| start(line, token.as_ref()), finish) {
+        Ok(code) => code,
         Err(e) => {
-            tracing::error!("fail-open could not make the shell's command line: {e:#}");
             tell(stderr, &format!("ssh-broker: could not run the command locally: {e:#}"));
-            return 255;
-        }
-    };
-    if let Some(notice) = plan.notice() {
-        tracing::warn!("{notice}");
-        tell(stderr, &notice);
-    }
-    // A replacement for a shell that cannot start is warned about by `start_or_fall_back` just before
-    // it starts.
-    let started = shell::start_or_fall_back(
-        host,
-        &session,
-        &plan,
-        |line| start(line, token.as_ref()),
-        |replacement| {
-            if let Some(notice) = replacement.notice() {
-                tracing::warn!("{notice}");
-                tell(&mut *stderr, &notice);
-            }
-        },
-    )
-    .and_then(|(started, configured)| finish(started).map(|code| (code, configured)));
-    match started {
-        Ok((code, configured)) => {
-            // A configured shell that ends with the loader's "DLL not found" status has said nothing.
-            if let Some(notice) = configured.and_then(|shell| shell.exit_notice(code)) {
-                tracing::warn!("{notice}");
-                tell(stderr, &notice);
-            }
-            code
-        }
-        Err(e) => {
-            tracing::error!("fail-open spawn of {:?} failed: {e:?}", plan.command_line);
-            tell(stderr, &format!("ssh-broker: could not run the command locally: {e}"));
             255
         }
     }
+}
+
+/// Run `session` through the user's configured shell and return its exit code: the shell is resolved in `host`, this
+/// process's own environment, by the one function the agent uses ([`shell::plan`]). `start` starts a line; `finish`
+/// waits for what it started and returns its exit code. Only a failed `start` falls back to another line: once the
+/// shell runs, a failure of `finish` is the error and nothing is run again.
+///
+/// A warning goes to `stderr` ahead of the built-in `cmd.exe` when the configured shell cannot be used, and after a
+/// configured shell that ends with the loader's "DLL not found" status, which has said nothing itself. An error is
+/// logged and not printed: that is the caller's.
+pub fn run_shell<T>(
+    host: &dyn shell::Host,
+    session: &Session<'_>,
+    stderr: &mut dyn Write,
+    start: impl FnMut(&str) -> Result<T, shell::StartError>,
+    finish: impl FnOnce(T) -> anyhow::Result<i32>,
+) -> anyhow::Result<i32> {
+    let mut warn = |notice: Option<String>| {
+        if let Some(notice) = notice {
+            tracing::warn!("{notice}");
+            let _ = writeln!(stderr, "{notice}");
+        }
+    };
+    let plan = shell::plan(host, session)
+        .inspect_err(|e| tracing::error!("could not make the shell's command line: {e:#}"))?;
+    warn(plan.notice());
+    // A replacement for a shell that cannot start is warned about just before it starts.
+    let (code, configured) =
+        shell::start_or_fall_back(host, session, &plan, start, |replacement| warn(replacement.notice()))
+            .and_then(|(started, configured)| finish(started).map(|code| (code, configured)))
+            .inspect_err(|e| tracing::error!("could not run {:?}: {e:?}", plan.command_line))?;
+    warn(configured.and_then(|shell| shell.exit_notice(code)));
+    Ok(code)
 }
 
 /// Map the relay outcome to the shim's process exit code. A clean exit propagates the child's

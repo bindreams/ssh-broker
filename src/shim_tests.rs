@@ -3,7 +3,7 @@
 //! PTY path (raw mode, `ReadConsoleInputW`) is exercised on a real Windows host end-to-end.
 use super::{
     ExecOutSink, Fallback, MouseModeSniffer, XtwinopsFilter, decide_fallback, fail_open, is_blank_command,
-    make_handshake, map_outcome, size_to_resize, spawn_line,
+    make_handshake, map_outcome, run_shell, size_to_resize, spawn_line,
 };
 use crate::protocol::{
     ElevationPolicy, ExitCode, FrameKind, FrameReader, Handshake, Launch, Mode, Resize, Stream, read_one_frame,
@@ -1215,6 +1215,28 @@ fn fail_open_runs_cmd_exe_and_warns_when_the_shell_exists_and_cannot_start() {
         );
         assert_eq!(text.matches("cannot use the shell").count(), 1, "{text:?}");
     }
+}
+
+/// The failure line is the caller's: `run_shell` hands the error back with its causes and prints only the shell's
+/// warnings.
+#[test]
+fn run_shell_returns_the_failure_and_prints_only_the_warning() {
+    let mut stderr = Vec::new();
+    let error = run_shell(
+        &pwsh_host(),
+        &crate::shell::Session::Interactive,
+        &mut stderr,
+        |line| -> Result<(), StartError> { Err(StartError::Program(anyhow::anyhow!("refused {line}"))) },
+        |()| panic!("nothing started"),
+    )
+    .unwrap_err();
+    assert_eq!(format!("{error:#}"), format!("refused {SYSTEM_CMD}"));
+    let text = String::from_utf8(stderr).unwrap();
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(
+        text.contains("cannot use the shell from") && text.contains("pwsh.exe"),
+        "{text}"
+    );
 }
 
 const DLL_NOT_FOUND: i32 = 0xC000_0135_u32 as i32;
