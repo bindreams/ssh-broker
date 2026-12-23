@@ -444,8 +444,9 @@ fn built_in_plan(host: &dyn Host, session: &Session<'_>, problem: Option<Problem
 /// that names the file, the value and the OS error. `warn` gets that replacement plan
 /// ([`Plan::notice`]) just before it is started, so the warning precedes the shell. Any other
 /// failure, a failure of the built-in itself and a failure of the replacement are the error: there
-/// is nothing left to fall to, and one try is all each gets. An error of `spawn` is returned as it is. Alongside what started comes the
-/// configured shell it is, when it is one (not the built-in, and not a replacement for one).
+/// is nothing left to fall to, and one try is all each gets. An error of `spawn` is returned as it is.
+/// Alongside what started comes the configured shell it is, when it is one (not the built-in, and not a
+/// replacement for one).
 pub fn start_or_fall_back<T>(
     host: &dyn Host,
     session: &Session<'_>,
