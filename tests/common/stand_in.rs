@@ -10,6 +10,7 @@ use std::process::Command;
 use ssh_broker::autologin::{PasswordSource, WindowsEnv};
 use ssh_broker::socket_loc::SocketLocation;
 use ssh_broker::socket_watch::SocketWatch;
+use ssh_broker::winutil::{Handoff, inheritable_nul};
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{
     CREATE_PROCESS_LOGON_FLAGS, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
@@ -109,7 +110,7 @@ impl Kit {
     }
 }
 
-/// The stand-in shim, running as `account`'s network token (the token sshd gives it).
+/// The stand-in shim (the kit's `helper`, which starts the kit's `exe` as the agent), running as `account`'s network token (the token sshd gives it).
 pub struct ShimRun {
     pub process: Spawned,
     pub result: String,
@@ -133,7 +134,7 @@ pub fn start_shim_typing(
 ) -> ShimRun {
     start_shim_with(kit, typed, hold, before_resume, |command_line| {
         account.spawn_with(
-            &kit.exe,
+            &kit.helper,
             command_line,
             kit.dir(),
             &[kit.dir().to_path_buf()],
@@ -153,7 +154,7 @@ pub fn start_shim_as_service(
     before_resume: impl FnOnce(&Spawned),
 ) -> ShimRun {
     start_shim_with(kit, &account.password, hold, before_resume, |command_line| {
-        account.spawn_as_service(&kit.exe, command_line, kit.dir(), &[kit.dir().to_path_buf()])
+        account.spawn_as_service(&kit.helper, command_line, kit.dir(), &[kit.dir().to_path_buf()])
     })
 }
 
@@ -170,7 +171,7 @@ fn start_shim_with(
     if hold {
         std::fs::write(kit.path("shim.hold"), "").unwrap();
     }
-    let command_line = format!("\"{}\" shim \"{}\"", kit.exe.display(), kit.dir().display());
+    let command_line = format!("\"{}\" shim \"{}\"", kit.helper.display(), kit.dir().display());
     let process = spawn(&command_line);
     before_resume(&process);
     process.resume();
@@ -253,6 +254,24 @@ impl RealAgent {
             None,
         );
         process.resume();
+        RealAgent { process }
+    }
+
+    /// [`RealAgent::start`] for an agent that expects an interactive logon and gets `sent` in place of its handle.
+    pub fn start_awaiting_a_logon(kit: &Kit, account: &Account, sent: &[u8]) -> RealAgent {
+        let pipe = Handoff::new(0).expect("make the agent's input");
+        let nul = inheritable_nul().expect("open NUL");
+        let process = account.spawn_with_stdio(
+            &kit.exe,
+            &format!("{} --unelevated-logon", Self::command_line(kit, &account.sid_text)),
+            kit.dir(),
+            &[],
+            CREATE_PROCESS_LOGON_FLAGS(0),
+            None,
+            Some([pipe.read().0, nul.0, nul.0]),
+        );
+        process.resume();
+        pipe.send(sent).expect("send to the agent's input");
         RealAgent { process }
     }
 

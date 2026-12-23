@@ -872,6 +872,57 @@ fn a_session_whose_host_fails_is_started_on_the_cut_token_with_a_warning() {
     }
 }
 
+/// After the host's failure the session is an ordinary one on the cut token: its output and its exit code arrive, after
+/// the warning. The verb is refused in a terminal, since this test's program has none, so the warning comes ahead of the
+/// shell's output as frames.
+#[test]
+fn a_session_whose_host_fails_runs_on_the_cut_token_after_one_warning() {
+    let _serial = STARTS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (tag, mode) in [("exec", Mode::Exec), ("pty", Mode::Pty)] {
+        let hooks = Hooks {
+            start_exec: |line, cwd, token, env| match token {
+                SessionToken::Interactive(_) => Err(StartError::Host(anyhow::anyhow!("the host is gone"))),
+                SessionToken::Cut(_) => ExecChild::spawn(line, cwd, token, env),
+                SessionToken::Own => panic!("an unelevated login got the agent's own token"),
+            },
+            start_pty: |program, cols, rows, cwd, token, env| match (token, program) {
+                (SessionToken::Interactive(_), _) => Err(StartError::Host(anyhow::anyhow!("the host is gone"))),
+                (SessionToken::Cut(_), Program::WithHandle { .. }) => {
+                    Err(StartError::Program(anyhow::anyhow!("no verb here")))
+                }
+                (SessionToken::Cut(_), program) => PtySession::spawn(program, cols, rows, cwd, token, env),
+                (SessionToken::Own, _) => panic!("an unelevated login got the agent's own token"),
+            },
+            ..hooks_with_a_failing_host(TestHost::new(), |asked, logon| {
+                with_the_logon(asked, logon, cuts_a_token)
+            })
+        };
+        let hs = Handshake {
+            mode,
+            command: Some("cmd.exe /c echo served& exit 7".to_owned()),
+            elevation: None,
+            ..Handshake::pty_default()
+        };
+        let (answer, result) = answered(&format!("host-runs-{tag}"), hooks, move |tx| {
+            write_frame(tx, FrameKind::Handshake, &hs.encode().unwrap()).unwrap();
+            if mode == Mode::Exec {
+                write_data(tx, Stream::Stdin, b"").unwrap();
+            }
+        });
+        result.unwrap();
+        assert_eq!(answer.served, 1, "{tag}");
+        assert_eq!(answer.outcome, Outcome::Exited(7), "{tag}");
+        let warning = crate::offer::text::session_host_failed("the host is gone");
+        let (told, output) = match mode {
+            Mode::Exec => (&answer.stderr, &answer.stdout),
+            _ => (&answer.stdout, &answer.stdout),
+        };
+        assert_eq!(told.matches(&warning).count(), 1, "{tag}: {told}");
+        assert!(told.starts_with(&warning), "{tag}: {told}");
+        assert!(output.contains("served"), "{tag}: {output}");
+    }
+}
+
 /// The start after a failed host is told that first and then what the login brought, and it is the last.
 #[test]
 fn the_start_after_a_failed_host_has_the_cut_token_and_says_so_first() {

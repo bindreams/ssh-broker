@@ -47,7 +47,7 @@ mod whoami_groups;
 use account_fixture::{Account, ServiceLogon, holders};
 use agent_conn::{AgentConn, local_account};
 use stand_in::Kit;
-use whoami_groups::{TokenShown, token_shown};
+use whoami_groups::{TokenShown, logons_shown, token_shown};
 
 /// How long a scheduled start may take before the test calls it failed. The start is an external
 /// event; expiry fails the test and says the task did not start an agent.
@@ -200,10 +200,7 @@ fn stored_task_for_an_administrator_starts_a_session() {
     exec.end_stdin();
     let groups = exec.read_to_end().stdout;
     assert_eq!(token_shown(&groups), TokenShown::new("Medium", "deny-only"), "{groups}");
-    assert!(
-        groups.contains("\"S-1-5-3\"") && !groups.contains("\"S-1-5-4\""),
-        "{groups}"
-    );
+    assert_eq!(logons_shown(&groups), ["batch"], "{groups}");
     logout_with(&kit, &account);
     autologin::off(&mut kit.autologin_env(&account.password), &local).unwrap();
 }

@@ -42,12 +42,15 @@ mod process_list;
 mod session_end;
 #[path = "common/stand_in.rs"]
 mod stand_in;
+#[path = "common/whoami_groups.rs"]
+mod whoami_groups;
 
 use account_fixture::Account;
 use agent_conn::{AgentConn, BackgroundAgent};
 use job::KillOnCloseJob;
 use stand_in::file_signal::FileWaited;
 use stand_in::{Kit, RealAgent, SeclogonGuard, start_shim, start_shim_as_service, start_shim_typing};
+use whoami_groups::{TokenShown, logons_shown, token_shown};
 
 /// The product's view of a fixture account.
 fn account_of(account: &Account) -> LocalAccount {
@@ -125,7 +128,7 @@ fn an_administrators_shim_sees_the_elevated_agent_it_starts() {
         .unwrap_or_else(|e| panic!("logon failed: {e:?}"));
     assert_eq!(
         started.no_interactive_logon, None,
-        "the agent got the interactive logon"
+        "the logon says its hand-over failed"
     );
     let location = account.socket_location();
     stand_in::wait_for_serving_marker(&location, started.process.0);
@@ -140,6 +143,71 @@ fn an_administrators_shim_sees_the_elevated_agent_it_starts() {
         "agent.error: {}",
         kit.read("agent.error")
     );
+}
+
+/// What `whoami /groups` shows in an unelevated session of `account`'s agent, which must be Medium and no
+/// administrator's.
+fn groups_of_an_unelevated_session(account: &Account) -> String {
+    let mut session = AgentConn::connect(&account.socket_location(), &account.sid);
+    session.start_exec("whoami.exe /groups");
+    session.end_stdin();
+    let done = session.read_to_end();
+    let logs = || stand_in::read_logs(&account.socket_location());
+    assert_eq!(done.exit, Some(0), "{}{}\n{}", done.stdout, done.stderr, logs());
+    assert_eq!(
+        token_shown(&done.stdout),
+        TokenShown::new("Medium", "deny-only"),
+        "{}",
+        done.stdout
+    );
+    done.stdout
+}
+
+/// Elevated (CI only). The interactive logon arrives: the real agent that an administrator's shim starts runs the
+/// unelevated sessions on it.
+/// Covers `logon::start_background_agent` (`Batch`) and `logon_handover` between a shim's token and the real agent; the
+/// production shim's own flow is covered only by `prompt_path_windows.rs`.
+#[test]
+fn the_agent_an_administrators_shim_starts_runs_unelevated_sessions_on_the_interactive_logon() {
+    let _machine = machine::shared();
+    account_fixture::assert_elevated();
+    let kit = Kit::broker_with_helper("rhand");
+    let account = Account::create("rhand", true);
+    shim_logs_on_as(&kit, &account, LogonKind::Batch);
+    let shim = start_shim(&kit, &account, false, |_| {});
+    let shown = groups_of_an_unelevated_session(&account);
+    assert_eq!(
+        logons_shown(&shown),
+        ["interactive"],
+        "{shown}\nshim.result: {}\nshim.log:\n{}\nthe agent's log:\n{}",
+        shim.result,
+        kit.read("shim.log"),
+        stand_in::read_logs(&account.socket_location())
+    );
+}
+
+/// Elevated (CI only). An agent that is promised an interactive logon and gets none (the shim ended, or sent less than
+/// a handle, or one that is not open here) serves all the same, its unelevated sessions on its own logon.
+/// Covers the real agent's `agent::interactive`.
+#[test]
+fn an_agent_that_does_not_get_its_interactive_logon_serves_without_it() {
+    let _machine = machine::shared();
+    account_fixture::assert_elevated();
+    let kit = Kit::copy_of_broker("rnohand");
+    for (tag, sent) in [
+        ("rnh0", &[][..]),
+        ("rnh2", &[1, 2]),
+        ("rnh4", &0x7FFF_FFF0u32.to_le_bytes()),
+    ] {
+        let account = Account::create(tag, true);
+        account.make_administrator();
+        let agent = RealAgent::start_awaiting_a_logon(&kit, &account, sent);
+        stand_in::wait_for_serving_marker(&account.socket_location(), agent.process.process.0);
+        let shown = groups_of_an_unelevated_session(&account);
+        let logs = stand_in::read_logs(&account.socket_location());
+        assert_eq!(logons_shown(&shown), ["network"], "{tag}: {shown}\n{logs}");
+        assert!(logs.contains("no interactive logon"), "{tag}: {logs}");
+    }
 }
 
 /// Elevated (CI only). The interactive logon of an administrator is split by UAC, so the real agent

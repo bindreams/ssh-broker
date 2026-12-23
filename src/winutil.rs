@@ -450,7 +450,7 @@ impl Handoff {
 }
 
 /// `NUL` for writing, inheritable: a child's standard output or error that goes nowhere.
-pub(crate) fn inheritable_nul() -> std::io::Result<OwnedHandle> {
+pub fn inheritable_nul() -> std::io::Result<OwnedHandle> {
     use std::os::windows::io::IntoRawHandle;
     let nul = std::fs::OpenOptions::new().write(true).open("NUL")?;
     let nul = OwnedHandle(HANDLE(nul.into_raw_handle()));

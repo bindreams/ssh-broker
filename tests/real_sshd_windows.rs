@@ -55,7 +55,7 @@ use sshd_rig::{
     Login, Outcome, PROMPT, SHELL_PROMPT, SshSession, no_shell_to_carry, run_client, screen_text, set_stock_shell,
 };
 use stand_in::Kit;
-use whoami_groups::{TokenShown, token_shown};
+use whoami_groups::{TokenShown, logons_shown, token_shown};
 
 /// Elevated (CI only). M8: the shim as sshd's `DefaultShell`, for an account with no session. Beyond the login: the
 /// relayed shell can make a named mutex and PSReadLine does not crash in it; a second connection while the first is
@@ -242,9 +242,14 @@ fn run_command_through_sshd(
     (outcome, shown)
 }
 
-/// `ssh -T host -- remote` asking `asking`, run to its end: the token `remote` (a `whoami /groups`) was started
-/// with, by `server`.
+/// `ssh -T host -- remote` asking `asking`, run to its end, which must be a success: the token `remote` (a
+/// `whoami /groups`) was started with, by `server`.
 fn token_of_command(kit: &Kit, login: &Login<'_>, asking: Option<&str>, remote: &str, server: Server) -> TokenShown {
+    token_shown(&output_of_command(kit, login, asking, remote, server))
+}
+
+/// What `remote` showed, for [`token_of_command`].
+fn output_of_command(kit: &Kit, login: &Login<'_>, asking: Option<&str>, remote: &str, server: Server) -> String {
     let (outcome, shown) = run_command_through_sshd(kit, login, asking, remote, server);
     assert!(
         outcome.code == Some(0),
@@ -253,7 +258,7 @@ fn token_of_command(kit: &Kit, login: &Login<'_>, asking: Option<&str>, remote: 
         outcome.stderr,
         (login.diagnostics())()
     );
-    token_shown(&shown)
+    shown
 }
 
 /// Fail unless a command of a login that sets no variable, run by `server`, can look up the system drive.
@@ -279,6 +284,17 @@ fn token_of_command_with_terminal(
     remote: &str,
     server: Server,
 ) -> TokenShown {
+    token_shown(&output_of_command_with_terminal(kit, login, asking, remote, server))
+}
+
+/// What the terminal showed, for [`token_of_command_with_terminal`].
+fn output_of_command_with_terminal(
+    kit: &Kit,
+    login: &Login<'_>,
+    asking: Option<&str>,
+    remote: &str,
+    server: Server,
+) -> String {
     let mut ssh = login.command_with(asking);
     ssh.arg("-tt").arg("--").arg(remote);
     let before = ran_by_shim(login.account);
@@ -297,7 +313,7 @@ fn token_of_command_with_terminal(
     );
     let said = ran_by_shim(login.account) > before;
     assert_served_by(server, remote, said, &outcome, login);
-    token_shown(&shown)
+    shown
 }
 
 /// What a PowerShell session of the agent says of its own token, typed as a line: `wg-label=<label>
@@ -423,18 +439,26 @@ fn an_administrators_session_through_real_sshd_is_unelevated_unless_the_login_as
         unelevated,
         "the login's own shell is not unelevated"
     );
-    for asking in [None, Some("never"), Some("prompt"), Some("auto-approve")] {
+    for asking in [Some("never"), Some("prompt"), Some("auto-approve")] {
         assert_eq!(
             token_of_command(&kit, &login, asking, "whoami /groups", Server::Agent),
             unelevated,
             "asking {asking:?}"
         );
     }
-    assert_eq!(
-        token_of_command_with_terminal(&kit, &login, None, "whoami /groups", Server::Agent),
-        unelevated,
-        "no variable, with a terminal"
-    );
+    for (what, shown) in [
+        (
+            "a command",
+            output_of_command(&kit, &login, None, "whoami /groups", Server::Agent),
+        ),
+        (
+            "a terminal",
+            output_of_command_with_terminal(&kit, &login, None, "whoami /groups", Server::Agent),
+        ),
+    ] {
+        assert_eq!(token_shown(&shown), unelevated, "no variable, {what}");
+        assert_eq!(logons_shown(&shown), ["interactive"], "{what}:\n{shown}");
+    }
     assert_finds_the_system_drive(&kit, &login, Server::Agent);
     assert_eq!(
         token_of_command(&kit, &login, Some("always"), "whoami /groups", Server::Agent),

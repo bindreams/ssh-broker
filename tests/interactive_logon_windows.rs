@@ -44,12 +44,12 @@ mod process_list;
 mod whoami_groups;
 
 use account_fixture::{Account, SharedDir, Starter, spawn_with_token};
-use whoami_groups::{TokenShown, token_shown};
+use whoami_groups::{TokenShown, logons_shown, token_shown};
 
 const CHILD: &str = "the_agent_of_an_interactive_logon_runs_its_sessions";
 /// The names of the copies in the pair's directory, which the account can run from.
 const BROKER: &str = "ssh-broker.exe";
-const PROBES: [&str; 2] = ["size_probe", "ctrl_probe"];
+const PROBES: [&str; 3] = ["size_probe", "ctrl_probe", "handle_probe"];
 /// The scenario the child is in, for the report on one that hangs.
 const PROGRESS: &str = "progress.txt";
 
@@ -119,6 +119,8 @@ struct Agent {
     logon: InteractiveLogon,
     /// A logon whose sessions have no host to start.
     no_broker: InteractiveLogon,
+    /// One whose hosts end without an answer.
+    mute_broker: InteractiveLogon,
 }
 
 fn agent_logon(name: &str, password: &str, broker: PathBuf) -> InteractiveLogon {
@@ -141,6 +143,8 @@ fn the_agent_of_an_interactive_logon_runs_its_sessions() {
     let agent = Agent {
         logon: agent_logon(name, password, dir.join(BROKER)),
         no_broker: agent_logon(name, password, dir.join("no-broker.exe")),
+        // It wants two numbers as its arguments, and fails.
+        mute_broker: agent_logon(name, password, dir.join("handle_probe.exe")),
         dir: dir.clone(),
     };
     type Scenario = fn(&Agent);
@@ -275,15 +279,14 @@ fn wait_for_exit_of(hosts: Vec<process_list::Member>) {
 
 // The scenarios =====
 
-/// The account's token as `whoami /groups /fo csv` (quoted, so that one SID is not found in another) shows it.
+/// The account's token as `whoami /groups` shows it.
 fn assert_is_the_desktop_s(shown: &str) {
     assert_eq!(token_shown(shown), TokenShown::new("Medium", "deny-only"), "{shown}");
-    assert!(shown.contains("\"S-1-5-4\""), "INTERACTIVE is missing:\n{shown}");
-    assert!(!shown.contains("\"S-1-5-3\""), "BATCH is there:\n{shown}");
+    assert_eq!(logons_shown(shown), ["interactive"], "{shown}");
 }
 
-/// Windows lets the program of `CreateProcessWithTokenW` use the caller's window station and desktop, on every call. An
-/// agent starts a host for each session, so what the first one adds must serve the rest.
+/// `CreateProcessWithTokenW` grants its program the caller's window station and desktop on every call, and an agent
+/// makes one call per session: the access entries must not pile up.
 fn desktop_access(agent: &Agent) {
     let after_a_host = || {
         agent.run(agent.on(), "cmd.exe /c exit", b"");
@@ -420,10 +423,15 @@ fn failures(agent: &Agent) {
         assert!(matches!(error, Some(StartError::Other(_))), "{error:?}");
     }
 
-    // No host at all: not the program's fault.
-    let no_broker = SessionToken::Interactive(&agent.no_broker);
-    let error = ExecChild::spawn("cmd.exe /c exit", None, no_broker, &[]).err();
-    assert!(matches!(error, Some(StartError::Host(_))), "{error:?}");
+    for (what, logon) in [("no host", &agent.no_broker), ("a mute host", &agent.mute_broker)] {
+        let (line, on) = ("cmd.exe /c exit", SessionToken::Interactive(logon));
+        for error in [
+            ExecChild::spawn(line, None, on, &[]).err(),
+            PtySession::spawn(Program::Line(line), 80, 24, None, on, &[]).err(),
+        ] {
+            assert!(matches!(error, Some(StartError::Host(_))), "{what}: {error:?}");
+        }
+    }
 }
 
 fn hand_off(agent: &Agent) {
