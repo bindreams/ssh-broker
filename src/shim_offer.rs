@@ -618,8 +618,8 @@ struct Started {
     agent: StartedAgent,
 }
 
-/// What the user is told about the session just started, a line each, without line ends: that it ends, or may end, with this connection,
-/// and that Windows refused its interactive logon and why.
+/// What the user is told about the session just started, a line each, without line ends: that it ends, or may end, with
+/// this connection, and that Windows refused its interactive logon and why.
 fn limit_notices(survival: Survival, no_interactive_logon: Option<&str>) -> Vec<String> {
     let survival = match survival {
         Survival::OutlivesConnection => None,
