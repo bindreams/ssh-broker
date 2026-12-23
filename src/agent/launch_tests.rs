@@ -313,10 +313,8 @@ fn broken_config() -> TestHost {
     TestHost::new().with_user_config("shell: {strt: pwsh.exe}\n")
 }
 
-/// A pseudoconsole clears the screen after anything written to it ahead of the shell, so what a terminal session has
-/// to say is said from inside it, by the verb. The verb finds a shell that cannot be used itself and says so, so
-/// that warning is not handed to it: it would show twice. No configured shell is reported, because the verb reports
-/// a missing DLL itself.
+/// The verb finds a shell that cannot be used itself and says so, so that warning is not handed to it: it would show
+/// twice. No configured shell is reported, because the verb reports a missing DLL itself.
 #[test]
 fn a_terminal_session_with_something_to_say_starts_the_verb_with_the_notices_and_the_command_as_sent() {
     let as_sent = "  echo \"a  b\" \\\"\t\r\n✓"; // spaces-ok: the command is handed over byte for byte

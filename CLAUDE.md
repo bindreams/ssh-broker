@@ -11,7 +11,7 @@ user) and hosts the shell in a pseudoconsole (PTY) or on redirected pipes (`ssh 
 speak framed messages over an ACL-gated AF_UNIX socket in that user's profile. `install` and
 `doctor` install and check that arrangement.
 
-The point is lineage: a shell that is a child of the agent rather than of `sshd` inherits
+The point is lineage: a shell that the agent starts, rather than `sshd`, inherits
 neither the session-0 network logon nor the RedirectionGuard mitigation. `doctor` establishes
 the session id and DPAPI through an agent-spawned probe, and whether a junction that a token below
 High made is followed (RedirectionGuard refuses only those, so an agent at High is probed twice: a probe
@@ -37,6 +37,7 @@ Levels and `ssh-broker elevate` are described in README.md#elevated-sessions; `a
 | `conpty` | pseudoconsole host for the PTY path |
 | `pipes` | redirected-pipe child for the EXEC path |
 | `session_host` | the hidden `session-host` verb, which creates an administrator's unelevated session's program on the interactive logon and hands it to the agent, and the agent's side of that exchange |
+| `handle_value` | the value of a handle that two processes tell each other: checked, with the way from a handle and back |
 | `protocol` | frame codec, handshake, `FrameReader` |
 | `relay` | transport-agnostic pumping; `PumpError` names which side failed |
 | `winutil` | Windows RAII (`OwnedHandle`, `AttrList`), job containment, cosca→Win32 errors, the process token and its checked information (`own_token`, `token_information`); the unelevated token cut from this process's (`winutil/unelevated`) and the interactive logon (`winutil/interactive`), either of which is an `Unelevated` |

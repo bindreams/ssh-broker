@@ -1219,9 +1219,8 @@ fn handle_pty(
     } = env;
     let id = reservation.id().to_string();
     let session_env = [(SESSION_VARIABLE, id.as_str())];
-    // What the session has to say is said by `session-shell` inside the pseudoconsole, which clears the screen after
-    // anything written ahead of it. What that verb could not take goes out here, before the output threads exist:
-    // after `Serving`.
+    // `notices` gets what `session-shell` could not take (see `launch::start`); it goes out after `Serving`, before the
+    // output threads exist.
     let mut notices = Vec::new();
     let started = token.start(launched.login_notices, |token, texts| {
         notices.clear();
@@ -1576,7 +1575,6 @@ fn handle_exec(
     } = env;
     let id = reservation.id().to_string();
     let session_env = [(SESSION_VARIABLE, id.as_str())];
-    // What the session has to say goes out after `Serving`.
     let mut notices = Vec::new();
     let started = token.start(launched.login_notices, |token, texts| {
         notices.clear();

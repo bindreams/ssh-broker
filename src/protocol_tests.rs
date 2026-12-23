@@ -521,8 +521,8 @@ fn a_version_3_handshake_is_refused_with_the_version_message() {
     assert!(error.contains("peer 3") && error.contains("ours 8"), "{error}");
 }
 
-/// A peer of version 4 has this one's layout up to the notices and not its first frame (an answer, then no input before it):
-/// it is refused by its number, not let through to misbehave.
+/// A peer of version 4 has this one's layout up to the notices, and another first frame (an answer, then no input before
+/// it): it is refused by its number, not let through to misbehave.
 #[test]
 fn a_version_4_handshake_is_refused_with_the_version_message() {
     let bytes = Handshake {

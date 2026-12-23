@@ -11,8 +11,8 @@ use crate::winutil::Handoff;
 /// Start the verb of the program at `exe` with `start`, which gets the verb's program with the read end of the
 /// pipe it inherits, and returns what it started. The verb's argument is that handle's value in the process that
 /// creates it, the same in the child; `--login` ahead of it says that the session has no command, for a verb that
-/// cannot read the pipe. Once the verb runs, `request` is written into the pipe, which is sized to hold them, and it is closed; a write that fails is logged, and the verb
-/// reports the short read on its console.
+/// cannot read the pipe. Once the verb runs, `request` is written into the pipe, which is sized to hold it, and the
+/// pipe is closed; a write that fails is logged, and the verb reports the short read on its console.
 ///
 /// Only a failure of `start` or of the pipe is an error, and then nothing runs.
 pub(super) fn start<T>(

@@ -56,9 +56,7 @@ fn usage(verb: Verb) -> &'static str {
     }
 }
 
-/// `session-shell`: print what the agent handed over through the inherited pipe `handle` on this console, run the
-/// session there and exit with its code. The agent starts this as the program of a pseudoconsole, because anything it
-/// writes to one ahead of its program is cleared (see `agent::launch`). `login`: the session has no command.
+/// `session-shell`: exit with the code of `shim_pty::session_shell`.
 #[cfg(windows)]
 fn session_shell_command(handle: usize, login: bool) -> anyhow::Result<()> {
     std::process::exit(ssh_broker::shim_pty::session_shell(handle, login))

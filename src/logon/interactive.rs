@@ -30,8 +30,8 @@ impl InteractiveToken {
         InteractiveToken::of(token)
     }
 
-    /// Told by the integrity level, which is what the agent needs of its token and a session at the default level
-    /// must not have.
+    /// `Whole` above Medium integrity: a level the agent needs of its token and a session at the default level must
+    /// not have.
     fn of(token: OwnedHandle) -> anyhow::Result<InteractiveToken> {
         Ok(if integrity_of(token.0)? > INTEGRITY_MEDIUM {
             InteractiveToken::Whole(token)
