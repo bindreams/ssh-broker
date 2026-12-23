@@ -265,7 +265,7 @@ function Test-Case([string]$What, [scriptblock]$Do) {
     "$What = $result"
 }
 $ErrorActionPreference = 'Stop'
-@(
+$lines = @(
     Test-Case 'groups' {
         $groups = whoami.exe /groups /fo csv /nh | ConvertFrom-Csv -Header Name, Type, Sid, Attributes
         ($groups | Where-Object { $_.Sid -notlike 'S-1-5-5-*' -and $_.Sid -ne 'S-1-2-0' } | ForEach-Object { $_.Sid + ' (' + $_.Attributes + ')' } | Sort-Object) -join '; '
@@ -283,7 +283,9 @@ $ErrorActionPreference = 'Stop'
         Test-Path "$free\"
         subst.exe $free /d
     }
-) | Set-Content -Encoding UTF8 $Out
+)
+# Not Set-Content: it lists the folders of a path with a short name (RUNNER~1), which the account may not.
+[IO.File]::WriteAllLines($Out, [string[]]$lines)
 "#;
 
 /// Elevated (CI only). An administrator signs in at the password prompt and gets a session that can do what a program
@@ -337,7 +339,7 @@ fn an_administrators_prompt_session_can_do_what_a_program_at_the_desktop_can() {
         compare_into(&desktop),
         printed.display()
     );
-    let stand_in = account.spawn_as_at_the_desktop(&line, kit.dir(), &logs_of(&account));
+    let stand_in = account.spawn_as_at_the_desktop(&line, account.profile(), &logs_of(&account));
     stand_in.resume();
     let code = stand_in.wait();
     let read = |path| std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
