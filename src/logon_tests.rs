@@ -5,11 +5,10 @@ const SID: &str = "S-1-5-21-1-2-3-1001";
 
 #[test]
 fn command_line_quotes_a_spaced_exe_path() {
-    let line = command_line(Path::new(r"C:\Program Files\ssh-broker\ssh-broker.exe"), SID);
-    assert_eq!(
-        line,
-        format!(r#""C:\Program Files\ssh-broker\ssh-broker.exe" agent --background --expect-user {SID}"#)
-    );
+    let exe = Path::new(r"C:\Program Files\ssh-broker\ssh-broker.exe");
+    let plain = format!(r#""C:\Program Files\ssh-broker\ssh-broker.exe" agent --background --expect-user {SID}"#);
+    assert_eq!(command_line(exe, SID, false), plain);
+    assert_eq!(command_line(exe, SID, true), format!("{plain} --unelevated-logon"));
 }
 
 #[test]

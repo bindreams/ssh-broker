@@ -13,13 +13,11 @@ use std::thread::JoinHandle;
 use ssh_broker::account::{AccountKind, Elevation, LocalAccount, elevation};
 use ssh_broker::cmdline::join_args;
 use ssh_broker::conpty::{Program, PtySession, read_handle, write_all_handle};
+use ssh_broker::logon::{LogonType, log_on};
 use ssh_broker::pipes::ExecChild;
 use ssh_broker::shell::StartError;
 use ssh_broker::winutil::{Handoff, InteractiveLogon, OwnedHandle, SessionToken, UnelevatedToken};
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Security::{LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, LogonUserW};
 use windows::Win32::System::Threading::{CREATE_NO_WINDOW, GetCurrentProcess, LOGON_WITH_PROFILE};
-use windows::core::{PCWSTR, w};
 
 #[path = "common/account.rs"]
 mod account_fixture;
@@ -44,7 +42,7 @@ mod process_list;
 #[path = "common/whoami_groups.rs"]
 mod whoami_groups;
 
-use account_fixture::{Account, SharedDir, Starter, spawn_with_token, wide};
+use account_fixture::{Account, SharedDir, Starter, spawn_with_token};
 use whoami_groups::{TokenShown, token_shown};
 
 const CHILD: &str = "the_agent_of_an_interactive_logon_runs_its_sessions";
@@ -75,13 +73,7 @@ fn sessions_on_an_interactive_logon_are_those_of_a_terminal_at_the_desktop() {
     }
     child_entry::write_input(dir, &format!("{}\n{}", account.name, account.password));
 
-    let identity = LocalAccount {
-        name: account.name.clone(),
-        sid: account.sid_text.clone(),
-        kind: AccountKind::Local,
-    };
-    let token = ssh_broker::logon::batch_logon(&identity, &password::password(&account.password))
-        .unwrap_or_else(|e| panic!("the batch logon of the account: {e:?}"));
+    let token = signed_on(&account.name, &account.password, LogonType::Batch);
     let starter = ssh_broker::acl::Sid::current_user().unwrap().to_sddl().unwrap();
     // The runner's own window station is closed to the account, and a console program cannot start without one.
     let private = desktop::PrivateDesktop::create(&[&account.sid_text, &starter]).expect("make a desktop");
@@ -108,12 +100,29 @@ fn sessions_on_an_interactive_logon_are_those_of_a_terminal_at_the_desktop() {
     assert_eq!(code, 0, "the child half failed after its scenarios");
 }
 
+fn signed_on(name: &str, password: &str, logon_type: LogonType) -> OwnedHandle {
+    let account = LocalAccount {
+        name: name.to_owned(),
+        sid: String::new(), // the logon goes by the name
+        kind: AccountKind::Local,
+    };
+    log_on(&account, &password::password(password), logon_type)
+        .unwrap_or_else(|e| panic!("the {logon_type:?} logon of the account: {e:?}"))
+}
+
 // The child =====
 
 /// What a scenario starts sessions with.
 struct Agent {
     dir: PathBuf,
     logon: InteractiveLogon,
+    /// A logon whose sessions have no host to start.
+    no_broker: InteractiveLogon,
+}
+
+fn agent_logon(name: &str, password: &str, broker: PathBuf) -> InteractiveLogon {
+    let token = signed_on(name, password, LogonType::Interactive);
+    InteractiveLogon::new(token, broker).expect("take the logon")
 }
 
 /// The child half. Every scenario runs, whatever the ones before it did; the result is what failed.
@@ -129,7 +138,8 @@ fn the_agent_of_an_interactive_logon_runs_its_sessions() {
     let input = child_entry::input(&dir);
     let (name, password) = input.split_once('\n').expect("a name and a password");
     let agent = Agent {
-        logon: InteractiveLogon::new(interactive_token(name, password), dir.join(BROKER)),
+        logon: agent_logon(name, password, dir.join(BROKER)),
+        no_broker: agent_logon(name, password, dir.join("no-broker.exe")),
         dir: dir.clone(),
     };
     type Scenario = fn(&Agent);
@@ -161,23 +171,6 @@ fn the_agent_of_an_interactive_logon_runs_its_sessions() {
         }
     }
     child_entry::write_result(&dir, &failed);
-}
-
-fn interactive_token(name: &str, password: &str) -> OwnedHandle {
-    let mut token = HANDLE::default();
-    // SAFETY: NUL-terminated inputs and a valid out-pointer.
-    unsafe {
-        LogonUserW(
-            PCWSTR(wide(name).as_ptr()),
-            w!("."),
-            PCWSTR(wide(password).as_ptr()),
-            LOGON32_LOGON_INTERACTIVE,
-            LOGON32_PROVIDER_DEFAULT,
-            &mut token,
-        )
-    }
-    .expect("the interactive logon of the account");
-    OwnedHandle(token)
 }
 
 /// What a finished program left.
@@ -383,12 +376,9 @@ fn failures(agent: &Agent) {
         assert!(matches!(error, Some(StartError::Other(_))), "{error:?}");
     }
 
-    // No host at all: not the program's fault, whichever of the token and the missing broker Windows refuses.
-    let no_broker = InteractiveLogon::new(
-        ssh_broker::winutil::own_token().unwrap(),
-        agent.dir.join("no-broker.exe"),
-    );
-    let error = ExecChild::spawn("cmd.exe /c exit", None, SessionToken::Interactive(&no_broker), &[]).err();
+    // No host at all: not the program's fault.
+    let no_broker = SessionToken::Interactive(&agent.no_broker);
+    let error = ExecChild::spawn("cmd.exe /c exit", None, no_broker, &[]).err();
     assert!(matches!(error, Some(StartError::Other(_))), "{error:?}");
 }
 

@@ -20,6 +20,9 @@ pub const INSTALL_SSHD_VERB: &str = "install-sshd";
 /// (see `session_host`).
 pub const SESSION_HOST_VERB: &str = "session-host";
 
+/// The flag of [`BackgroundArgs::unelevated_logon`], which the shim passes and the route reads.
+pub const UNELEVATED_LOGON_FLAG: &str = "--unelevated-logon";
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Route {
     /// The SSH DefaultShell. `exec` is `Some(command)` for `-c "cmd"`, `None` for
@@ -100,6 +103,8 @@ pub struct AgentArgs {
 pub struct BackgroundArgs {
     /// SID text the agent's own token must have.
     pub expect_user: Option<String>,
+    /// The token of an interactive logon comes on the agent's standard input (see `logon_handover`).
+    pub unelevated_logon: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,7 +217,7 @@ fn elevate_args(rest: &[String], command_line: &str) -> Route {
     }
 }
 
-/// `[]` or `--background [--expect-user <sid>]`, the flag at most once. A
+/// `[]` or `--background [--expect-user <sid>] [--unelevated-logon]`, each flag at most once and in any order. A
 /// flag is accepted only after `--background`.
 fn agent_args(rest: &[String]) -> Option<AgentArgs> {
     let Some((first, flags)) = rest.split_first() else {
@@ -224,12 +229,15 @@ fn agent_args(rest: &[String]) -> Option<AgentArgs> {
     let mut background = BackgroundArgs::default();
     let mut flags = flags.iter();
     while let Some(flag) = flags.next() {
-        let slot = match flag.as_str() {
-            "--expect-user" => &mut background.expect_user,
+        let repeated = match flag.as_str() {
+            "--expect-user" => {
+                let value = flags.next().filter(|value| !value.starts_with("--"))?;
+                background.expect_user.replace(value.clone()).is_some()
+            }
+            UNELEVATED_LOGON_FLAG => std::mem::replace(&mut background.unelevated_logon, true),
             _ => return None,
         };
-        let value = flags.next().filter(|value| !value.starts_with("--"))?;
-        if slot.replace(value.clone()).is_some() {
+        if repeated {
             return None;
         }
     }

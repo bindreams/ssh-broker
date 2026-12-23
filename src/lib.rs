@@ -46,6 +46,7 @@ pub mod handoff;
 pub mod hangup;
 #[cfg(windows)]
 pub mod logon;
+pub mod logon_handover;
 #[cfg(windows)]
 pub mod logout;
 pub mod offer;

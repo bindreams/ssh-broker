@@ -42,7 +42,7 @@ fn main() -> anyhow::Result<()> {
 
 fn usage(verb: Verb) -> &'static str {
     match verb {
-        Verb::Agent => "usage: ssh-broker agent [--background [--expect-user <sid>]]",
+        Verb::Agent => "usage: ssh-broker agent [--background [--expect-user <sid>] [--unelevated-logon]]",
         Verb::Logout => "usage: ssh-broker logout",
         Verb::Elevate => ssh_broker::offer::text::elevate_usage(),
         Verb::ConsoleFallback => "usage: ssh-broker console-fallback [--login] <handle> (internal)",

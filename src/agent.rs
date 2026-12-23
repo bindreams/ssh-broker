@@ -53,6 +53,8 @@ mod console;
 #[cfg(windows)]
 mod elevation;
 #[cfg(windows)]
+mod interactive;
+#[cfg(windows)]
 mod launch;
 #[cfg(windows)]
 mod link;
@@ -124,6 +126,7 @@ fn start(args: AgentArgs) -> anyhow::Result<()> {
     let console = console::detach_if_alone();
     let current_sid = crate::acl::Sid::current_user()?.to_sddl()?;
     let background = args.background.is_some();
+    let unelevated_logon = args.background.as_ref().is_some_and(|args| args.unelevated_logon);
     start_with(
         args.background.as_ref(),
         crate::provision::probe::current_session_id(),
@@ -149,7 +152,11 @@ fn start(args: AgentArgs) -> anyhow::Result<()> {
                 }
                 Err(e) => tracing::warn!("could not detach from the console: {e}"),
             }
-            serve(location, session, background)
+            // Before serving: no session may start without the logon that is on its way.
+            let logon = unelevated_logon.then(interactive::receive).flatten();
+            let served = serve(location, session, background);
+            drop(logon);
+            served
         },
     )
 }

@@ -44,6 +44,7 @@ fn agent(dir: &Path, args: &[String]) {
     let Route::Agent(AgentArgs {
         background: Some(BackgroundArgs {
             expect_user: Some(expect),
+            ..
         }),
     }) = ssh_broker::route(args, &ssh_broker::cmdline::current())
     else {

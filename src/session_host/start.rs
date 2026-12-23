@@ -2,7 +2,6 @@
 
 use std::fs::File;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::IntoRawHandle;
 use std::path::Path;
 
 use anyhow::Context;
@@ -22,7 +21,7 @@ use crate::pipes::set_inheritable;
 use crate::route::SESSION_HOST_VERB;
 use crate::shell::StartError;
 use crate::shell::pack::MAX_LINE_UNITS;
-use crate::winutil::{InteractiveLogon, OwnedHandle, contain_and_resume, environment_block};
+use crate::winutil::{InteractiveLogon, OwnedHandle, contain_and_resume, environment_block, inheritable_nul};
 
 /// A program a host created, suspended and in no job but the host's.
 pub(crate) struct HostedProgram {
@@ -101,13 +100,10 @@ impl Host {
         let ((requests_read, requests), (answers, answers_write)) =
             unsafe { (create_pipe_pair()?, create_pipe_pair()?) };
         // What a panic would print has nowhere to go: an answer is all this process reads.
-        let nowhere = std::fs::OpenOptions::new()
-            .write(true)
-            .open("NUL")
+        let nowhere = inheritable_nul()
             .context("open NUL for the session host's standard error")
             .map_err(StartError::Other)?;
-        let nowhere = OwnedHandle(HANDLE(nowhere.into_raw_handle()));
-        for end in [&requests_read, &answers_write, &nowhere] {
+        for end in [&requests_read, &answers_write] {
             // SAFETY: an open handle.
             unsafe { set_inheritable(end.0) }?;
         }

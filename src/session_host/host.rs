@@ -101,7 +101,7 @@ unsafe fn owned(value: HandleValue) -> OwnedHandle {
 }
 
 /// The value of `handle`, for the other process.
-pub(super) fn value_of(handle: HANDLE) -> anyhow::Result<HandleValue> {
+pub(crate) fn value_of(handle: HANDLE) -> anyhow::Result<HandleValue> {
     let value = u32::try_from(handle.0 as usize).context("a handle's value is wider than 32 bits")?;
     Ok(HandleValue::try_from(value)?)
 }

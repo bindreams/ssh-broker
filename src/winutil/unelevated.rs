@@ -16,11 +16,11 @@ use crate::account::{INTEGRITY_MEDIUM, StepDown, integrity, integrity_of, step_d
 use crate::acl::{Sid, WellKnown, allow_reading_drives, set_token_default_dacl};
 use crate::protocol::ElevationPolicy;
 
-/// A primary token for a session's program when the session is unelevated: this process's token with what
+/// A primary token for a session's program when the session is unelevated: an elevated token with what
 /// UAC takes from an administrator's (`LUA_TOKEN`: `Administrators` becomes deny-only, and the privileges
-/// but the five a standard user has go), at Medium integrity or the process's own level when that is lower,
+/// but the five a standard user has go), at Medium integrity or its own level when that is lower,
 /// and with the default DACL UAC's filtered token has. Same logon session, so the profile, HKCU and DPAPI
-/// are the process's own, as is the drive table; above Medium, making the token lets the user read it.
+/// are the elevated token's, as is the drive table; above Medium, making the token lets the user read it.
 ///
 /// The default DACL is not optional. The elevated token's names `Administrators`, which is now deny-only,
 /// so the objects the child's console is made with have no usable ACE for the user, and a child on pipes
@@ -44,25 +44,29 @@ impl UnelevatedToken {
             )
         }
         .context("open the process token")?;
-        let own = OwnedHandle(own);
+        UnelevatedToken::cut_from(&OwnedHandle(own))
+    }
 
+    /// The token made from the primary token `full`, whose handle has the access [`UnelevatedToken::of_this_process`]
+    /// opens its own with.
+    pub(super) fn cut_from(full: &OwnedHandle) -> anyhow::Result<UnelevatedToken> {
         let mut made = HANDLE::default();
         // SAFETY: valid handles; the new token is closed by `OwnedHandle`. A token made from a primary one is
         // primary.
-        unsafe { CreateRestrictedToken(own.0, LUA_TOKEN, None, None, None, &mut made) }
+        unsafe { CreateRestrictedToken(full.0, LUA_TOKEN, None, None, None, &mut made) }
             .context("make the restricted token")?;
         let token = OwnedHandle(made);
 
         // At Medium and below the logon's drive table is the user's already. Best effort: without it the session cannot
         // look up some drives or any, which is no reason to refuse the session.
-        if integrity_of(own.0)? > INTEGRITY_MEDIUM
-            && let Err(e) = allow_reading_drives(own.0)
+        if integrity_of(full.0)? > INTEGRITY_MEDIUM
+            && let Err(e) = allow_reading_drives(full.0)
         {
             tracing::warn!("an unelevated session cannot look up every drive: {e:#}");
         }
 
         lower_integrity(token.0, INTEGRITY_MEDIUM).context("set the token's integrity level")?;
-        let sddl = default_dacl_sddl(own.0).context("make the token's default DACL")?;
+        let sddl = default_dacl_sddl(full.0).context("make the token's default DACL")?;
         set_token_default_dacl(token.0, &sddl).context("set the token's default DACL")?;
         Ok(UnelevatedToken(token))
     }
@@ -71,6 +75,11 @@ impl UnelevatedToken {
     /// production maker of [`crate::account::step_down`], for the agent and the shim alike.
     pub fn for_policy(asked: Option<ElevationPolicy>) -> anyhow::Result<StepDown<UnelevatedToken>> {
         step_down(asked, integrity, UnelevatedToken::of_this_process)
+    }
+
+    /// The token itself, with the access of the handle it was made from.
+    pub fn into_handle(self) -> OwnedHandle {
+        self.0
     }
 
     /// The token, for `CreateProcessAsUserW`.

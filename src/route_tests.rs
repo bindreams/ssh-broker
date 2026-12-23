@@ -74,6 +74,7 @@ fn background(expect_user: Option<&str>) -> Route {
     Route::Agent(AgentArgs {
         background: Some(BackgroundArgs {
             expect_user: expect_user.map(str::to_string),
+            unelevated_logon: false,
         }),
     })
 }
@@ -85,6 +86,25 @@ fn agent_background_flags_parse() {
         route_line("ssh-broker.exe agent --background --expect-user S-1-5-21-1-2-3-1001"),
         background(Some("S-1-5-21-1-2-3-1001"))
     );
+}
+
+#[test]
+fn the_unelevated_logon_flag_takes_no_value_and_goes_with_the_expected_user_in_any_order() {
+    let expected = |user: Option<&str>| {
+        Route::Agent(AgentArgs {
+            background: Some(BackgroundArgs {
+                expect_user: user.map(str::to_string),
+                unelevated_logon: true,
+            }),
+        })
+    };
+    for (line, user) in [
+        ("agent --background --unelevated-logon", None),
+        ("agent --background --expect-user S-1 --unelevated-logon", Some("S-1")),
+        ("agent --background --unelevated-logon --expect-user S-1", Some("S-1")),
+    ] {
+        assert_eq!(route_line(&format!("ssh-broker.exe {line}")), expected(user), "{line}");
+    }
 }
 
 #[test]
@@ -106,6 +126,9 @@ fn agent_unknown_flag_is_not_the_shim() {
         "ssh-broker.exe agent --background --expect-user",
         "ssh-broker.exe agent --background --expect-user a --expect-user b",
         "ssh-broker.exe agent --background --background",
+        "ssh-broker.exe agent --unelevated-logon",
+        "ssh-broker.exe agent --background --unelevated-logon --unelevated-logon",
+        "ssh-broker.exe agent --background --unelevated-logon 5",
         "ssh-broker.exe agent --background stray",
     ] {
         assert_eq!(route_line(line), Route::Usage(Verb::Agent), "{line}");

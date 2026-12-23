@@ -408,7 +408,8 @@ impl From<windows::core::Error> for StartError {
 /// An anonymous pipe that hands bytes to a child through a handle it inherits (see [`crate::handoff`]).
 ///
 /// Only the read end is inheritable, and a child gets it only by naming it in a
-/// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`. The write end stays with the agent.
+/// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, or as a standard handle of a process the Secondary Logon service starts. The
+/// write end stays here.
 pub struct Handoff {
     read: OwnedHandle,
     write: std::fs::File,
@@ -446,6 +447,16 @@ impl Handoff {
         drop(read);
         write.write_all(bytes)
     }
+}
+
+/// `NUL` for writing, inheritable: a child's standard output or error that goes nowhere.
+pub(crate) fn inheritable_nul() -> std::io::Result<OwnedHandle> {
+    use std::os::windows::io::IntoRawHandle;
+    let nul = std::fs::OpenOptions::new().write(true).open("NUL")?;
+    let nul = OwnedHandle(HANDLE(nul.into_raw_handle()));
+    // SAFETY: an open handle.
+    unsafe { crate::pipes::set_inheritable(nul.0) }?;
+    Ok(nul)
 }
 
 /// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (processthreadsapi.h) — restrict the child's inherited handles
