@@ -29,8 +29,8 @@ use windows::Win32::Security::{
 };
 use windows::Win32::System::Threading::{
     CREATE_NEW_CONSOLE, CREATE_NO_WINDOW, CREATE_PROCESS_LOGON_FLAGS, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-    CreateProcessAsUserW, CreateProcessWithTokenW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, ResumeThread,
-    STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess,
+    CreateProcessAsUserW, CreateProcessWithLogonW, CreateProcessWithTokenW, LOGON_WITH_PROFILE, PROCESS_CREATION_FLAGS,
+    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess,
 };
 use windows::Win32::UI::Shell::CreateProfile;
 use windows::core::{PCWSTR, PWSTR};
@@ -98,6 +98,24 @@ impl std::fmt::Display for ServiceLogon {
             ServiceLogon::TaskScheduler => "Task Scheduler",
             ServiceLogon::Sshd => "sshd",
         })
+    }
+}
+
+const DENY_LOCAL_LOGON: &str = "SeDenyInteractiveLogonRight";
+
+/// While it lives, the account may not log on locally ([`Account::deny_local_logon`]).
+pub struct DeniedLocalLogon<'a>(&'a Account);
+
+impl Drop for DeniedLocalLogon<'_> {
+    fn drop(&mut self) {
+        let restored = crate::bounded_wait::attempt("give the account its local logon back", || {
+            self.0.change_account_right(DENY_LOCAL_LOGON, false)
+        });
+        // A second panic while a test fails would end the process before the account is removed.
+        match restored {
+            Err(why) if std::thread::panicking() => eprintln!("{why}"),
+            restored => restored.unwrap_or_else(|why| panic!("{why}")),
+        }
     }
 }
 
@@ -237,11 +255,23 @@ impl Account {
         self.add_account_right("SeDenyBatchLogonRight");
     }
 
+    /// Deny the account "Log on locally" (`SeDenyInteractiveLogonRight`), which an interactive logon needs, until the
+    /// guard is dropped. Machine policy: CI only, and only this account's own.
+    pub fn deny_local_logon(&self) -> DeniedLocalLogon<'_> {
+        self.add_account_right(DENY_LOCAL_LOGON);
+        DeniedLocalLogon(self)
+    }
+
     fn add_account_right(&self, name: &str) {
+        self.change_account_right(name, true);
+    }
+
+    /// Add the right `name` to the account, or take it away.
+    fn change_account_right(&self, name: &str, add: bool) {
         use windows::Win32::Foundation::{HLOCAL, LocalFree};
         use windows::Win32::Security::Authentication::Identity::{
             LSA_OBJECT_ATTRIBUTES, LSA_UNICODE_STRING, LsaAddAccountRights, LsaClose, LsaNtStatusToWinError,
-            LsaOpenPolicy,
+            LsaOpenPolicy, LsaRemoveAccountRights,
         };
         use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
         use windows::Win32::Security::PSID;
@@ -267,18 +297,24 @@ impl Account {
             Buffer: PWSTR(right.as_mut_ptr()),
         }];
         // SAFETY: valid pointers for the call.
-        let added = unsafe { LsaAddAccountRights(policy, sid, &rights) };
+        let changed = unsafe {
+            if add {
+                LsaAddAccountRights(policy, sid, &rights)
+            } else {
+                LsaRemoveAccountRights(policy, sid, false, Some(&rights))
+            }
+        };
         // SAFETY: the handles and the SID from above.
         unsafe {
             let _ = LsaClose(policy);
             let _ = LocalFree(Some(HLOCAL(sid.0)));
         }
         assert_eq!(
-            added.0,
+            changed.0,
             0,
-            "LsaAddAccountRights failed with win32 error {}",
+            "changing the right {name} (add: {add}) failed with win32 error {}",
             // SAFETY: a plain status conversion.
-            unsafe { LsaNtStatusToWinError(added) }
+            unsafe { LsaNtStatusToWinError(changed) }
         );
     }
 
@@ -381,6 +417,47 @@ impl Account {
         }
         .unwrap_or_else(|e| panic!("LogonUser({}) failed: {e}", self.name));
         OwnedHandle(token)
+    }
+
+    /// Start `command_line` suspended as `Start-Process -Credential` does (`CreateProcessWithLogonW`), which gives it
+    /// what a program started at the account's desktop has.
+    pub fn spawn_as_at_the_desktop(&self, command_line: &str, cwd: &Path, evidence: &[PathBuf]) -> Spawned {
+        let starter = Sid::current_user().unwrap().to_sddl().unwrap();
+        let private = crate::desktop::PrivateDesktop::create(&[&self.sid_text, &starter])
+            .unwrap_or_else(|e| panic!("create a window station and desktop for {}: {e}", self.name));
+        let mut desktop = wide(private.name());
+        let mut command = wide(command_line);
+        let startup = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(desktop.as_mut_ptr()),
+            ..Default::default()
+        };
+        let mut info = PROCESS_INFORMATION::default();
+        // SAFETY: every pointer is to a local that outlives the call.
+        unsafe {
+            CreateProcessWithLogonW(
+                PCWSTR(wide(&self.name).as_ptr()),
+                PCWSTR(wide(".").as_ptr()),
+                PCWSTR(wide(&self.password).as_ptr()),
+                LOGON_WITH_PROFILE,
+                PCWSTR::null(),
+                Some(PWSTR(command.as_mut_ptr())),
+                CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                None,
+                PCWSTR(wide(&cwd.to_string_lossy()).as_ptr()),
+                &startup,
+                &mut info,
+            )
+        }
+        .unwrap_or_else(|e| panic!("start {command_line} as {}: {e}", self.name));
+        Spawned {
+            process: OwnedHandle(info.hProcess),
+            thread: OwnedHandle(info.hThread),
+            pid: info.dwProcessId,
+            what: format!("{command_line} as {}", self.name),
+            evidence: evidence.to_vec(),
+            _desktop: Some(private),
+        }
     }
 
     /// Say that the test has `how` log the account on. The account's teardown then does not require the

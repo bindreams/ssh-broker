@@ -17,12 +17,15 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{OnceLock, PoisonError, RwLock, RwLockReadGuard};
 
 use windows::Win32::Foundation::{
-    ERROR_INVALID_WINDOW_HANDLE, GetLastError, HLOCAL, HWND, LPARAM, LocalFree, SetLastError, WIN32_ERROR,
+    ERROR_INVALID_WINDOW_HANDLE, GetLastError, HANDLE, HLOCAL, HWND, LPARAM, LocalFree, SetLastError, WIN32_ERROR,
 };
-use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
-use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SE_WINDOW_OBJECT,
+};
+use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::StationsAndDesktops::{HDESK, HWINSTA};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::core::{BOOL, PCSTR, PCWSTR};
 
 /// `READ_CONTROL | WINSTA_ALL_ACCESS`: Microsoft, "Window Station Security and Access Rights".
@@ -84,6 +87,7 @@ impl Drop for Descriptor {
 // user32, bound at run time ----------------------------------------------------------------
 
 type GetProcessWindowStation = unsafe extern "system" fn() -> HWINSTA;
+type GetThreadDesktop = unsafe extern "system" fn(u32) -> HDESK;
 type SetProcessWindowStation = unsafe extern "system" fn(HWINSTA) -> BOOL;
 type CreateWindowStationW = unsafe extern "system" fn(PCWSTR, u32, u32, *const SECURITY_ATTRIBUTES) -> HWINSTA;
 type CreateDesktopW =
@@ -96,6 +100,7 @@ type GetClassNameW = unsafe extern "system" fn(HWND, *mut u16, i32) -> i32;
 
 struct User32 {
     get_process_window_station: GetProcessWindowStation,
+    get_thread_desktop: GetThreadDesktop,
     set_process_window_station: SetProcessWindowStation,
     create_window_station: CreateWindowStationW,
     create_desktop: CreateDesktopW,
@@ -122,6 +127,7 @@ fn user32() -> &'static User32 {
         // SAFETY: each export is the documented user32 function with exactly the signature of its alias.
         unsafe {
             let get: GetProcessWindowStation = std::mem::transmute(export(module, b"GetProcessWindowStation\0"));
+            let get_desktop: GetThreadDesktop = std::mem::transmute(export(module, b"GetThreadDesktop\0"));
             let set: SetProcessWindowStation = std::mem::transmute(export(module, b"SetProcessWindowStation\0"));
             let create_station: CreateWindowStationW = std::mem::transmute(export(module, b"CreateWindowStationW\0"));
             let create_desktop: CreateDesktopW = std::mem::transmute(export(module, b"CreateDesktopW\0"));
@@ -131,6 +137,7 @@ fn user32() -> &'static User32 {
             let get_class_name: GetClassNameW = std::mem::transmute(export(module, b"GetClassNameW\0"));
             User32 {
                 get_process_window_station: get,
+                get_thread_desktop: get_desktop,
                 set_process_window_station: set,
                 create_window_station: create_station,
                 create_desktop,
@@ -156,6 +163,44 @@ static STATION: RwLock<()> = RwLock::new(());
 /// Shared hold on the window station: while it lives, the process's station is the original.
 pub fn station_unchanged() -> RwLockReadGuard<'static, ()> {
     STATION.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The number of entries in the access lists of the window station of this process and the desktop of this thread.
+pub fn own_access_entries() -> [u16; 2] {
+    let _unchanged = station_unchanged();
+    // SAFETY: no pointers; neither handle is this function's to close.
+    let (station, desktop) = unsafe {
+        let user32 = user32();
+        (
+            (user32.get_process_window_station)(),
+            (user32.get_thread_desktop)(GetCurrentThreadId()),
+        )
+    };
+    [HANDLE(station.0), HANDLE(desktop.0)].map(|object| {
+        let mut acl = std::ptr::null_mut();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: an open window station or desktop, and valid out-pointers.
+        let read = unsafe {
+            GetSecurityInfo(
+                object,
+                SE_WINDOW_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(&mut acl),
+                None,
+                Some(&mut descriptor),
+            )
+        };
+        read.ok().expect("read the access list of the station or the desktop");
+        assert!(!acl.is_null(), "the station or the desktop has no access list");
+        // SAFETY: `acl` points into the descriptor, which is freed after it is read.
+        unsafe {
+            let entries = (*acl).AceCount;
+            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+            entries
+        }
+    })
 }
 
 /// Start `command`. A child started without a desktop of its own takes this process's current

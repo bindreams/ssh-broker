@@ -17,7 +17,7 @@ use ssh_broker::logon::{LogonType, log_on};
 use ssh_broker::pipes::ExecChild;
 use ssh_broker::shell::StartError;
 use ssh_broker::winutil::{Handoff, InteractiveLogon, OwnedHandle, SessionToken, UnelevatedToken};
-use windows::Win32::System::Threading::{CREATE_NO_WINDOW, GetCurrentProcess, LOGON_WITH_PROFILE};
+use windows::Win32::System::Threading::{CREATE_NO_WINDOW, GetCurrentProcess, LOGON_WITH_PROFILE, TerminateProcess};
 
 #[path = "common/account.rs"]
 mod account_fixture;
@@ -143,7 +143,8 @@ fn the_agent_of_an_interactive_logon_runs_its_sessions() {
         dir: dir.clone(),
     };
     type Scenario = fn(&Agent);
-    let scenarios: [(&str, Scenario); 11] = [
+    let scenarios: [(&str, Scenario); 13] = [
+        ("a host leaves nothing on the desktop", desktop_access), // first: it counts from the first host
         ("a command has the token of the desktop", command_token),
         ("a terminal has the token of the desktop", terminal_token),
         ("a command can read the services", services),
@@ -157,6 +158,7 @@ fn the_agent_of_an_interactive_logon_runs_its_sessions() {
             "a terminal follows a resize, and a command runs beside it",
             terminal_resize,
         ),
+        ("a session ends when its host does", host_ended),
         ("a Ctrl+C reaches a command", ctrl_c),
         ("what cannot start is told apart", failures),
         ("the fallback shell gets its hand-off", hand_off),
@@ -255,6 +257,13 @@ fn hosts() -> Vec<process_list::Member> {
     found.members.into_iter().filter(is_host).collect()
 }
 
+fn wait_for_exit_of(hosts: Vec<process_list::Member>) {
+    for host in hosts {
+        let bound = bounded_wait::CHILD_EXIT_BOUND;
+        bounded_wait::wait_for_exit(host.handle(), host.pid, "a session host", bound, &[]);
+    }
+}
+
 // The scenarios =====
 
 /// The account's token as `whoami /groups /fo csv` (quoted, so that one SID is not found in another) shows it.
@@ -262,6 +271,18 @@ fn assert_is_the_desktop_s(shown: &str) {
     assert_eq!(token_shown(shown), TokenShown::new("Medium", "deny-only"), "{shown}");
     assert!(shown.contains("\"S-1-5-4\""), "INTERACTIVE is missing:\n{shown}");
     assert!(!shown.contains("\"S-1-5-3\""), "BATCH is there:\n{shown}");
+}
+
+/// Windows lets the program of `CreateProcessWithTokenW` use the caller's window station and desktop, on every call. An
+/// agent starts a host for each session, so what the first one adds must serve the rest.
+fn desktop_access(agent: &Agent) {
+    let after_a_host = || {
+        agent.run(agent.on(), "cmd.exe /c exit", b"");
+        desktop::own_access_entries()
+    };
+    let first = after_a_host();
+    after_a_host();
+    assert_eq!(after_a_host(), first, "entries on the station and the desktop");
 }
 
 fn command_token(agent: &Agent) {
@@ -346,6 +367,23 @@ fn terminal_resize(agent: &Agent) {
     session.wait().expect("the probe ends with its console");
 }
 
+/// The host is ended from outside while its terminal's program runs: the program goes with its console, the output
+/// ends, and the wait returns.
+fn host_ended(agent: &Agent) {
+    wait_for_exit_of(hosts()); // of the scenarios before this one
+    let line = join_args(&[&agent.probe("size_probe")]);
+    let session = agent.terminal(Program::Line(&line), (80, 24));
+    let mut seen = String::new();
+    read_until(&session, &mut seen, "size 80x24.");
+    let running = hosts();
+    assert_eq!(running.len(), 1, "the hosts of one running terminal");
+    // SAFETY: the host this process started, held open with the right to end it.
+    unsafe { TerminateProcess(running[0].handle(), 1) }.expect("end the host");
+    // `wait` returns once the program is gone, and the drain once nobody holds the output open.
+    let output = drain::drain(session.out_read_raw());
+    finish(session, output);
+}
+
 /// A program started by the secondary logon service ignores Ctrl+C and hands that on; the host clears it. Were it not
 /// cleared, the probe would wait for its event for ever, and the parent would report this scenario at its bound.
 fn ctrl_c(agent: &Agent) {
@@ -405,18 +443,12 @@ fn hand_off(agent: &Agent) {
 
 /// A terminal's host lives as long as its session. The hosts of the scenarios before this one have ended.
 fn no_host_left(agent: &Agent) {
-    let ended = |hosts: Vec<process_list::Member>| {
-        for host in hosts {
-            let bound = bounded_wait::CHILD_EXIT_BOUND;
-            bounded_wait::wait_for_exit(host.handle(), host.pid, "a session host", bound, &[]);
-        }
-    };
-    ended(hosts());
+    wait_for_exit_of(hosts());
     let line = join_args(&[&agent.probe("size_probe")]);
     let session = agent.terminal(Program::Line(&line), (80, 24));
     let while_it_runs = hosts();
     assert_eq!(while_it_runs.len(), 1, "the hosts of one running terminal");
     drop(session);
-    ended(while_it_runs);
-    ended(hosts());
+    wait_for_exit_of(while_it_runs);
+    wait_for_exit_of(hosts());
 }

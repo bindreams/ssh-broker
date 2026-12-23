@@ -13,6 +13,8 @@
 # `shell_sshd_windows` takes the machine alone too, but runs in `ci`: its logons start the agent from the
 # installed exe (`provision::canonical_exe()`), which the workflow puts in place for `ci` and takes away
 # before `ci-exclusive` (`upgrade_windows` asserts the directory is absent).
+# `an_administrator_who_may_not_log_on_locally_still_gets_an_unelevated_session` of `prompt_path_windows` does so for
+# the same reason.
 # `sshd_config_windows` takes the machine alone and runs `install`, which refuses an install directory it cannot
 # trust, so the whole binary runs in `ci-exclusive`, where the directory is absent. Each of its tests that runs
 # `install` puts the machine back through `install::Install`, as the `install_` tests of `upgrade_windows` do, so
