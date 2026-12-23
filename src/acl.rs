@@ -827,9 +827,10 @@ pub(crate) fn set_token_default_dacl(token: HANDLE, sddl: &str) -> anyhow::Resul
     unsafe { write_default_dacl(token, dacl) }
 }
 
-/// Let `reader` read and wait for the objects the process of `token` and its later children make without a descriptor
-/// of their own, besides whoever may already. Needs `TOKEN_QUERY` and `TOKEN_ADJUST_DEFAULT`.
-pub(crate) fn allow_reading_new_objects(token: HANDLE, reader: &Sid) -> anyhow::Result<()> {
+/// Give `reader` generic read and execute on the objects the process of `token` and its later children make without a
+/// descriptor of their own, processes included, besides whoever has rights already. It is what an elevated token's
+/// default DACL gives its own logon SID. Needs `TOKEN_QUERY` and `TOKEN_ADJUST_DEFAULT`.
+pub(crate) fn share_new_objects_with(token: HANDLE, reader: &Sid) -> anyhow::Result<()> {
     let info = token_information(token, TokenDefaultDacl).context("read the token's default DACL")?;
     // SAFETY: every bit pattern is a valid `TOKEN_DEFAULT_DACL` (one pointer).
     let old = unsafe { info.header::<TOKEN_DEFAULT_DACL>() }?.DefaultDacl;

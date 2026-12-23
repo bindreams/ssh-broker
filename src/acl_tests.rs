@@ -1277,7 +1277,7 @@ fn a_label_set_on_a_real_folder_is_read_back_by_the_check_and_is_not_the_high_on
 
 /// The entry is added to what the token's default DACL has, once.
 #[test]
-fn a_reader_of_new_objects_is_added_to_the_default_dacl_once() {
+fn new_objects_are_shared_by_one_more_entry_in_the_default_dacl() {
     let entries = |token: HANDLE| {
         let info = token_information(token, TokenDefaultDacl).unwrap();
         // SAFETY: every bit pattern is a valid `TOKEN_DEFAULT_DACL`, and its list is in `info`.
@@ -1296,7 +1296,7 @@ fn a_reader_of_new_objects_is_added_to_the_default_dacl_once() {
     expected.push((reader.to_sddl().unwrap(), 0xA000_0000, 0)); // GENERIC_READ | GENERIC_EXECUTE
     expected.sort();
     for _ in 0..2 {
-        allow_reading_new_objects(token.0, &reader).unwrap();
+        share_new_objects_with(token.0, &reader).unwrap();
         assert_eq!(entries(token.0), expected);
     }
 }

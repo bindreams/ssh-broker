@@ -31,9 +31,10 @@ fn try_receive() -> anyhow::Result<InteractiveLogon> {
     let token = OwnedHandle(HANDLE(u32::from(value) as usize as *mut core::ffi::c_void));
     let broker = std::env::current_exe().context("find this program")?;
     let logon = InteractiveLogon::new(token, broker);
-    // Before any session: a process has the default access list its parent's token had when it started.
-    logon
-        .share_new_objects()
-        .context("let the logon read what elevated sessions make")?;
+    // Before any session: a process has the default access list its parent's token had when it started. Best effort:
+    // without it the logon serves all the same.
+    if let Err(e) = logon.share_new_objects() {
+        tracing::warn!("unelevated sessions cannot open what elevated ones make: {e:#}");
+    }
     Ok(logon)
 }
