@@ -832,7 +832,7 @@ fn a_session_whose_host_fails_is_started_on_the_cut_token_with_a_warning() {
             TestHost::new(),
             Mode::Pty,
             None,
-            vec![("pty", false, false), ("pty", true, true), ("pty", false, true)],
+            vec![("pty", true, false), ("pty", true, true), ("pty", false, true)],
         ),
         (
             "verb",
@@ -845,13 +845,26 @@ fn a_session_whose_host_fails_is_started_on_the_cut_token_with_a_warning() {
         taken_starts();
         CUTS.store(0, std::sync::atomic::Ordering::SeqCst);
         let hooks = hooks_with_a_failing_host(host, |asked, logon| with_the_logon(asked, logon, cuts_a_token));
-        let (answer, _) = answered(&format!("host-{tag}"), hooks, request_asking(mode, command, None));
+        let hs = Handshake {
+            mode,
+            command: command.map(str::to_owned),
+            launch: Launch::Shell,
+            elevation: None,
+            notices: vec!["the login's notice".to_owned()],
+            ..Handshake::pty_default()
+        };
+        let (answer, _) = answered(&format!("host-{tag}"), hooks, move |tx| {
+            write_frame(tx, FrameKind::Handshake, &hs.encode().unwrap()).unwrap();
+        });
         assert_eq!(taken_starts(), starts, "{tag}");
         assert_eq!(CUTS.load(std::sync::atomic::Ordering::SeqCst), 1, "{tag}");
         assert_eq!(answer.outcome, Outcome::Exited(255), "{tag}: the program did not start");
         let shown = format!("{}{}", answer.stdout, answer.stderr);
         let warning = crate::offer::text::session_host_failed("the host is gone");
-        assert_eq!(shown.matches(&warning).count(), 1, "{tag}: {shown}");
+        for text in [warning.as_str(), "the login's notice"] {
+            assert_eq!(shown.matches(text).count(), 1, "{tag}: {shown}");
+        }
+        assert!(shown.starts_with(&warning), "{tag}: {shown}");
     }
 }
 

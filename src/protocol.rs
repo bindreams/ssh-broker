@@ -206,7 +206,7 @@ impl std::fmt::Debug for SessionId {
 }
 
 /// The wire version; a peer of any other version is refused by name.
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mode {
@@ -299,9 +299,11 @@ pub struct Handshake {
     pub launch: Launch,
     /// What the login asked of elevation; `None` for a login that did not set [`ElevationPolicy::VARIABLE`]. What it
     /// is given is decided by `account::step_down`.
-    /// Appended last: the version check reads `version` alone, so a peer of another version is refused
-    /// by name before this field is looked for.
     pub elevation: Option<ElevationPolicy>,
+    /// What the user is to be told about this session ahead of its shell, a text a line, without line ends. The agent
+    /// shows each as it is: it goes back to the terminal of the client that sent it. The shim sends what it knows of
+    /// the background session it has just started; a [`Launch::Direct`] session has none.
+    pub notices: Vec<String>,
 }
 
 impl Handshake {
@@ -335,6 +337,7 @@ impl Handshake {
             env: Vec::new(),
             launch: Launch::Direct,
             elevation: Some(ElevationPolicy::DEFAULT),
+            notices: Vec::new(),
         }
     }
 }

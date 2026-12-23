@@ -7,18 +7,21 @@ use crate::text_escape::escape_text;
 pub const COST_LINE: &str =
     "ssh-broker: starting a plain shell, without DPAPI, a loaded profile or symlink traversal.\r\n";
 
-/// Shown when the session just started lives in a job that closes with the connection.
-pub const SESSION_ENDS_WITH_CONNECTION_LINE: &str = "ssh-broker: this connection cannot let the Windows session outlive it, so the session ends when you disconnect.\r\n";
+/// Shown when the session just started lives in a job that closes with the connection. No line
+/// terminator.
+pub const SESSION_ENDS_WITH_CONNECTION_LINE: &str =
+    "ssh-broker: this connection cannot let the Windows session outlive it, so the session ends when you disconnect.";
 
-/// Shown when the session just started lives in a job that may close with the connection.
-pub const SESSION_MAY_END_WITH_CONNECTION_LINE: &str = "ssh-broker: this connection may not let the Windows session outlive it; if so, the session ends when you disconnect.\r\n";
+/// Shown when the session just started lives in a job that may close with the connection. No line
+/// terminator.
+pub const SESSION_MAY_END_WITH_CONNECTION_LINE: &str = "ssh-broker: this connection may not let the Windows session outlive it; if so, the session ends when you disconnect.";
 
 /// Shown when the session just started has no interactive logon for its sessions that are not elevated; `reason` is
-/// Windows' own text.
+/// Windows' own text. No line terminator.
 pub fn no_interactive_logon(reason: &str) -> String {
     format!(
         "ssh-broker: sessions that are not elevated can do less than a terminal opened at the desktop (Get-Service, \
-         for one, is refused), because the interactive logon for them failed: {reason}\r\n"
+         for one, is refused), because the interactive logon for them failed: {reason}"
     )
 }
 

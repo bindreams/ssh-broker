@@ -15,6 +15,8 @@ pub(super) struct Launched<'a> {
     pub line: String,
     /// The warning for a shell that could not be used, without its line end (see [`notice_frame`]).
     pub notice: Option<String>,
+    /// What the login brought for the user to be told ([`Handshake::notices`]).
+    pub login_notices: &'a [String],
     /// What [`start`] needs to replace a shell that cannot start; `None` for a direct launch.
     shell: Option<(Session<'a>, shell::Plan)>,
 }
@@ -38,6 +40,7 @@ pub(super) fn launch_line<'a>(hs: &'a Handshake, host: &dyn shell::Host) -> Resu
         (Launch::Direct, _, Some(line)) => Ok(Launched {
             line: line.to_owned(),
             notice: None,
+            login_notices: &hs.notices,
             shell: None,
         }),
         (Launch::Direct, _, None) => Err(bad("a direct launch needs a command")),
@@ -56,6 +59,7 @@ pub(super) fn launch_line<'a>(hs: &'a Handshake, host: &dyn shell::Host) -> Resu
             notice.iter().for_each(|text| tracing::warn!("{text}"));
             Ok(Launched {
                 notice,
+                login_notices: &hs.notices,
                 line: plan.command_line.clone(),
                 shell: Some((session, plan)),
             })
@@ -73,9 +77,10 @@ pub(super) enum Spawn<'a> {
     Verb { exe: &'a Path, request: &'a SessionRequest },
 }
 
-/// Start `launched` with `spawn`, and get `notices`, what the user is to be told first, to the user. A configured shell
-/// that resolves but cannot start (a truncated file, the wrong architecture, AppLocker) is replaced by the built-in
-/// `cmd.exe` ([`shell::start_or_fall_back`]); any other failure is the error, of the kind `spawn` gave it.
+/// Start `launched` with `spawn`, and tell the user `notices` first: those of the login and what the agent adds to
+/// them. A configured shell that resolves but cannot start (a truncated file, the wrong architecture, AppLocker) is
+/// replaced by the built-in `cmd.exe` ([`shell::start_or_fall_back`]); any other failure is the error, of the kind
+/// `spawn` gave it.
 ///
 /// What there is to say, the notices and the warning for a shell that could not be used, reaches the user one of two
 /// ways. With `verb` (the program that has the verb), the session is a pseudoconsole, which clears the screen after

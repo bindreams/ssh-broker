@@ -1223,7 +1223,7 @@ fn handle_pty(
     // anything written ahead of it. What that verb could not take goes out here, before the output threads exist:
     // after `Serving`.
     let mut notices = Vec::new();
-    let started = token.start(&[], |token, texts| {
+    let started = token.start(launched.login_notices, |token, texts| {
         notices.clear();
         launch::start(
             &*hooks.shell_host,
@@ -1560,7 +1560,7 @@ fn handle_exec(
     let session_env = [(SESSION_VARIABLE, id.as_str())];
     // What the session has to say goes out after `Serving`.
     let mut notices = Vec::new();
-    let started = token.start(&[], |token, texts| {
+    let started = token.start(launched.login_notices, |token, texts| {
         notices.clear();
         launch::start(
             &*hooks.shell_host,

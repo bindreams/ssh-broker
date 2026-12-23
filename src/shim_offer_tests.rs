@@ -1257,12 +1257,13 @@ fn a_failing_look_for_another_agent_is_an_error() {
 
 // what the user is told about the session just started -----
 
-const ENDS: &str = "ssh-broker: this connection cannot let the Windows session outlive it, so the session ends when you disconnect.\r\n";
-const MAY_END: &str = "ssh-broker: this connection may not let the Windows session outlive it; if so, the session ends when you disconnect.\r\n";
-const NO_LOGON: &str = "ssh-broker: sessions that are not elevated can do less than a terminal opened at the desktop (Get-Service, for one, is refused), because the interactive logon for them failed: no such right.\r\n";
+const ENDS: &str =
+    "ssh-broker: this connection cannot let the Windows session outlive it, so the session ends when you disconnect.";
+const MAY_END: &str = "ssh-broker: this connection may not let the Windows session outlive it; if so, the session ends when you disconnect.";
+const NO_LOGON: &str = "ssh-broker: sessions that are not elevated can do less than a terminal opened at the desktop (Get-Service, for one, is refused), because the interactive logon for them failed: no such right.";
 
 #[test]
-fn each_limit_of_the_session_just_started_is_one_line() {
+fn each_limit_of_the_session_just_started_is_one_line_without_its_end() {
     use crate::logon::Survival::{EndsWithConnection, MayEndWithConnection, OutlivesConnection};
     let refused = Some("no such right.");
     for (survival, refusal, lines) in [

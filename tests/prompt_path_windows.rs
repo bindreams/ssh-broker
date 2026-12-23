@@ -51,7 +51,7 @@ use windows::Win32::System::Threading::{
 use account_fixture::Account;
 use agent_conn::AgentConn;
 use pty_client::PtyRun;
-use sshd_rig::{assert_stars, password_line};
+use sshd_rig::{assert_stars, password_line, rendered_at};
 use stand_in::{Kit, RealAgent};
 use whoami_groups::{TokenShown, token_shown};
 
@@ -392,7 +392,7 @@ fn an_administrators_prompt_session_can_elevate_and_log_out() {
 }
 
 /// Elevated (CI only). An administrator who may not log on locally gets an unelevated session all the same, and the
-/// shim has Windows' reason. That the reason is shown is `limit_notices`' own test.
+/// reason Windows gives is on the screen once the session's shell runs.
 #[test]
 fn an_administrator_who_may_not_log_on_locally_still_gets_an_unelevated_session() {
     let _machine = machine::exclusive();
@@ -403,10 +403,18 @@ fn an_administrator_who_may_not_log_on_locally_still_gets_an_unelevated_session(
     let _denied = account.deny_local_logon();
     let mut run = start_run(&kit, &account);
     log_in(&mut run, &account.password);
-    // Read from the shim's log: the session's pseudoconsole clears the screen the line was written to.
+    // The screen of the client's 80x25 console, not its stream: the session's pseudoconsole clears the screen. Without
+    // whitespace, since the line wraps.
+    let squeezed = |text: &str| text.split_whitespace().collect::<String>();
     let reason = ssh_broker::logon::LogonFailure::from_win32(1385).reason;
-    let logs = stand_in::read_logs(&account.socket_location());
-    assert!(logs.contains(&reason), "no {reason:?} in the logs:\n{logs}");
+    let line = ssh_broker::offer::text::no_interactive_logon(&reason);
+    let screen = rendered_at(run.bytes(), 25, 80, 0).visible();
+    assert_eq!(
+        squeezed(&screen).matches(&squeezed(&line)).count(),
+        1,
+        "{line:?} is not on the screen once:\n{screen}\nthe stream:\n{}",
+        run.text()
+    );
     assert_relayed(&mut run);
     assert_eq!(whoami_groups(&mut run), "wg-label=Medium wg-admin=False");
     leave(&mut run);
@@ -945,16 +953,24 @@ application crash events:
     )
 }
 
-/// The pid of the shell's parent: the agent, or the session host of an administrator's unelevated session.
+/// The pid of what started the session: the agent, or the session host of an administrator's unelevated session. It is
+/// the shell's parent, or that one's parent when it is the verb that runs a session with something to say first.
 fn parent_pid(run: &mut PtyRun) -> u32 {
     run.type_line("Write-Output ('parent-' + 'pid=' + (Get-Process -Id $PID).Parent.Id + ';do' + 'ne')");
     run.read_until(";done");
     let text = run.text();
     let after = text.rsplit("parent-pid=").next().unwrap_or_default();
     let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
-    digits
+    let parent = digits
         .parse()
-        .unwrap_or_else(|_| panic!("the shell did not report its parent:\n{text}"))
+        .unwrap_or_else(|_| panic!("the shell did not report its parent:\n{text}"));
+    if command_line_of(parent).contains("console-fallback") {
+        let above = process_property(parent, "ParentProcessId");
+        return above
+            .parse()
+            .unwrap_or_else(|_| panic!("the verb (pid {parent}) has no parent: {above:?}"));
+    }
+    parent
 }
 
 /// How many background agents of `account` run.
@@ -967,7 +983,12 @@ fn agent_count(account: &Account) -> usize {
 
 /// The command line of process `pid`.
 fn command_line_of(pid: u32) -> String {
-    let script = format!("(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine");
+    process_property(pid, "CommandLine")
+}
+
+/// `property` of the `Win32_Process` with the id `pid`.
+fn process_property(pid: u32, property: &str) -> String {
+    let script = format!("(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').{property}");
     let out = desktop::output(std::process::Command::new("powershell").args([
         "-NoProfile",
         "-NonInteractive",

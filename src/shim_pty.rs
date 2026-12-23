@@ -225,9 +225,10 @@ enum Interactive {
     NoConsole,
 }
 
-/// The interactive relay ([`relay_interactive`]): the connection, a console a rescue left raw, and the login,
-/// whose command, if any, is that of a session that has a terminal.
-type InteractiveRelay<'a> = dyn FnMut(Socket, Option<ConsoleModes>, &Login) -> anyhow::Result<Interactive> + 'a;
+/// The interactive relay ([`relay_interactive`]): the connection, a console a rescue left raw, the login,
+/// whose command, if any, is that of a session that has a terminal, and the handshake's notices.
+type InteractiveRelay<'a> =
+    dyn FnMut(Socket, Option<ConsoleModes>, &Login, &[String]) -> anyhow::Result<Interactive> + 'a;
 
 /// [`try_relay_at`] with the interactive relay as a parameter, so that a test can stand in for the
 /// console. `interactive` gets the login, whose command is that of a session that has a terminal
@@ -257,15 +258,21 @@ fn try_relay_with(
     // breaks the protocol, and the session ends there. A connect that fails in between (and the rescue
     // that follows it) starts the count again: that agent is gone.
     let mut closed_before = false;
+    // What the last rescue has to say of the agent it started. A login that is not relayed in the end does not show
+    // it: it describes the agent's sessions, and the shim's log has it.
+    let mut notices = Vec::new();
     loop {
         let (conn, rescued_modes) = match connect_or_rescue(folder, command.is_some(), stderr, log_failure, rescue)? {
             Connected::Agent { socket, modes, rescued } => {
-                closed_before &= !rescued;
+                if let Some(told) = rescued {
+                    closed_before = false;
+                    notices = told;
+                }
                 (socket, modes)
             }
             Connected::Done(code) => return Ok(code),
         };
-        match interactive(conn, rescued_modes, login)? {
+        match interactive(conn, rescued_modes, login, &notices)? {
             Interactive::Pumped(pumped) if pumped.no_answer() && command.is_none() => {
                 if closed_before {
                     let path = folder.location().as_ref().ok().map(|location| location.path());
@@ -297,11 +304,11 @@ fn try_relay_with(
 /// What [`connect_or_rescue`] came to.
 enum Connected {
     /// A connection to the agent, with the console a rescue left raw. `rescued`: the connect found no
-    /// agent and the rescue made this connection.
+    /// agent and the rescue made this connection, with these notices.
     Agent {
         socket: Socket,
         modes: Option<ConsoleModes>,
-        rescued: bool,
+        rescued: Option<Vec<String>>,
     },
     /// There is none: what [`try_relay_with`] returns instead.
     Done(Option<i32>),
@@ -324,7 +331,7 @@ fn connect_or_rescue(
             return Ok(Connected::Agent {
                 socket,
                 modes: None,
-                rescued: false,
+                rescued: None,
             });
         }
         Err(e) => Err(e),
@@ -335,10 +342,10 @@ fn connect_or_rescue(
         connect: &connection,
     };
     Ok(match rescue.rescue(&absent, stderr) {
-        Rescued::Connected { socket, modes } => Connected::Agent {
+        Rescued::Connected { socket, modes, notices } => Connected::Agent {
             socket,
             modes,
-            rescued: true,
+            rescued: Some(notices),
         },
         Rescued::Gone => Connected::Done(Some(255)),
         Rescued::Plain => {
@@ -395,7 +402,12 @@ fn hand_back_to_fail_open(cause: &str, stderr: &mut dyn std::io::Write) {
 /// handshake has been sent yet, so a missing console fails open without orphaning an agent shell. A
 /// prompt that signed the user on hands over the raw console it was using. The login's command is that of a
 /// session that has a terminal: the agent runs it in the pseudoconsole, as OpenSSH runs it under a pty.
-fn relay_interactive(conn: Socket, rescued_modes: Option<ConsoleModes>, login: &Login) -> anyhow::Result<Interactive> {
+fn relay_interactive(
+    conn: Socket,
+    rescued_modes: Option<ConsoleModes>,
+    login: &Login,
+    notices: &[String],
+) -> anyhow::Result<Interactive> {
     let (rx, tx) = afunix::split(conn)?;
     let modes = match rescued_modes {
         Some(modes) => modes,
@@ -408,7 +420,10 @@ fn relay_interactive(conn: Socket, rescued_modes: Option<ConsoleModes>, login: &
     }
     let (cols, rows) = console_size(modes.stdout);
     let command = login.exec.as_ref().map(|exec| exec.command.clone());
-    let hs = make_handshake(&command, true, Launch::Shell, term(), cols, rows, login.elevation);
+    let hs = Handshake {
+        notices: notices.to_vec(),
+        ..make_handshake(&command, true, Launch::Shell, term(), cols, rows, login.elevation)
+    };
     run_pty(modes, rx, FrameReader::new(), tx, &hs)
 }
 

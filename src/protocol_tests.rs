@@ -95,6 +95,7 @@ fn handshake_roundtrips() {
         env: vec![("LANG".into(), "C".into())],
         launch: Launch::Shell,
         elevation: Some(ElevationPolicy::AutoApprove),
+        notices: vec!["the session ends when you disconnect.".into(), "héllo ✓".into()],
     };
     let bytes = h.encode().unwrap();
     assert_eq!(Handshake::decode(&bytes).unwrap(), h);
@@ -344,9 +345,9 @@ fn a_version_1_handshake_is_refused_with_the_version_message() {
 }
 
 #[test]
-fn the_wire_version_is_7() {
-    assert_eq!(PROTOCOL_VERSION, 7);
-    assert_eq!(Handshake::pty_default().version, 7);
+fn the_wire_version_is_8() {
+    assert_eq!(PROTOCOL_VERSION, 8);
+    assert_eq!(Handshake::pty_default().version, 8);
 }
 
 #[test]
@@ -362,24 +363,24 @@ fn handshake_round_trips_each_policy() {
     assert_eq!(Handshake::pty_default().elevation, Some(ElevationPolicy::DEFAULT));
 }
 
-/// The field is the last on the wire: it ends with whether the login asked (`1`) or set nothing (`0`),
-/// and the variant index of what it asked.
+/// The end of the wire: whether the login asked (`1`) or set nothing (`0`), the variant index of what it asked, and
+/// the number of notices, here none.
 #[test]
-fn the_policy_is_the_last_field() {
+fn the_policy_and_then_the_notices_end_the_handshake() {
     let always = Handshake {
         elevation: Some(ElevationPolicy::Always),
         ..Handshake::pty_default()
     };
-    assert_eq!(always.encode().unwrap().last_chunk(), Some(&[1, 3]));
+    assert_eq!(always.encode().unwrap().last_chunk(), Some(&[1, 3, 0]));
     assert_eq!(
         Handshake::pty_default().encode().unwrap().last_chunk(),
-        Some(&[1, ElevationPolicy::DEFAULT as u8])
+        Some(&[1, ElevationPolicy::DEFAULT as u8, 0])
     );
     let nothing = Handshake {
         elevation: None,
         ..Handshake::pty_default()
     };
-    assert_eq!(nothing.encode().unwrap().last(), Some(&0));
+    assert_eq!(nothing.encode().unwrap().last_chunk(), Some(&[0, 0]));
 }
 
 /// The default is the one level a login that asked for none is given where a level is needed.
@@ -484,7 +485,7 @@ fn a_version_2_handshake_is_refused_with_the_version_message() {
     })
     .unwrap();
     let error = Handshake::decode(&bytes).unwrap_err().to_string();
-    assert!(error.contains("peer 2") && error.contains("ours 7"), "{error}");
+    assert!(error.contains("peer 2") && error.contains("ours 8"), "{error}");
 }
 
 /// A peer of another version is refused by its number.
@@ -517,10 +518,10 @@ fn a_version_3_handshake_is_refused_with_the_version_message() {
     })
     .unwrap();
     let error = Handshake::decode(&bytes).unwrap_err().to_string();
-    assert!(error.contains("peer 3") && error.contains("ours 7"), "{error}");
+    assert!(error.contains("peer 3") && error.contains("ours 8"), "{error}");
 }
 
-/// A peer of version 4 has the layout of this one and not its first frame (an answer, then no input before it):
+/// A peer of version 4 has this one's layout up to the notices and not its first frame (an answer, then no input before it):
 /// it is refused by its number, not let through to misbehave.
 #[test]
 fn a_version_4_handshake_is_refused_with_the_version_message() {
@@ -531,10 +532,10 @@ fn a_version_4_handshake_is_refused_with_the_version_message() {
     .encode()
     .unwrap();
     let error = Handshake::decode(&bytes).unwrap_err().to_string();
-    assert!(error.contains("peer 4") && error.contains("ours 7"), "{error}");
+    assert!(error.contains("peer 4") && error.contains("ours 8"), "{error}");
 }
 
-/// A peer of version 5 has the layout of this one and no request frame: it is refused by its number.
+/// A peer of version 5 has this one's layout up to the notices and no request frame: it is refused by its number.
 #[test]
 fn a_version_5_handshake_is_refused_with_the_version_message() {
     let bytes = Handshake {
@@ -544,10 +545,10 @@ fn a_version_5_handshake_is_refused_with_the_version_message() {
     .encode()
     .unwrap();
     let error = Handshake::decode(&bytes).unwrap_err().to_string();
-    assert!(error.contains("peer 5") && error.contains("ours 7"), "{error}");
+    assert!(error.contains("peer 5") && error.contains("ours 8"), "{error}");
 }
 
-/// A peer of version 6 has the layout of this one and no consent frames: it is refused by its number, not let
+/// A peer of version 6 has this one's layout up to the notices and no consent frames: it is refused by its number, not let
 /// through to be sent a frame it cannot read.
 #[test]
 fn a_version_6_handshake_is_refused_with_the_version_message() {
@@ -558,7 +559,7 @@ fn a_version_6_handshake_is_refused_with_the_version_message() {
     .encode()
     .unwrap();
     let error = Handshake::decode(&bytes).unwrap_err().to_string();
-    assert!(error.contains("peer 6") && error.contains("ours 7"), "{error}");
+    assert!(error.contains("peer 6") && error.contains("ours 8"), "{error}");
 }
 
 // The consent question -----

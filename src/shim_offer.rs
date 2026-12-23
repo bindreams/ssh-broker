@@ -493,10 +493,12 @@ pub(crate) struct Absent<'a> {
 /// How the shim goes on.
 pub(crate) enum Rescued {
     /// A session now serves: relay into it. `modes` is the raw console the prompt used, to be
-    /// reused by the interactive relay.
+    /// reused by the interactive relay. `notices` is what the user is to be told about the session, for the
+    /// handshake (see [`crate::protocol::Handshake::notices`]).
     Connected {
         socket: Socket,
         modes: Option<ConsoleModes>,
+        notices: Vec<String>,
     },
     /// Carry on with today's fail-open.
     Plain,
@@ -561,7 +563,13 @@ impl Rescue for Prompting {
                     listening(absent.folder.connect().map_err(folder_failure), location)
                 })
             }) {
-                Ok(Starting::Served(socket)) => return Rescued::Connected { socket, modes: None },
+                Ok(Starting::Served(socket)) => {
+                    return Rescued::Connected {
+                        socket,
+                        modes: None,
+                        notices: Vec::new(),
+                    };
+                }
                 Ok(Starting::No | Starting::Gone) => {}
                 Err(e) => return starting_failed(&e, stderr),
             }
@@ -610,7 +618,7 @@ struct Started {
     agent: StartedAgent,
 }
 
-/// What the user is told about the session just started, a line each: that it ends, or may end, with this connection,
+/// What the user is told about the session just started, a line each, without line ends: that it ends, or may end, with this connection,
 /// and that Windows refused its interactive logon and why.
 fn limit_notices(survival: Survival, no_interactive_logon: Option<&str>) -> Vec<String> {
     let survival = match survival {
@@ -720,17 +728,14 @@ fn run_offer(account: LocalAccount, kind_of_absence: Absence, logon: LogonKind) 
                 debug_assert!(false, "a started offer holds its agent");
                 return Rescued::Plain;
             };
-            let limits = limit_notices(started.agent.survival, started.agent.no_interactive_logon.as_deref());
+            let notices = limit_notices(started.agent.survival, started.agent.no_interactive_logon.as_deref());
             match settle(started) {
-                Ok(socket) => {
-                    for line in &limits {
-                        prompt.write_text(line);
-                    }
-                    Rescued::Connected {
-                        socket,
-                        modes: Some(prompt.into_modes()),
-                    }
-                }
+                // Not written here: the session's pseudoconsole clears the screen when it starts.
+                Ok(socket) => Rescued::Connected {
+                    socket,
+                    modes: Some(prompt.into_modes()),
+                    notices,
+                },
                 Err(line) => {
                     prompt.write_text(&line);
                     prompt.write_text(text::COST_LINE);
