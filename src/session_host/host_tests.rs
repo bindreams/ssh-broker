@@ -11,7 +11,7 @@ use super::*;
 use crate::conpty::{create_pipe_pair, read_handle};
 use crate::test_support::{Watchdog, drain, pipe_pending, text_of};
 use windows::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
-use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, ResumeThread, WaitForSingleObject};
+use windows::Win32::System::Threading::ResumeThread;
 
 /// The bound on a test of a host that may hang.
 const BOUND: Duration = Duration::from_secs(60);
@@ -116,14 +116,7 @@ fn run_program(answer: Option<Answer>) -> OwnedHandle {
 }
 
 fn exit_code(process: &OwnedHandle) -> u32 {
-    let mut code = 0;
-    // SAFETY: an open process handle and a valid out-pointer.
-    unsafe {
-        WaitForSingleObject(process.0, INFINITE);
-        GetExitCodeProcess(process.0, &mut code)
-    }
-    .unwrap();
-    code
+    crate::winutil::wait_for_exit(process).unwrap()
 }
 
 /// What the pipe `read` holds, once nobody writes to it any more: panics when somebody still can.
