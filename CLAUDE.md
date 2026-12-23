@@ -5,7 +5,7 @@ invariants: [CONTRIBUTING.md](CONTRIBUTING.md). This file is the short orientati
 
 ## What it is
 
-One binary with a handful of entry points plus the hidden `doctor-probe` and `console-fallback` children, dispatched by argv. The **shim** is sshd's `DefaultShell`
+One binary with a handful of entry points plus the hidden `doctor-probe`, `session-host` and `console-fallback` children, dispatched by argv. The **shim** is sshd's `DefaultShell`
 and is the default action; the **agent** runs in a user's interactive session (one per logged-on
 user) and hosts the shell in a pseudoconsole (PTY) or on redirected pipes (`ssh host cmd`); the two
 speak framed messages over an ACL-gated AF_UNIX socket in that user's profile. `install` and
@@ -36,9 +36,10 @@ Levels and `ssh-broker elevate` are described in README.md#elevated-sessions; `a
 | `agent` | the interactive-session side: accept, handshake, relay threads, teardown |
 | `conpty` | pseudoconsole host for the PTY path |
 | `pipes` | redirected-pipe child for the EXEC path |
+| `session_host` | the hidden `session-host` verb, which creates an administrator's unelevated session's program on the interactive logon and hands it to the agent, and the agent's side of that exchange |
 | `protocol` | frame codec, handshake, `FrameReader` |
 | `relay` | transport-agnostic pumping; `PumpError` names which side failed |
-| `winutil` | Windows RAII (`OwnedHandle`, `AttrList`), job containment, cosca→Win32 errors, the process token and its checked information (`own_token`, `token_information`) |
+| `winutil` | Windows RAII (`OwnedHandle`, `AttrList`), job containment, cosca→Win32 errors, the process token and its checked information (`own_token`, `token_information`); the unelevated token cut from another (`winutil/unelevated`) and the interactive logon (`winutil/interactive`), either of which is an `Unelevated` |
 | `afunix`, `acl` | the socket, and the file and folder ACLs that are the security boundary; the private folder reached by handle, never through a link (`acl/private_dir`) |
 | `socket_loc`, `userdir` | where a user's socket lives (from the token's profile, length-checked), and creating its private folder |
 | `agent_lock` | one agent per session, one serving agent per user |
@@ -49,6 +50,8 @@ Levels and `ssh-broker elevate` are described in README.md#elevated-sessions; `a
 | `provision/sshd_config` (+`configure`, `restart`, `machine`) | making sshd accept `SSH_BROKER_ELEVATION`: the drop-in and the `Include` (or the `AcceptEnv` line) as a text edit checked by `sshd -t`, the restart of the service through the service manager, and `doctor`'s `sshd accepts` row |
 | `provision/sshd_task`, `provision/procwait` | `install`'s sshd step run by the transient SYSTEM task `ssh-broker-install-sshd` (hidden verb `install-sshd <generation>`), so that it finishes if `install` is ended; the step file `install-sshd.step` (the step's lock, ticket and process record) and the waits over it (`sshd_task/{step_file,step_wait}`); and the processes `install` waits for, found by exe and told by `Role` (shim, desktop agent, background agent), or by that record (`procwait::wait_until_gone`) |
 | `provision/path_env` | the install directory on the system `PATH`, and its `doctor` row |
+| `logon/interactive`, `logon_handover`, `agent/interactive` | the interactive logon the password prompt makes for an administrator's unelevated sessions: the shim's side, the message with the token's handle, the agent's side |
+| `agent/token` | the token of a login's program, and the one place that falls back to the cut token when a session host fails |
 | `offer`, `offer/text` | the session offer as a pure state machine over injected I/O, and every line it shows |
 | `secret`, `password_entry` | wiped password buffers, and the key-event state machine that fills one |
 | `consent_entry` | the key-event state machine of the consent question: `y` or `yes` and Enter allow, anything else refuses |

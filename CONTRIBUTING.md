@@ -7,7 +7,7 @@ negotiable.
 ## Architecture
 
 One binary, the verbs in the table below, selected by argv ([`src/route.rs`](src/route.rs)). `install-sshd`,
-`doctor-probe` and `console-fallback` are run by the product itself and not typed. The shim is
+`doctor-probe`, `session-host` and `console-fallback` are run by the product itself and not typed. The shim is
 the *default* action because `DefaultShell` is a bare path and cannot carry a subcommand: a
 known verb in first position selects a subcommand, anything else is the shim.
 
@@ -22,6 +22,7 @@ known verb in first position selects a subcommand, anything else is the shim.
 | `doctor` | `provision` | on the host itself, as the account whose agent it asks: an administrator runs it elevated, and an unelevated one shows the local rows and the ways to check (an elevated prompt, an SSH login that asked for `always`, `ssh-broker elevate ssh-broker doctor` in an SSH session) |
 | `install-sshd <generation>` | `provision`, `provision::sshd_task` | the hidden verb of the task `ssh-broker-install-sshd`, as SYSTEM: `install`'s sshd step (the drop-in, the `Include` and the restart of sshd), done only when `generation` is the ticket in `install-sshd.step`. It writes every line of the step, as a note or a warning, to `install-sshd.log` in the install directory, and its error, when it fails, to `install-sshd.err`; `install` runs it as a task so the step finishes even if `install` is ended (see README, the sshd step) |
 | `doctor-probe` | `provision` | the child the **agent** spawns in its interactive session, driven through the relay by `doctor` |
+| `session-host` | `session_host` | the child an administrator's **agent** starts on its interactive logon, one per unelevated session: it creates the session's program (and its pseudoconsole) there, which the agent's own token cannot, and hands the program back to the agent, which relays, waits and tears down as for any other |
 | `console-fallback [--login] <handle>` | `shim`, `shim_pty`, `handoff` | the fallback shell of a terminal session through the agent: reads a notice and a line from the pipe handle the agent gave it alone (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`) until the agent closes its end, prints the notice on its pseudoconsole (which clears anything written ahead of it), starts the line there, exits with its code; it keeps through Ctrl+C for the shell, and when it cannot read the pipe it starts the built-in `cmd.exe` for a login (`--login`) and exits 255 for a command |
 
 Supporting modules: `protocol` (frame codec and handshake), `relay` (transport-agnostic
@@ -322,10 +323,12 @@ Windows, in these places:
 - `CreateProcessWithLogonW`, to start a background session below High (`logon::start_background_agent`
   with `LogonKind::Interactive`), in a NUL-terminated copy that `Password::with_nul` wipes when the call
   returns;
-- `LogonUserW(BATCH)`, the one call `logon::batch_logon` makes, in the same kind of wiped copy: to ask
+- `LogonUserW`, the one call `logon::log_on` makes, in the same kind of wiped copy. As a batch logon: to ask
   whether the account may log on as a batch job (`logon::check_batch_logon`, which drops the token) and, for
   a login at High, to make the token the elevated agent is started with (`LogonKind::Batch`, over
-  `CreateProcessWithTokenW`, which takes that token and never the password);
+  `CreateProcessWithTokenW`, which takes that token and never the password). As an interactive logon, right after
+  that one: to make the token of the agent's unelevated sessions (`logon::interactive`). The shim duplicates that
+  token into the agent, which holds it in memory until it ends; the agent never has the password;
 - Task Scheduler's `RegisterTask`, which **stores** it in its credential store for `auto-login on`
   (`provision::password_variant`): a BSTR copy that is zeroed before it is freed. Task Scheduler's own copy
   and the RPC buffers that carry it are outside this process.
@@ -335,7 +338,8 @@ error text. A new use of it is a new sink: review it as one.
 
 **One rule decides a session's token** *(review)*. `account::step_down` turns what the login asked
 (`SSH_BROKER_ELEVATION`) and the process's integrity into a token, none, or a refusal. The agent
-(`UnelevatedToken::for_policy`), the shim's fail-open shell (`shim_pty`) and the shim's offer (`shim_offer::stance`)
+(`Unelevated::for_policy`, which then takes the interactive logon if the agent has one, else a token cut from its
+own), the shim's fail-open shell (`shim_pty`) and the shim's offer (`shim_offer::stance`)
 all ask it; a second place that decides what a login gets is a defect.
 
 **Nothing on the SSH command line is interpreted** *(review)*. The level of a login is the value of
