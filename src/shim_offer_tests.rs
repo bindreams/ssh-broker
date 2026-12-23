@@ -1277,6 +1277,33 @@ fn each_limit_of_the_session_just_started_is_one_line_without_its_end() {
     }
 }
 
+/// Two logins that start an agent at the same time are served by one of the two. The one whose agent lost would tell
+/// the user that the session ends with this connection, which the winner's does not.
+#[test]
+fn the_limits_of_an_agent_that_lost_to_another_are_not_told() {
+    use std::os::windows::io::IntoRawHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let copy = crate::test_support::NamedCopy::new("lost-agent");
+    let loser = std::os::windows::io::OwnedHandle::from(copy.spawn(&[]));
+    // SAFETY: a plain open by id; the handle is closed by `OwnedHandle`.
+    let winner = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, std::process::id()) }.unwrap();
+    // This process listens, as the agent that serves.
+    let (server, client, dir) = crate::test_support::raw_socket_pair("lost-agent");
+    let told = [HANDLE(loser.into_raw_handle()), winner].map(|process| {
+        let agent = StartedAgent {
+            process: crate::winutil::OwnedHandle(process),
+            survival: Survival::EndsWithConnection,
+            no_interactive_logon: Some("no such right.".to_owned()),
+        };
+        notices_of(&agent, &client)
+    });
+    drop((server, client));
+    let _ = std::fs::remove_dir_all(&dir);
+    let [of_the_loser, of_the_winner] = told;
+    assert!(of_the_loser.is_empty(), "{of_the_loser:?}");
+    assert_eq!(of_the_winner, [ENDS, NO_LOGON]);
+}
+
 // the agents a shim waits for -----
 
 /// The folder level of this process, which the agents the test starts inherit, and the other one.

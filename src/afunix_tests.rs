@@ -234,6 +234,29 @@ fn only_a_write_pauses_when_the_poll_returns_for_something_else() {
     assert!(!pauses(IoKind::Write, Polled::TimedOut));
 }
 
+/// The shim asks as soon as it is connected, which may be before the agent has accepted.
+#[cfg(windows)]
+#[test]
+fn a_client_learns_which_process_listens_before_it_is_accepted_and_after() {
+    use socket2::{Domain, Socket, Type};
+    let dir = std::env::temp_dir().join(format!("sb-peer-pid-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let address = super::unix_addr(&dir.join("s")).unwrap();
+    let listener = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+    listener.bind(&address).unwrap();
+    listener.listen(1).unwrap();
+    let client = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+    client.connect(&address).unwrap();
+    let queued = super::peer_pid(&client);
+    let accepted = listener.accept().unwrap();
+    let served = super::peer_pid(&client);
+    drop((client, accepted, listener));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(queued.expect("before the accept"), std::process::id());
+    assert_eq!(served.expect("after the accept"), std::process::id());
+}
+
 /// A read whose limit is already zero still makes one `recv` before it reports `TimedOut`.
 #[cfg(windows)]
 #[test]

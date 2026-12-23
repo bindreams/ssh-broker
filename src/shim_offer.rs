@@ -13,7 +13,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use anyhow::Context;
 use socket2::Socket;
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
-use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForMultipleObjects};
+use windows::Win32::System::Threading::{GetExitCodeProcess, GetProcessId, INFINITE, WaitForMultipleObjects};
 
 use crate::account::{self, Elevation, LocalAccount};
 use crate::acl::Sid;
@@ -630,6 +630,24 @@ fn limit_notices(survival: Survival, no_interactive_logon: Option<&str>) -> Vec<
     survival.map(str::to_owned).into_iter().chain(logon).collect()
 }
 
+/// The [`limit_notices`] of a login that started `agent` and is connected by `socket`: none when another agent answers
+/// there, one that another login started at the same time, whose limits are not `agent`'s.
+fn notices_of(agent: &StartedAgent, socket: &Socket) -> Vec<String> {
+    // SAFETY: the open handle of a process, whose id is not given to another while the handle is open.
+    let own = unsafe { GetProcessId(agent.process.0) };
+    match crate::afunix::peer_pid(socket) {
+        Ok(peer) if peer == own => limit_notices(agent.survival, agent.no_interactive_logon.as_deref()),
+        Ok(peer) => {
+            tracing::info!("the agent that serves is process {peer}, not the one started here ({own})");
+            Vec::new()
+        }
+        Err(e) => {
+            tracing::warn!("cannot tell which agent serves, so nothing is said of its limits: {e}");
+            Vec::new()
+        }
+    }
+}
+
 /// The console and the logon, as `offer` drives them.
 struct LiveIo {
     prompt: ConsolePrompt,
@@ -728,10 +746,10 @@ fn run_offer(account: LocalAccount, kind_of_absence: Absence, logon: LogonKind) 
                 debug_assert!(false, "a started offer holds its agent");
                 return Rescued::Plain;
             };
-            let notices = limit_notices(started.agent.survival, started.agent.no_interactive_logon.as_deref());
             match settle(started) {
-                // Not written here: the session's pseudoconsole clears the screen when it starts.
-                Ok(socket) => Rescued::Connected {
+                // `notices` travel in the handshake: written to this console, the session's pseudoconsole would clear
+                // them.
+                Ok((socket, notices)) => Rescued::Connected {
                     socket,
                     modes: Some(prompt.into_modes()),
                     notices,
@@ -746,9 +764,9 @@ fn run_offer(account: LocalAccount, kind_of_absence: Absence, logon: LogonKind) 
     }
 }
 
-/// Wait until the agent just started serves and return the connection, or the line that says why
-/// it will not. Every wait here is on the agent itself: its process, and the files it writes.
-fn settle(started: Started) -> Result<Socket, String> {
+/// Wait until the agent just started serves and return the connection with what to tell the user of it
+/// ([`notices_of`]), or the line that says why it will not. Every wait here is on the agent itself: its process, and the files it writes.
+fn settle(started: Started) -> Result<(Socket, Vec<String>), String> {
     let Started { agent } = started;
     let logs = || logs_dir(crate::userdir::current_socket_location());
     let failed = |e: anyhow::Error| text::start_failed(&format!("{e:#}"));
@@ -767,7 +785,10 @@ fn settle(started: Started) -> Result<Socket, String> {
     })
     .map_err(failed)?;
     match served {
-        Served::Connected(socket) => Ok(socket),
+        Served::Connected(socket) => {
+            let notices = notices_of(&agent, &socket);
+            Ok((socket, notices))
+        }
         Served::Ended { code } => Err(text::agent_ended(code, logs().as_deref())),
         // `Woke::Gone` is never returned by the wait above, which watches the agent's own process.
         Served::Gone => Err(text::start_failed("the agent ended before it served")),

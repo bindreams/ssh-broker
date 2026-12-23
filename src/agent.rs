@@ -1587,9 +1587,7 @@ fn handle_exec(
             None,
             |spawn| match spawn {
                 launch::Spawn::Line(line) => (hooks.start_exec)(line, cwd, token, &session_env),
-                launch::Spawn::Verb { .. } => Err(StartError::Other(anyhow::anyhow!(
-                    "a session without a pseudoconsole is given no verb"
-                ))),
+                launch::Spawn::Verb { .. } => unreachable!("a session without a pseudoconsole is given no verb"),
             },
             |text| notices.push(text.to_owned()),
         )
