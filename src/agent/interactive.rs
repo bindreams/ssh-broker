@@ -30,5 +30,5 @@ fn try_receive() -> anyhow::Result<InteractiveLogon> {
     // The shim put the token into this process for it to own.
     let token = OwnedHandle(HANDLE(u32::from(value) as usize as *mut core::ffi::c_void));
     let broker = std::env::current_exe().context("find this program")?;
-    InteractiveLogon::new(token, broker)
+    Ok(InteractiveLogon::new(token, broker))
 }

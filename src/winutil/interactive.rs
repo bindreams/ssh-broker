@@ -9,7 +9,7 @@ use super::{OwnedHandle, UnelevatedToken};
 use crate::account::{INTEGRITY_MEDIUM, StepDown, integrity, integrity_of, step_down};
 use crate::protocol::ElevationPolicy;
 
-/// An interactive logon of the account, held by its token alone, never above Medium integrity, and the way to start programs on it.
+/// An interactive logon of the account, held by its token alone, and the way to start programs on it.
 ///
 /// This process may not start a program with that token itself (`CreateProcessAsUserW` needs a privilege an
 /// administrator does not hold), so each session's program is created by a helper on the logon: see
@@ -25,15 +25,14 @@ unsafe impl Sync for InteractiveLogon {}
 
 impl InteractiveLogon {
     /// `token` is the logon's primary token, with the access `LogonUserW` gives; `broker` is the ssh-broker program,
-    /// which the account must be able to run. Where Windows does not split the account's logons (UAC is off, or it is
-    /// the built-in Administrator), `token` is elevated, and it is cut down as the agent's own is.
-    pub fn new(token: OwnedHandle, broker: PathBuf) -> anyhow::Result<InteractiveLogon> {
-        let token = if integrity_of(token.0)? > INTEGRITY_MEDIUM {
-            UnelevatedToken::cut_from(&token)?.into_handle()
-        } else {
-            token
-        };
-        Ok(InteractiveLogon { token, broker })
+    /// which the account must be able to run. The token is not above Medium integrity: unelevated sessions run on it as
+    /// it is, and the shim hands over no other (`logon::interactive`).
+    pub fn new(token: OwnedHandle, broker: PathBuf) -> InteractiveLogon {
+        debug_assert!(
+            integrity_of(token.0).is_ok_and(|level| level <= INTEGRITY_MEDIUM),
+            "an elevated token for unelevated sessions"
+        );
+        InteractiveLogon { token, broker }
     }
 
     /// The token, for `CreateProcessWithTokenW`.

@@ -123,7 +123,7 @@ struct Agent {
 
 fn agent_logon(name: &str, password: &str, broker: PathBuf) -> InteractiveLogon {
     let token = signed_on(name, password, LogonType::Interactive);
-    InteractiveLogon::new(token, broker).expect("take the logon")
+    InteractiveLogon::new(token, broker)
 }
 
 /// The child half. Every scenario runs, whatever the ones before it did; the result is what failed.

@@ -150,7 +150,7 @@ marker) name it by path, and the by-path contract rests on the hold above: the a
 folder, or `Local` or `AppData` above it, and the path names the folder held. That matters most for an
 elevated agent, whose writes a redirection would otherwise pay. An administrator's agent is elevated,
 started by the logon task (`HighestAvailable`), by the password prompt (a batch logon, pinned by
-`an_administrators_shim_sees_the_elevated_agent_it_starts`) or by the `auto-login` task, and it refuses
+`an_administrators_shim_sees_the_elevated_agent_it_starts`, or the interactive one where Windows does not split it) or by the `auto-login` task, and it refuses
 to run with a filtered token (exit code 68). Inside its folder the label keeps a process of the account
 below High from creating or changing anything; the hold keeps it from moving the folder itself.
 The elevated shim looks at `agent.lock` through the
@@ -328,7 +328,8 @@ Windows, in these places:
   a login at High, to make the token the elevated agent is started with (`LogonKind::Batch`, over
   `CreateProcessWithTokenW`, which takes that token and never the password). As an interactive logon, right after
   that one: to make the token of the agent's unelevated sessions (`logon::interactive`). The shim duplicates that
-  token into the agent, which holds it in memory until it ends; the agent never has the password;
+  token into the agent, which holds it in memory until it ends, or starts the agent with it where Windows does not
+  split the logon; the agent never has the password;
 - Task Scheduler's `RegisterTask`, which **stores** it in its credential store for `auto-login on`
   (`provision::password_variant`): a BSTR copy that is zeroed before it is freed. Task Scheduler's own copy
   and the RPC buffers that carry it are outside this process.

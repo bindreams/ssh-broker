@@ -1,8 +1,8 @@
 //! agent_background: what differs when the agent runs as a background session.
 //!
 //! A background agent is started by the password prompt (a batch logon and `CreateProcessWithTokenW` for
-//! an administrator, with an interactive logon for its unelevated sessions; `CreateProcessWithLogonW` for
-//! anyone else) or by a Task Scheduler boot task (`auto-login`), not by the logon task in the user's desktop
+//! an administrator, with an interactive logon for its unelevated sessions, or on that one where Windows does not
+//! split it; `CreateProcessWithLogonW` for anyone else) or by a Task Scheduler boot task (`auto-login`), not by the logon task in the user's desktop
 //! session. It has no console and no stderr, and before its log opens it cannot say why it stopped, so **the exit
 //! code is the record**: the shim maps [`Refusal`]'s codes to fixed sentences.
 

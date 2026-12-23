@@ -1,16 +1,45 @@
-//! The interactive logon an administrator's background agent runs its unelevated sessions on: made here, where the
-//! password is, and handed to the agent as a token (see [`crate::logon_handover`]).
+//! The interactive logon of an administrator who gets a background agent, made here, where the password is. Where UAC
+//! splits it, it is for the agent's unelevated sessions and handed to the agent as a token (see
+//! [`crate::logon_handover`]); where Windows does not, the agent itself runs on it.
 
 use anyhow::Context;
 use windows::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
 use windows::Win32::System::Threading::GetCurrentProcess;
 
 use super::{LogonType, log_on};
-use crate::account::LocalAccount;
+use crate::account::{INTEGRITY_MEDIUM, LocalAccount, integrity_of};
 use crate::logon_handover::encode;
 use crate::password_entry::Password;
 use crate::session_host::value_of;
 use crate::winutil::{Handoff, OwnedHandle, inheritable_nul};
+
+/// What the interactive logon of an administrator is good for.
+pub(super) enum InteractiveToken {
+    /// The account's full token: UAC is off, or it is the built-in Administrator. The agent runs on it, and its
+    /// unelevated sessions on what it cuts from its own token. There is no unelevated half to hand over, and one cut
+    /// here would be on another logon than the agent, whose drive letters it would not have.
+    Whole(OwnedHandle),
+    /// UAC's unelevated half, for the unelevated sessions of an agent on another logon.
+    Half(OwnedHandle),
+}
+
+impl InteractiveToken {
+    /// Sign `account` on. The error's outermost text is for the user: Windows' sentence when it refused the logon.
+    pub(super) fn log_on(account: &LocalAccount, password: &Password) -> anyhow::Result<InteractiveToken> {
+        let token = log_on(account, password, LogonType::Interactive).map_err(|e| anyhow::anyhow!(e.reason))?;
+        InteractiveToken::of(token)
+    }
+
+    /// Told by the integrity level, which is what the agent needs of its token and a session at the default level
+    /// must not have.
+    fn of(token: OwnedHandle) -> anyhow::Result<InteractiveToken> {
+        Ok(if integrity_of(token.0)? > INTEGRITY_MEDIUM {
+            InteractiveToken::Whole(token)
+        } else {
+            InteractiveToken::Half(token)
+        })
+    }
+}
 
 /// The logon and the way to an agent that is about to start.
 pub(super) struct Handover {
@@ -20,11 +49,10 @@ pub(super) struct Handover {
 }
 
 impl Handover {
-    /// Sign `account` on. The error's outermost text is for the user: Windows' sentence when it refused the logon.
-    pub(super) fn prepare(account: &LocalAccount, password: &Password) -> anyhow::Result<Handover> {
-        let token = log_on(account, password, LogonType::Interactive).map_err(|e| anyhow::anyhow!(e.reason))?;
+    /// `half` is the token of an [`InteractiveToken::Half`].
+    pub(super) fn prepare(half: OwnedHandle) -> anyhow::Result<Handover> {
         Ok(Handover {
-            token,
+            token: half,
             pipe: Handoff::new(0).context("make the pipe for the logon's handle")?,
             nul: inheritable_nul().context("open NUL")?,
         })
@@ -57,3 +85,7 @@ impl Handover {
             .context("tell the agent the logon's handle")
     }
 }
+
+#[cfg(test)]
+#[path = "interactive_tests.rs"]
+mod interactive_tests;

@@ -792,10 +792,13 @@ fn hooks_with_a_failing_host(host: TestHost, make: UnelevatedMaker) -> Hooks {
             SessionToken::Cut(_) | SessionToken::Own => StartError::Program(anyhow::anyhow!("recorded")),
         }
     }
-    let logon = InteractiveLogon::new(crate::test_support::own_token_copy(), PathBuf::from("ssh-broker.exe"));
+    let logon = InteractiveLogon::new(
+        crate::test_support::own_token_at(crate::account::INTEGRITY_MEDIUM),
+        PathBuf::from("ssh-broker.exe"),
+    );
     Hooks {
         shell_host: Box::new(host),
-        logon: Some(Arc::new(logon.unwrap())),
+        logon: Some(Arc::new(logon)),
         make_unelevated: make,
         start_exec: |_, _, token, _| {
             let cut = matches!(token, SessionToken::Cut(_));
@@ -872,11 +875,14 @@ fn a_session_whose_host_fails_is_started_on_the_cut_token_with_a_warning() {
 #[test]
 fn the_start_after_a_failed_host_has_the_cut_token_and_says_so_first() {
     let _serial = STARTS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let logon = InteractiveLogon::new(crate::test_support::own_token_copy(), PathBuf::from("ssh-broker.exe"));
+    let logon = InteractiveLogon::new(
+        crate::test_support::own_token_at(crate::account::INTEGRITY_MEDIUM),
+        PathBuf::from("ssh-broker.exe"),
+    );
     let token = token::LoginToken::prepare(
         |asked, logon| with_the_logon(asked, logon, cuts_a_token),
         None,
-        Some(&Arc::new(logon.unwrap())),
+        Some(&Arc::new(logon)),
     )
     .expect("the interactive logon is the token");
     let mut starts = Vec::new();
