@@ -39,22 +39,23 @@ use windows::Wdk::Storage::FileSystem::{
     NTCREATEFILE_CREATE_OPTIONS, NtCreateFile,
 };
 use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, HANDLE, HLOCAL, LocalFree, NTSTATUS, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError,
-    STATUS_ACCESS_DENIED, STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
-    STATUS_SHARING_VIOLATION, UNICODE_STRING,
+    ERROR_ALREADY_EXISTS, GENERIC_EXECUTE, GENERIC_READ, HANDLE, HLOCAL, LocalFree, NTSTATUS, OBJ_CASE_INSENSITIVE,
+    RtlNtStatusToDosError, STATUS_ACCESS_DENIED, STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_NOT_FOUND,
+    STATUS_OBJECT_PATH_NOT_FOUND, STATUS_SHARING_VIOLATION, UNICODE_STRING,
 };
 use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
-    GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, EXPLICIT_ACCESS_W, GRANT_ACCESS,
+    GetNamedSecurityInfoW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SetEntriesInAclW, TRUSTEE_IS_SID,
+    TRUSTEE_W,
 };
 use windows::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, CONTAINER_INHERIT_ACE, CopySid,
-    CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetLengthSid,
+    ACCESS_ALLOWED_ACE, ACE_FLAGS, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, CONTAINER_INHERIT_ACE,
+    CopySid, CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetLengthSid,
     GetSecurityDescriptorControl, GetSecurityDescriptorDacl, INHERITED_ACE, IsValidSid, LABEL_SECURITY_INFORMATION,
-    LookupAccountNameW, LookupAccountSidW, OBJECT_INHERIT_ACE, OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, SE_DACL_PRESENT, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SID_NAME_USE,
-    SYSTEM_MANDATORY_LABEL_ACE, SetTokenInformation, TOKEN_DEFAULT_DACL, TOKEN_USER, TokenDefaultDacl, TokenUser,
-    WinBuiltinAdministratorsSid, WinBuiltinUsersSid, WinHighLabelSid, WinLocalSystemSid,
+    LookupAccountNameW, LookupAccountSidW, NO_INHERITANCE, OBJECT_INHERIT_ACE, OBJECT_SECURITY_INFORMATION,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PRESENT, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+    SID_NAME_USE, SYSTEM_MANDATORY_LABEL_ACE, SetTokenInformation, TOKEN_DEFAULT_DACL, TOKEN_USER, TokenDefaultDacl,
+    TokenUser, WinBuiltinAdministratorsSid, WinBuiltinUsersSid, WinHighLabelSid, WinLocalSystemSid,
 };
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ACCESS_RIGHTS, FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY,
@@ -67,7 +68,7 @@ use windows::Win32::System::WindowsProgramming::FILE_CREATED;
 use windows::core::{BOOL, HRESULT, PCWSTR, PWSTR};
 
 use crate::socket_loc::Integrity;
-use crate::winutil::OwnedHandle;
+use crate::winutil::{OwnedHandle, token_information};
 
 mod copy_security;
 pub use copy_security::copy_file_security;
@@ -822,8 +823,32 @@ pub(crate) fn set_token_default_dacl(token: HANDLE, sddl: &str) -> anyhow::Resul
     unsafe { GetSecurityDescriptorDacl(sd.0, &mut present, &mut dacl, &mut defaulted) }
         .context("read the DACL of the descriptor")?;
     anyhow::ensure!(present.as_bool() && !dacl.is_null(), "{sddl} has no DACL");
+    // SAFETY: the list is in `sd`.
+    unsafe { write_default_dacl(token, dacl) }
+}
+
+/// Let `reader` read and wait for the objects the process of `token` and its later children make without a descriptor
+/// of their own, besides whoever may already. Needs `TOKEN_QUERY` and `TOKEN_ADJUST_DEFAULT`.
+pub(crate) fn allow_reading_new_objects(token: HANDLE, reader: &Sid) -> anyhow::Result<()> {
+    let info = token_information(token, TokenDefaultDacl).context("read the token's default DACL")?;
+    // SAFETY: every bit pattern is a valid `TOKEN_DEFAULT_DACL` (one pointer).
+    let old = unsafe { info.header::<TOKEN_DEFAULT_DACL>() }?.DefaultDacl;
+    // Without a default DACL the objects admit everyone; a list with one entry would admit only `reader`.
+    if old.is_null() {
+        return Ok(());
+    }
+    // SAFETY: `old` is the list in `info`; the new one lives past the call that reads it.
+    unsafe {
+        let new = with_entries(old, reader, &[(GENERIC_READ.0 | GENERIC_EXECUTE.0, NO_INHERITANCE)])?;
+        write_default_dacl(token, new.0)
+    }
+}
+
+/// # Safety
+/// `dacl` is a valid list.
+unsafe fn write_default_dacl(token: HANDLE, dacl: *mut ACL) -> anyhow::Result<()> {
     let default = TOKEN_DEFAULT_DACL { DefaultDacl: dacl };
-    // SAFETY: `default` points into `sd`, which lives past the call; the size is the structure's.
+    // SAFETY: the list is the caller's; the size is the structure's.
     unsafe {
         SetTokenInformation(
             token,
@@ -833,6 +858,42 @@ pub(crate) fn set_token_default_dacl(token: HANDLE, sddl: &str) -> anyhow::Resul
         )
     }
     .context("set the token's default DACL")
+}
+
+/// An access list Windows allocated.
+struct LocalAcl(*mut ACL);
+
+impl Drop for LocalAcl {
+    fn drop(&mut self) {
+        // SAFETY: the allocation of `SetEntriesInAclW`, freed once.
+        let _ = unsafe { LocalFree(Some(HLOCAL(self.0.cast()))) };
+    }
+}
+
+/// `old` with `rights`, each with its inheritance, for `user` added. Rights it has already are not added again.
+///
+/// # Safety
+/// `old` is a valid list.
+unsafe fn with_entries(old: *const ACL, user: &Sid, rights: &[(u32, ACE_FLAGS)]) -> anyhow::Result<LocalAcl> {
+    let entries: Vec<EXPLICIT_ACCESS_W> = rights
+        .iter()
+        .map(|&(access, inheritance)| EXPLICIT_ACCESS_W {
+            grfAccessPermissions: access,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: inheritance,
+            Trustee: TRUSTEE_W {
+                TrusteeForm: TRUSTEE_IS_SID,
+                ptstrName: PWSTR(user.as_psid().0.cast()),
+                ..Default::default()
+            },
+        })
+        .collect();
+    let mut new: *mut ACL = std::ptr::null_mut();
+    // SAFETY: the entries' SID and the caller's `old` outlive the call.
+    unsafe { SetEntriesInAclW(Some(&entries), Some(old), &mut new) }
+        .ok()
+        .context("make the access list")?;
+    Ok(LocalAcl(new))
 }
 
 /// Needs `FILE_READ_ATTRIBUTES` on `handle`.

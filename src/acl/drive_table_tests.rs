@@ -2,6 +2,7 @@ use super::*;
 use crate::acl::descriptor_from_sddl;
 use crate::test_support::{AclEntry, acl_entries};
 use windows::Wdk::Storage::FileSystem::NtCreateDirectoryObject;
+use windows::core::PWSTR;
 
 /// `STANDARD_RIGHTS_REQUIRED` and every right of the kind (ntifs.h), which the `windows` crate does not have.
 const DIRECTORY_ALL_ACCESS: u32 = 0xf_000f;

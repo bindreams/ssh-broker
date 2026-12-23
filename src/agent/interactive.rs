@@ -30,5 +30,10 @@ fn try_receive() -> anyhow::Result<InteractiveLogon> {
     // The shim put the token into this process for it to own.
     let token = OwnedHandle(HANDLE(u32::from(value) as usize as *mut core::ffi::c_void));
     let broker = std::env::current_exe().context("find this program")?;
-    Ok(InteractiveLogon::new(token, broker))
+    let logon = InteractiveLogon::new(token, broker);
+    // Before any session: a process has the default access list its parent's token had when it started.
+    logon
+        .share_new_objects()
+        .context("let the logon read what elevated sessions make")?;
+    Ok(logon)
 }

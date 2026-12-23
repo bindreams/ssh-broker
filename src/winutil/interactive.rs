@@ -3,10 +3,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use anyhow::Context;
 use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Security::{TOKEN_ADJUST_DEFAULT, TOKEN_QUERY};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use super::{OwnedHandle, UnelevatedToken};
 use crate::account::{INTEGRITY_MEDIUM, StepDown, integrity, integrity_of, step_down};
+use crate::acl::{Sid, allow_reading_new_objects};
 use crate::protocol::ElevationPolicy;
 
 /// An interactive logon of the account, held by its token alone, and the way to start programs on it.
@@ -33,6 +37,18 @@ impl InteractiveLogon {
             "an elevated token for unelevated sessions"
         );
         InteractiveLogon { token, broker }
+    }
+
+    /// Let the unelevated sessions read what this process's elevated sessions make without an access list of its own,
+    /// such as the named mutex of PSReadLine, which otherwise fails in an unelevated PowerShell while an elevated one
+    /// is open. At the desktop Windows sees to it: UAC's two halves of a logon have one logon SID, and an elevated
+    /// token lets that SID read. The agent and this logon have different ones.
+    pub fn share_new_objects(&self) -> anyhow::Result<()> {
+        let mut own = HANDLE::default();
+        // SAFETY: a valid out-pointer; the handle is closed by `OwnedHandle`.
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, &mut own) }
+            .context("open the process token")?;
+        allow_reading_new_objects(OwnedHandle(own).0, &Sid::logon_of_token(self.token.0)?)
     }
 
     /// The token, for `CreateProcessWithTokenW`.

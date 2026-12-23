@@ -5,21 +5,17 @@ use anyhow::Context;
 use windows::Wdk::Storage::FileSystem::{NtOpenDirectoryObject, NtOpenSymbolicLinkObject, NtQueryDirectoryObject};
 use windows::Wdk::System::SystemServices::{DIRECTORY_QUERY, DIRECTORY_TRAVERSE, SYMBOLIC_LINK_QUERY};
 use windows::Win32::Foundation::{
-    HANDLE, HLOCAL, LocalFree, NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_MORE_ENTRIES, STATUS_NO_MORE_ENTRIES,
-    STATUS_SUCCESS, UNICODE_STRING,
+    HANDLE, NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_MORE_ENTRIES, STATUS_NO_MORE_ENTRIES, STATUS_SUCCESS,
+    UNICODE_STRING,
 };
-use windows::Win32::Security::Authorization::{
-    EXPLICIT_ACCESS_W, GRANT_ACCESS, GetSecurityInfo, SE_KERNEL_OBJECT, SetEntriesInAclW, SetSecurityInfo,
-    TRUSTEE_IS_SID, TRUSTEE_W,
-};
+use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT, SetSecurityInfo};
 use windows::Win32::Security::{
     ACE_FLAGS, ACL, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE, NO_INHERITANCE, OBJECT_INHERIT_ACE,
     PSECURITY_DESCRIPTOR, TOKEN_STATISTICS, TokenStatistics,
 };
 use windows::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC};
-use windows::core::PWSTR;
 
-use super::{LocalSd, OpenOutcome, Sid, classify_open, status_error, with_attributes};
+use super::{LocalSd, OpenOutcome, Sid, classify_open, status_error, with_attributes, with_entries};
 use crate::winutil::{OwnedHandle, token_information};
 
 const READ_TABLE: u32 = DIRECTORY_QUERY | DIRECTORY_TRAVERSE | READ_CONTROL.0;
@@ -180,19 +176,6 @@ fn names(directory: HANDLE, bytes: usize) -> anyhow::Result<Vec<Vec<u16>>> {
 
 /// Add `rights`, each with its inheritance, for `user` to the DACL of `object`, which needs [`CHANGE_DACL`].
 fn grant(object: HANDLE, user: &Sid, rights: &[(u32, ACE_FLAGS)]) -> anyhow::Result<()> {
-    let entries: Vec<EXPLICIT_ACCESS_W> = rights
-        .iter()
-        .map(|&(access, inheritance)| EXPLICIT_ACCESS_W {
-            grfAccessPermissions: access,
-            grfAccessMode: GRANT_ACCESS,
-            grfInheritance: inheritance,
-            Trustee: TRUSTEE_W {
-                TrusteeForm: TRUSTEE_IS_SID,
-                ptstrName: PWSTR(user.as_psid().0.cast()),
-                ..Default::default()
-            },
-        })
-        .collect();
     let mut old: *mut ACL = std::ptr::null_mut();
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
     // SAFETY: a valid handle and out-pointers; `LocalSd` frees the descriptor, which `old` points into.
@@ -215,26 +198,22 @@ fn grant(object: HANDLE, user: &Sid, rights: &[(u32, ACE_FLAGS)]) -> anyhow::Res
     if old.is_null() {
         return Ok(());
     }
-    let mut new: *mut ACL = std::ptr::null_mut();
-    // SAFETY: the entries' SID and `old` outlive the call; the new list is freed below.
-    unsafe { SetEntriesInAclW(Some(&entries), Some(old), &mut new) }
-        .ok()
-        .context("make the access list")?;
+    // SAFETY: `old` is the list in `_descriptor`.
+    let new = unsafe { with_entries(old, user, rights) }?;
     // SAFETY: a valid handle and the list just made.
-    let set = unsafe {
+    unsafe {
         SetSecurityInfo(
             object,
             SE_KERNEL_OBJECT,
             DACL_SECURITY_INFORMATION,
             None,
             None,
-            Some(new),
+            Some(new.0),
             None,
         )
-    };
-    // SAFETY: the allocation of the call above, freed once.
-    let _ = unsafe { LocalFree(Some(HLOCAL(new.cast()))) };
-    set.ok().context("write the access list")
+    }
+    .ok()
+    .context("write the access list")
 }
 
 #[cfg(test)]

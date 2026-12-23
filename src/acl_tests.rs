@@ -1274,3 +1274,29 @@ fn a_label_set_on_a_real_folder_is_read_back_by_the_check_and_is_not_the_high_on
     );
     assert!(verify_file_acl(&file, &me, Integrity::Medium).unwrap());
 }
+
+/// The entry is added to what the token's default DACL has, once.
+#[test]
+fn a_reader_of_new_objects_is_added_to_the_default_dacl_once() {
+    let entries = |token: HANDLE| {
+        let info = token_information(token, TokenDefaultDacl).unwrap();
+        // SAFETY: every bit pattern is a valid `TOKEN_DEFAULT_DACL`, and its list is in `info`.
+        let entries = unsafe {
+            let dacl = info.header::<TOKEN_DEFAULT_DACL>().unwrap().DefaultDacl;
+            assert!(!dacl.is_null(), "the token has a default DACL");
+            crate::test_support::acl_entries(dacl)
+        };
+        let mut entries: Vec<_> = entries.into_iter().map(|e| (e.trustee, e.mask, e.flags)).collect();
+        entries.sort();
+        entries
+    };
+    let token = crate::test_support::own_token_copy();
+    let reader = Sid::well_known(WellKnown::Users).unwrap();
+    let mut expected = entries(token.0);
+    expected.push((reader.to_sddl().unwrap(), 0xA000_0000, 0)); // GENERIC_READ | GENERIC_EXECUTE
+    expected.sort();
+    for _ in 0..2 {
+        allow_reading_new_objects(token.0, &reader).unwrap();
+        assert_eq!(entries(token.0), expected);
+    }
+}
