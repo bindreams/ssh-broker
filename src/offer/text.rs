@@ -13,6 +13,15 @@ pub const SESSION_ENDS_WITH_CONNECTION_LINE: &str = "ssh-broker: this connection
 /// Shown when the session just started lives in a job that may close with the connection.
 pub const SESSION_MAY_END_WITH_CONNECTION_LINE: &str = "ssh-broker: this connection may not let the Windows session outlive it; if so, the session ends when you disconnect.\r\n";
 
+/// Shown when the session just started has no interactive logon for its sessions that are not elevated; `reason` is
+/// Windows' own text.
+pub fn no_interactive_logon(reason: &str) -> String {
+    format!(
+        "ssh-broker: sessions that are not elevated can do less than a terminal opened at the desktop (Get-Service, \
+         for one, is refused), because the interactive logon for them failed: {reason}\r\n"
+    )
+}
+
 /// What a login that is asked for the password reads first: why, the ways out, and the command after which the
 /// session starts with the PC. [`password_line`] follows it.
 pub fn prompt(user: &str, exe: &str) -> String {

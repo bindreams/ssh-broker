@@ -1255,34 +1255,25 @@ fn a_failing_look_for_another_agent_is_an_error() {
     assert!(result.is_err());
 }
 
-// the line about a session that ends with the connection -----
+// what the user is told about the session just started -----
+
+const ENDS: &str = "ssh-broker: this connection cannot let the Windows session outlive it, so the session ends when you disconnect.\r\n";
+const MAY_END: &str = "ssh-broker: this connection may not let the Windows session outlive it; if so, the session ends when you disconnect.\r\n";
+const NO_LOGON: &str = "ssh-broker: sessions that are not elevated can do less than a terminal opened at the desktop (Get-Service, for one, is refused), because the interactive logon for them failed: no such right.\r\n";
 
 #[test]
-fn a_session_that_ends_with_its_connection_says_so_in_one_line() {
-    use crate::logon::Survival;
-    let line = survival_notice(Survival::EndsWithConnection).expect("the user is told");
-    assert_eq!(
-        line,
-        "ssh-broker: this connection cannot let the Windows session outlive it, so the session ends when you disconnect.\r\n"
-    );
-    assert_eq!(line.matches('\n').count(), 1, "one line");
-}
-
-#[test]
-fn a_session_that_may_end_with_its_connection_says_so_in_one_line() {
-    use crate::logon::Survival;
-    let line = survival_notice(Survival::MayEndWithConnection).expect("the user is told");
-    assert_eq!(
-        line,
-        "ssh-broker: this connection may not let the Windows session outlive it; if so, the session ends when you disconnect.\r\n"
-    );
-    assert_eq!(line.matches('\n').count(), 1, "one line");
-}
-
-#[test]
-fn a_session_that_outlives_its_connection_says_nothing() {
-    use crate::logon::Survival;
-    assert_eq!(survival_notice(Survival::OutlivesConnection), None);
+fn each_limit_of_the_session_just_started_is_one_line() {
+    use crate::logon::Survival::{EndsWithConnection, MayEndWithConnection, OutlivesConnection};
+    let refused = Some("no such right.");
+    for (survival, refusal, lines) in [
+        (OutlivesConnection, None, vec![]),
+        (EndsWithConnection, None, vec![ENDS]),
+        (MayEndWithConnection, None, vec![MAY_END]),
+        (OutlivesConnection, refused, vec![NO_LOGON]),
+        (EndsWithConnection, refused, vec![ENDS, NO_LOGON]),
+    ] {
+        assert_eq!(limit_notices(survival, refusal), lines, "{survival:?} {refusal:?}");
+    }
 }
 
 // the agents a shim waits for -----

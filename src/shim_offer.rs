@@ -610,13 +610,16 @@ struct Started {
     agent: StartedAgent,
 }
 
-/// The line for the user when the session just started ends, or may end, with this connection, or `None`.
-fn survival_notice(survival: Survival) -> Option<&'static str> {
-    match survival {
+/// What the user is told about the session just started, a line each: that it ends, or may end, with this connection,
+/// and that Windows refused its interactive logon and why.
+fn limit_notices(survival: Survival, no_interactive_logon: Option<&str>) -> Vec<String> {
+    let survival = match survival {
         Survival::OutlivesConnection => None,
         Survival::EndsWithConnection => Some(text::SESSION_ENDS_WITH_CONNECTION_LINE),
         Survival::MayEndWithConnection => Some(text::SESSION_MAY_END_WITH_CONNECTION_LINE),
-    }
+    };
+    let logon = no_interactive_logon.map(text::no_interactive_logon);
+    survival.map(str::to_owned).into_iter().chain(logon).collect()
 }
 
 /// The console and the logon, as `offer` drives them.
@@ -717,10 +720,10 @@ fn run_offer(account: LocalAccount, kind_of_absence: Absence, logon: LogonKind) 
                 debug_assert!(false, "a started offer holds its agent");
                 return Rescued::Plain;
             };
-            let survival = started.agent.survival;
+            let limits = limit_notices(started.agent.survival, started.agent.no_interactive_logon.as_deref());
             match settle(started) {
                 Ok(socket) => {
-                    if let Some(line) = survival_notice(survival) {
+                    for line in &limits {
                         prompt.write_text(line);
                     }
                     Rescued::Connected {
