@@ -549,6 +549,7 @@ pub fn run_shell<T>(
     // A replacement for a shell that cannot start is warned about just before it starts.
     let (code, configured) =
         shell::start_or_fall_back(host, session, &plan, start, |replacement| warn(replacement.notice()))
+            .map_err(shell::StartError::into_cause)
             .and_then(|(started, configured)| finish(started).map(|code| (code, configured)))
             .inspect_err(|e| tracing::error!("could not run {:?}: {e:?}", plan.command_line))?;
     warn(configured.and_then(|shell| shell.exit_notice(code)));

@@ -406,7 +406,9 @@ fn a_failure_the_shell_did_not_cause_is_reported_as_itself_and_not_replaced() {
         )
         .unwrap_err();
         assert_eq!(calls, 1);
-        assert!(format!("{error:#}").contains("no such working directory"), "{error:#}");
+        let sent = kind(anyhow::anyhow!("no such working directory"));
+        assert_eq!(error.to_string(), sent.to_string());
+        assert_eq!(std::mem::discriminant(&error), std::mem::discriminant(&sent));
     }
 }
 

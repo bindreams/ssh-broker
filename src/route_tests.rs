@@ -396,7 +396,7 @@ fn doctor_probe_takes_the_directory_to_make_a_junction_in_or_to_follow() {
     }
 }
 
-/// The hidden verb of a terminal session's fallback shell takes the value of the pipe handle it
+/// The hidden verb that runs a terminal session takes the value of the pipe handle it
 /// inherited, and `--login` before it for a session without a command; any other shape is a usage
 /// error, never the shim.
 #[test]

@@ -55,10 +55,13 @@ pub(super) struct LoginToken {
     unelevated: Option<Unelevated>,
     make: UnelevatedMaker,
     asked: Option<ElevationPolicy>,
-    /// What the user is told about the token, once it is not the one the login should have.
-    pub(super) warning: Option<String>,
-    /// Set when the login lost its token while its program was being started: nothing runs, and this is the answer.
-    pub(super) refusal: Option<Refusal>,
+}
+
+/// Why no program of a login runs.
+pub(super) enum NotStarted {
+    /// The login lost its token while its program was being started, and this is the answer.
+    Refused(Refusal),
+    Failed(anyhow::Error),
 }
 
 impl LoginToken {
@@ -80,38 +83,27 @@ impl LoginToken {
             unelevated,
             make,
             asked,
-            warning: None,
-            refusal: None,
         })
     }
 
-    /// Start a program with `start`, which gets the token. A session host that fails costs this login the interactive
-    /// logon and nothing else: this start and every later one use what an agent without that logon gives the login.
+    /// Start a program with `start`, which gets the token and what the user is to be told first. A session host that
+    /// fails costs this login the interactive logon and nothing else: `start` is called once more, with what an agent
+    /// without that logon gives the login, and says so ahead of `notices`. That token has no host to fail.
     pub(super) fn start<T>(
-        &mut self,
-        start: impl Fn(SessionToken<'_>) -> Result<T, StartError>,
-    ) -> Result<T, StartError> {
-        let refused = || StartError::Other(anyhow::anyhow!("the login could not be stepped down"));
-        if self.refusal.is_some() {
-            return Err(refused());
-        }
-        let cause = match start(self.token()) {
+        &self,
+        notices: &[String],
+        mut start: impl FnMut(SessionToken<'_>, &[String]) -> Result<T, StartError>,
+    ) -> Result<T, NotStarted> {
+        let cause = match start(self.token(), notices) {
+            Ok(started) => return Ok(started),
             Err(StartError::Host(cause)) => cause,
-            other => return other,
+            Err(e) => return Err(NotStarted::Failed(e.into_cause())),
         };
         let warning = text::session_host_failed(&format!("{cause:#}"));
         tracing::warn!("{warning}");
-        self.warning = Some(warning);
-        match LoginToken::prepare(self.make, self.asked, None) {
-            Ok(without_the_logon) => {
-                self.unelevated = without_the_logon.unelevated;
-                start(self.token())
-            }
-            Err(refusal) => {
-                self.refusal = Some(refusal);
-                Err(refused())
-            }
-        }
+        let without_the_logon = LoginToken::prepare(self.make, self.asked, None).map_err(NotStarted::Refused)?;
+        let notices: Vec<String> = std::iter::once(warning).chain(notices.iter().cloned()).collect();
+        start(without_the_logon.token(), &notices).map_err(|e| NotStarted::Failed(e.into_cause()))
     }
 
     fn token(&self) -> SessionToken<'_> {

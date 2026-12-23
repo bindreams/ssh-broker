@@ -53,10 +53,10 @@ pub enum Route {
     },
     /// Hidden: the parity-probe child the agent spawns in session 1 (used by `doctor`).
     DoctorProbe(ProbeLink),
-    /// Hidden: the fallback shell of a terminal session through the agent. `handle` is the value of
-    /// an inherited pipe that holds a notice and a line (see `handoff`); the verb prints the notice
-    /// on its console, starts the line on that console and exits with the code of the line. `login`:
-    /// the session has no command (see `agent::launch::Spawn`).
+    /// Hidden: the program of a terminal session through the agent that has something to say first. `handle` is the
+    /// value of an inherited pipe that holds the notices and the session's command (see `handoff`); the verb prints
+    /// the notices on its console, runs the session there and exits with its code. `login`: the session has no
+    /// command, for a verb that cannot read the pipe.
     ConsoleFallback {
         handle: usize,
         login: bool,

@@ -19,17 +19,18 @@
 use crate::cmdline::{Encoding, Login, RawExec, resolve_exec};
 use crate::console_modes::ConsoleModes;
 use crate::console_prompt::{ConsoleInput, InputQueue, ask_consent, write_console};
+use crate::handoff::SessionRequest;
 use crate::offer::text;
 use crate::protocol::{
     ConsentAnswer, ConsentReply, ConsentRequest, ConsentWithdrawal, ElevationPolicy, FrameKind, FrameReader, Handshake,
     Launch, Stream, write_frame,
 };
 use crate::relay::{FrameSink, write_data};
-use crate::shell::{self, Session, StartError};
+use crate::shell::{Session, StartError, WindowsHost};
 use crate::shim::{
     Fallback, MouseModeSniffer, PROTOCOL_VIOLATION_CODE, Pumped, Started, XtwinopsFilter, closed_twice_message,
-    decide_fallback, fail_open, is_blank_command, make_handshake, peer_gone, pump_exec, pump_heard, size_to_resize,
-    start_exec_input,
+    decide_fallback, fail_open, is_blank_command, make_handshake, peer_gone, pump_exec, pump_heard, run_shell,
+    size_to_resize, start_exec_input,
 };
 use crate::shim_offer::{Absent, Folder, Prompting, Rescue, Rescued, Stance, blank_command_ends_run, stance};
 use crate::socket_loc::SocketLocation;
@@ -146,7 +147,7 @@ pub fn run_on(exec: Option<RawExec>, detect: impl FnOnce() -> Encoding) -> anyho
     // (`start_local`).
     ignore_ctrl_c();
     let code = fail_open(
-        &crate::shell::WindowsHost,
+        &WindowsHost,
         &login,
         &mut std::io::stderr(),
         |asked| crate::account::step_down(asked, || level, UnelevatedToken::of_this_process),
@@ -471,8 +472,8 @@ pub struct LocalChild {
 /// job so the child dies with the session. With `as_user` the child has that token, not ours. Callers
 /// [`ignore_ctrl_c`] first: the child shares the console.
 ///
-/// This is the fail-open path for every session. The line is already the shell's: `shim::fail_open`
-/// built it with the same planner the agent uses, so the command reaches the shell packed as it
+/// This is the path of every session the shim runs itself, and of the `console-fallback` verb's. The line is already
+/// the shell's: `shim::run_shell` built it with the same planner the agent uses, so the command reaches the shell packed as it
 /// would have been under the agent. The child writes raw to sshd's pipes, exactly as the original
 /// DefaultShell did.
 ///
@@ -605,69 +606,57 @@ extern "system" fn ctrl_handler(event: u32) -> windows::core::BOOL {
     (event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT).into()
 }
 
-/// `console-fallback`: read the notice and the line from the pipe handle `handle` (see
-/// [`crate::handoff`]), print the notice on this console, then start the line on it, in a job like
-/// every local child ([`start_local`]). Returns the exit code of the line, or 255, this crate's code
-/// for a broker-side failure, when the line cannot be started.
+/// `console-fallback`: say on this console what the agent handed over through the pipe handle `handle` (see
+/// [`crate::handoff`]), then run the session on it as the shim runs one without an agent ([`run_shell`]), but with
+/// this process's own token, which the agent chose. Returns the session's exit code, or 255, this crate's code for a
+/// broker-side failure, when it cannot be run.
 ///
-/// The agent starts this verb as the fallback shell of a terminal session instead of the shell, so
-/// that the notice is written inside the pseudoconsole, after the clear that opens it. The verb
-/// stays in the agent's job, so the shell is a descendant of the agent that dies with the session.
-/// It is the root process of the console, so it keeps through Ctrl+C for the shell ([`ignore_ctrl_c`]).
+/// The agent starts this verb as the program of a terminal session when it has something to say, so that it is
+/// written inside the pseudoconsole, after the clear that opens it. The verb stays in the agent's job, so the shell
+/// is a descendant of the agent that dies with the session. It is the root process of the console, so it keeps
+/// through Ctrl+C for the shell ([`ignore_ctrl_c`]).
 ///
-/// When the pipe cannot be read, the error is printed on the console. A login (`login`) still gets
-/// a shell, the built-in `cmd.exe`, because a broken hand-off must not become a lockout; a command
-/// exits 255.
+/// The shell is found here and not by the agent, which makes two differences. A config file that only the agent's
+/// elevated token can read counts as unreadable: the session gets `cmd.exe`, with the warning. And a fall-back to
+/// `cmd.exe` made here is on the screen and not in `agent.log`.
+///
+/// When the pipe cannot be read, the error is printed on the console. A login (`login`) still gets its shell, because
+/// a broken hand-off must not become a lockout; a command exits 255.
 pub fn console_fallback(handle: usize, login: bool) -> i32 {
     // First, so that no Ctrl+C ends this process, and with it the session's job, while the hand-off
     // is read.
     ignore_ctrl_c();
-    let (notice, command_line) = match read_handoff(handle) {
-        Ok(handed) => handed,
+    let mut stderr = std::io::stderr();
+    let request = match read_handoff(handle) {
+        Ok(request) => request,
         Err(error) => {
-            eprintln!("ssh-broker: could not read the fallback shell from the agent: {error:#}");
+            let _ = writeln!(
+                stderr,
+                "ssh-broker: could not read the session from the agent: {error:#}"
+            );
             if !login {
                 return 255;
             }
-            match shell::built_in_plan(&shell::WindowsHost, &Session::Interactive, None) {
-                Ok(plan) => (String::new(), plan.command_line),
-                Err(error) => {
-                    eprintln!("ssh-broker: could not find the built-in shell either: {error:#}");
-                    return 255;
-                }
-            }
+            SessionRequest::default()
         }
     };
-    show_notice(&mut std::io::stdout(), &mut std::io::stderr(), &notice);
-    match start_local(&command_line, None)
-        .map_err(StartError::into_cause)
-        .and_then(LocalChild::finish)
-    {
-        Ok(code) => code,
-        Err(error) => {
-            eprintln!("ssh-broker: could not start the shell: {error:#}");
-            255
-        }
+    for notice in &request.notices {
+        let _ = writeln!(stderr, "{notice}");
     }
+    let session = match &request.command {
+        Some(text) => Session::Command { text, terminal: true },
+        None => Session::Interactive,
+    };
+    let start = |line: &str| start_local(line, None);
+    run_shell(&WindowsHost, &session, &mut stderr, start, LocalChild::finish).unwrap_or_else(|error| {
+        let _ = writeln!(std::io::stderr(), "ssh-broker: could not start the shell: {error:#}");
+        255
+    })
 }
 
-/// Print `notice` on the console the verb shares with the shell, ahead of it. A notice that cannot be
-/// written is said on `err`: it is what the user was meant to see, and the shell starts all the same.
-fn show_notice(out: &mut dyn std::io::Write, err: &mut dyn std::io::Write, notice: &str) {
-    if notice.is_empty() {
-        return;
-    }
-    if let Err(e) = out
-        .write_all(format!("{notice}\r\n").as_bytes())
-        .and_then(|()| out.flush())
-    {
-        let _ = writeln!(err, "ssh-broker: could not show the notice ({e}): {notice}");
-    }
-}
-
-/// The notice and the line the agent wrote into the pipe `handle`, read to its end. The handle is
-/// closed, so the shell started next does not inherit it.
-fn read_handoff(handle: usize) -> anyhow::Result<(String, String)> {
+/// What the agent wrote into the pipe `handle`, read to its end. The handle is closed, so the shell started next does
+/// not inherit it.
+fn read_handoff(handle: usize) -> anyhow::Result<SessionRequest> {
     use anyhow::Context;
     use std::io::Read;
     use std::os::windows::io::{FromRawHandle, RawHandle};
@@ -677,7 +666,7 @@ fn read_handoff(handle: usize) -> anyhow::Result<(String, String)> {
     let mut bytes = Vec::new();
     pipe.read_to_end(&mut bytes).context("read the pipe")?;
     drop(pipe);
-    crate::handoff::decode(&bytes)
+    SessionRequest::decode(&bytes)
 }
 
 // ── PTY relay ──────────────────────────────────────────────────────────────────────

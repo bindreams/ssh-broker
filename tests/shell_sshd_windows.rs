@@ -707,8 +707,8 @@ fn the_warning_is_on_the_screen_once_in_a_terminal_session_through_the_agent() {
     session.leave();
 }
 
-/// The line of the fallback shell near the 32,767 units a command line takes. The verb gets the warning and
-/// the line through a pipe, so the warning is printed in the pseudoconsole however long the line is.
+/// The line of the fallback shell near the 32,767 units a command line takes. The verb gets the
+/// command through a pipe, so the warning is printed in the pseudoconsole however long the line is.
 #[test]
 fn the_warning_is_on_the_screen_when_the_fallback_line_is_near_the_command_line_limit() {
     let _machine = machine::exclusive();

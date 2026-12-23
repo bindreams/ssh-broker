@@ -5,6 +5,7 @@
 use std::cell::Cell;
 use std::path::Path;
 
+use crate::handoff::SessionRequest;
 use crate::protocol::{Handshake, Launch, Mode, Stream};
 use crate::shell::{self, ConfiguredShell, Session, StartError};
 
@@ -51,8 +52,10 @@ pub(super) fn launch_line<'a>(hs: &'a Handshake, host: &dyn shell::Host) -> Resu
                 None => Session::Interactive,
             };
             let plan = shell::plan(host, &session).map_err(Refusal::Failed)?;
+            let notice = plan.notice();
+            notice.iter().for_each(|text| tracing::warn!("{text}"));
             Ok(Launched {
-                notice: plan.notice(),
+                notice,
                 line: plan.command_line.clone(),
                 shell: Some((session, plan)),
             })
@@ -65,78 +68,81 @@ pub(super) fn launch_line<'a>(hs: &'a Handshake, host: &dyn shell::Host) -> Resu
 pub(super) enum Spawn<'a> {
     /// `line`, as it is.
     Line(&'a str),
-    /// The hidden `console-fallback` verb of the program at `exe`, handed `notice` and `line` (see
-    /// [`crate::handoff`]), which prints the notice on its console and then starts `line` on it.
-    /// `login`: the session has no command, so a verb that cannot read what it was handed starts the
-    /// built-in `cmd.exe` itself.
-    Verb {
-        exe: &'a Path,
-        notice: &'a str,
-        line: &'a str,
-        login: bool,
-    },
+    /// The hidden `console-fallback` verb of the program at `exe`, handed `request` (see [`crate::handoff`]): it says
+    /// the notices on its console and runs the session there, through the shell it works out itself.
+    Verb { exe: &'a Path, request: &'a SessionRequest },
 }
 
-/// Start `launched` with `spawn`. A configured shell that resolves but cannot start (a truncated
-/// file, the wrong architecture, AppLocker) is replaced by the built-in `cmd.exe`
-/// ([`shell::start_or_fall_back`]); any other failure is the error.
+/// Start `launched` with `spawn`, and get `notices`, what the user is to be told first, to the user. A configured shell
+/// that resolves but cannot start (a truncated file, the wrong architecture, AppLocker) is replaced by the built-in
+/// `cmd.exe` ([`shell::start_or_fall_back`]); any other failure is the error, of the kind `spawn` gave it.
 ///
-/// The warning for a shell that could not be used reaches the user one of two ways. With `verb`
-/// (the program that has the verb), the session is a pseudoconsole, which clears the screen after
-/// anything written ahead of the shell: the spawn is [`Spawn::Verb`], which prints the warning from
-/// inside the console. The verb is an enhancement, never a way to lose the session: if it cannot be
-/// started, or there is no `verb`, `warn` gets the warning's text just before the shell is spawned
-/// as a [`Spawn::Line`].
+/// What there is to say, the notices and the warning for a shell that could not be used, reaches the user one of two
+/// ways. With `verb` (the program that has the verb), the session is a pseudoconsole, which clears the screen after
+/// anything written ahead of its program: the spawn is [`Spawn::Verb`], which says it from inside the console and
+/// finds the shell, or its replacement, itself. The verb is never a way to lose the session: if it cannot be started,
+/// or there is no `verb`, `warn` gets each text just before the shell is spawned as a [`Spawn::Line`]. A direct launch
+/// always goes that way.
 ///
 /// With what started comes the configured shell it is, so the caller can warn if it ends with the
 /// loader's "DLL not found" status (see [`ConfiguredShell`]); `None` for a direct launch, the
-/// built-in `cmd.exe` and a replacement for a shell that could not start.
+/// built-in `cmd.exe`, a replacement for a shell that could not start, and the verb, which gives that warning itself.
 pub(super) fn start<T>(
     host: &dyn shell::Host,
     launched: &Launched<'_>,
-    verb: Option<&Path>,
+    notices: &[String],
+    mut verb: Option<&Path>,
     mut spawn: impl FnMut(Spawn<'_>) -> Result<T, StartError>,
     mut warn: impl FnMut(&str),
-) -> anyhow::Result<(T, Option<ConfiguredShell>)> {
+) -> Result<(T, Option<ConfiguredShell>), StartError> {
     let Some((session, plan)) = &launched.shell else {
-        return spawn(Spawn::Line(&launched.line))
-            .map(|started| (started, None))
-            .map_err(StartError::into_cause);
+        notices.iter().for_each(|text| warn(text));
+        return spawn(Spawn::Line(&launched.line)).map(|started| (started, None));
     };
-    let login = matches!(session, Session::Interactive);
-    // The warning for the line `start_or_fall_back` spawns next.
-    let pending = Cell::new(launched.notice.clone());
-    shell::start_or_fall_back(
+    let request = SessionRequest {
+        notices: notices.to_vec(),
+        command: match session {
+            Session::Interactive => None,
+            Session::Command { text, .. } => Some((*text).to_owned()),
+        },
+    };
+    // What is to be said ahead of the line `start_or_fall_back` spawns next.
+    let pending = Cell::new(notices.iter().chain(&launched.notice).cloned().collect::<Vec<_>>());
+    let mut in_verb = false;
+    let (started, configured) = shell::start_or_fall_back(
         host,
         session,
         plan,
-        |line| match pending.take() {
-            None => spawn(Spawn::Line(line)),
-            Some(text) => {
-                tracing::warn!("{text}");
-                if let Some(exe) = verb {
-                    match spawn(Spawn::Verb {
-                        exe,
-                        notice: &text,
-                        line,
-                        login,
-                    }) {
-                        Ok(started) => return Ok(started),
-                        Err(e) => tracing::warn!(
-                            "could not start the console-fallback verb, so the warning goes out ahead of the shell: {e}"
-                        ),
+        |line| {
+            let texts = pending.take();
+            if !texts.is_empty()
+                && let Some(exe) = verb.take()
+            {
+                match spawn(Spawn::Verb { exe, request: &request }) {
+                    Ok(started) => {
+                        in_verb = true;
+                        return Ok(started);
                     }
+                    Err(StartError::Host(cause)) => return Err(StartError::Host(cause)),
+                    Err(e) => tracing::warn!(
+                        "could not start the console-fallback verb, so what it was to say goes out ahead of the \
+                         shell: {e}"
+                    ),
                 }
-                warn(&text);
-                spawn(Spawn::Line(line))
             }
+            texts.iter().for_each(|text| warn(text));
+            spawn(Spawn::Line(line))
         },
-        |replacement| pending.set(replacement.notice()),
-    )
+        |replacement| {
+            let notice = replacement.notice();
+            notice.iter().for_each(|text| tracing::warn!("{text}"));
+            pending.set(notice.into_iter().collect());
+        },
+    )?;
+    Ok((started, configured.filter(|_| !in_verb)))
 }
 
-/// The first data frame of a session whose shell could not be used: where it goes and what it
-/// carries. A terminal needs the carriage return; stderr is plain.
+/// The data frame that shows `text` in a session: where it goes and what it carries. A terminal needs the carriage return; stderr is plain.
 pub(super) fn notice_frame(mode: Mode, text: &str) -> (Stream, Vec<u8>) {
     match mode {
         Mode::Pty => (Stream::Pty, format!("{text}\r\n").into_bytes()),

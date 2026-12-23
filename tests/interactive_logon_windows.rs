@@ -13,6 +13,7 @@ use std::thread::JoinHandle;
 use ssh_broker::account::{AccountKind, Elevation, LocalAccount, elevation};
 use ssh_broker::cmdline::join_args;
 use ssh_broker::conpty::{Program, PtySession, read_handle, write_all_handle};
+use ssh_broker::handoff::SessionRequest;
 use ssh_broker::logon::{LogonType, log_on};
 use ssh_broker::pipes::ExecChild;
 use ssh_broker::shell::StartError;
@@ -421,7 +422,14 @@ fn failures(agent: &Agent) {
 }
 
 fn hand_off(agent: &Agent) {
-    let message = ssh_broker::handoff::encode("the notice\r\n", "cmd.exe /c echo from-the-shell& exit 9").unwrap();
+    let request = SessionRequest {
+        notices: vec!["the notice".to_owned()],
+        command: Some("echo from-the-shell& exit 9".to_owned()),
+    };
+    let message = request.encode().unwrap();
+    let xdg = agent.dir.join("xdg");
+    std::fs::create_dir_all(xdg.join("ssh-broker")).unwrap();
+    std::fs::write(xdg.join("ssh-broker").join("config.yaml"), "shell: cmd.exe\n").unwrap();
     let pipe = Handoff::new(message.len() as u32).unwrap();
     let broker = agent.dir.join(BROKER);
     let line = |handle: usize| join_args(&[&broker.to_string_lossy(), "console-fallback", &handle.to_string()]);
@@ -429,11 +437,12 @@ fn hand_off(agent: &Agent) {
         handle: pipe.read(),
         line: &line,
     };
-    let session = agent.terminal(verb, (80, 24));
+    let env = [("XDG_CONFIG_HOME", &*xdg.to_string_lossy())];
+    let session = PtySession::spawn(verb, 80, 24, None, agent.on(), &env).expect("start the verb");
     let output = drain::drain(session.out_read_raw());
     let sent = pipe.send(&message);
     let (code, shown) = finish(session, output);
-    sent.expect("hand over the line");
+    sent.expect("hand over the session");
     assert_eq!(code, 9, "{shown}");
     assert!(
         shown.contains("the notice") && shown.contains("from-the-shell"),

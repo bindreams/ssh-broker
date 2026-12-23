@@ -56,10 +56,9 @@ fn usage(verb: Verb) -> &'static str {
     }
 }
 
-/// `console-fallback`: read the notice and the line from the inherited pipe `handle`, print the notice
-/// on this console, start the line on it and exit with its code. The agent starts this in place of a
-/// fallback shell in a pseudoconsole, because anything it writes to one ahead of the shell is cleared
-/// (see `agent::launch`). `login`: the session has no command.
+/// `console-fallback`: print what the agent handed over through the inherited pipe `handle` on this console, run the
+/// session there and exit with its code. The agent starts this as the program of a pseudoconsole, because anything it
+/// writes to one ahead of its program is cleared (see `agent::launch`). `login`: the session has no command.
 #[cfg(windows)]
 fn console_fallback_command(handle: usize, login: bool) -> anyhow::Result<()> {
     std::process::exit(ssh_broker::shim_pty::console_fallback(handle, login))
@@ -67,7 +66,7 @@ fn console_fallback_command(handle: usize, login: bool) -> anyhow::Result<()> {
 
 #[cfg(not(windows))]
 fn console_fallback_command(_handle: usize, _login: bool) -> anyhow::Result<()> {
-    anyhow::bail!("console-fallback starts a shell for the agent and runs only on Windows")
+    anyhow::bail!("console-fallback runs a session for the agent and runs only on Windows")
 }
 
 #[cfg(windows)]

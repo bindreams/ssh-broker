@@ -428,7 +428,7 @@ impl std::fmt::Display for StartError {
 
 /// The line for `session` under the built-in `cmd.exe`, whatever the configuration says. `problem`
 /// is why the configured shell is not used, for the notice ([`Plan::notice`]).
-pub fn built_in_plan(host: &dyn Host, session: &Session<'_>, problem: Option<Problem>) -> anyhow::Result<Plan> {
+fn built_in_plan(host: &dyn Host, session: &Session<'_>, problem: Option<Problem>) -> anyhow::Result<Plan> {
     let block = layers::built_in(host)?;
     let chosen = layers::Chosen {
         block,
@@ -444,7 +444,7 @@ pub fn built_in_plan(host: &dyn Host, session: &Session<'_>, problem: Option<Pro
 /// that names the file, the value and the OS error. `warn` gets that replacement plan
 /// ([`Plan::notice`]) just before it is started, so the warning precedes the shell. Any other
 /// failure, a failure of the built-in itself and a failure of the replacement are the error: there
-/// is nothing left to fall to, and one try is all each gets. Alongside what started comes the
+/// is nothing left to fall to, and one try is all each gets. An error of `spawn` is returned as it is. Alongside what started comes the
 /// configured shell it is, when it is one (not the built-in, and not a replacement for one).
 pub fn start_or_fall_back<T>(
     host: &dyn Host,
@@ -452,15 +452,15 @@ pub fn start_or_fall_back<T>(
     plan: &Plan,
     mut spawn: impl FnMut(&str) -> Result<T, StartError>,
     warn: impl FnOnce(&Plan),
-) -> anyhow::Result<(T, Option<ConfiguredShell>)> {
+) -> Result<(T, Option<ConfiguredShell>), StartError> {
     let error = match spawn(&plan.command_line) {
         Ok(started) => return Ok((started, ConfiguredShell::of(plan))),
-        Err(StartError::Other(cause) | StartError::Host(cause)) => return Err(cause),
         Err(StartError::Program(error)) => error,
+        Err(other) => return Err(other),
     };
     let file = match &plan.effective.origin {
         Origin::User(file) | Origin::System(file) => file.clone(),
-        Origin::Default => return Err(error),
+        Origin::Default => return Err(StartError::Program(error)),
     };
     let replacement = built_in_plan(
         host,
@@ -475,13 +475,11 @@ pub fn start_or_fall_back<T>(
         Ok(replacement) => replacement,
         Err(unplanned) => {
             tracing::warn!("no built-in cmd.exe line to replace a shell that cannot start: {unplanned:#}");
-            return Err(error);
+            return Err(StartError::Program(error));
         }
     };
     warn(&replacement);
-    spawn(&replacement.command_line)
-        .map(|started| (started, None))
-        .map_err(StartError::into_cause)
+    spawn(&replacement.command_line).map(|started| (started, None))
 }
 
 #[cfg(test)]

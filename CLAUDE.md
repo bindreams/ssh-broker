@@ -44,7 +44,7 @@ Levels and `ssh-broker elevate` are described in README.md#elevated-sessions; `a
 | `socket_loc`, `userdir` | where a user's socket lives (from the token's profile, length-checked), and creating its private folder |
 | `agent_lock` | one agent per session, one serving agent per user |
 | `filelog` | the daily log in the user's own folder, written under the folder's handle |
-| `handoff` | the notice and the line the agent writes into the inherited pipe it hands the hidden `console-fallback` verb |
+| `handoff` | what the agent writes into the inherited pipe it hands the hidden `console-fallback` verb: the notices to print, and the command of the session that verb then runs |
 | `vtinput` | Win32 `INPUT_RECORD` → VT sequences, and what a key means to a line being typed (`KeyEvent::line_key`, which both console prompts read through; pure, host-testable) |
 | `provision`, `provision/{probe,probe_run,session_rows}` | `install`/`doctor`: DefaultShell, logon task, per-user socket rows, parity probes (the PROBE line, the junction they follow, the two probes of an agent at High: `prompt`, the default level, then `always`) and the rows they give (`Probes::session` gives the session id, DPAPI, byte and `session` rows; `Probes::elevated` the `elevated session on request` row) |
 | `provision/sshd_config` (+`configure`, `restart`, `machine`) | making sshd accept `SSH_BROKER_ELEVATION`: the drop-in and the `Include` (or the `AcceptEnv` line) as a text edit checked by `sshd -t`, the restart of the service through the service manager, and `doctor`'s `sshd accepts` row |

@@ -581,7 +581,7 @@ fn agent_gives_prompt_never_and_auto_approve_the_stepped_down_token_at_high() {
             [
                 ("exec", false, true),
                 ("pty", false, true),
-                // The verb's start, then the line the agent falls back to when the verb cannot be started.
+                // The verb's start, then the shell the agent starts itself when the verb cannot be started.
                 ("pty", true, true),
                 ("pty", false, true),
             ],
@@ -812,8 +812,9 @@ fn hooks_with_a_failing_host(host: TestHost, make: UnelevatedMaker) -> Hooks {
     }
 }
 
-/// A host that fails costs the session the interactive logon, not its start: the same program is started with the cut
-/// token, which is made once and used by the later attempts too, and the client is told.
+/// A host that fails costs the session the interactive logon, not its start: the start is made again with the cut
+/// token, which is made once and used by every attempt of it, and the client is told. A terminal session is told
+/// through the verb, which here cannot be started either.
 #[test]
 fn a_session_whose_host_fails_is_started_on_the_cut_token_with_a_warning() {
     let _serial = STARTS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -831,14 +832,13 @@ fn a_session_whose_host_fails_is_started_on_the_cut_token_with_a_warning() {
             TestHost::new(),
             Mode::Pty,
             None,
-            vec![("pty", false, false), ("pty", false, true)],
+            vec![("pty", false, false), ("pty", true, true), ("pty", false, true)],
         ),
         (
             "verb",
             broken(),
             Mode::Pty,
             None,
-            // The verb without a host cannot be started either, and the line that follows it asks no host again.
             vec![("pty", true, false), ("pty", true, true), ("pty", false, true)],
         ),
     ] {
@@ -853,6 +853,33 @@ fn a_session_whose_host_fails_is_started_on_the_cut_token_with_a_warning() {
         let warning = crate::offer::text::session_host_failed("the host is gone");
         assert_eq!(shown.matches(&warning).count(), 1, "{tag}: {shown}");
     }
+}
+
+/// The start after a failed host is told that first and then what the login brought, and it is the last.
+#[test]
+fn the_start_after_a_failed_host_has_the_cut_token_and_says_so_first() {
+    let _serial = STARTS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let logon = InteractiveLogon::new(crate::test_support::own_token_copy(), PathBuf::from("ssh-broker.exe"));
+    let token = token::LoginToken::prepare(
+        |asked, logon| with_the_logon(asked, logon, cuts_a_token),
+        None,
+        Some(&Arc::new(logon.unwrap())),
+    )
+    .expect("the interactive logon is the token");
+    let mut starts = Vec::new();
+    let ended = token.start(&["the login's".to_owned()], |token, texts| {
+        starts.push((matches!(token, SessionToken::Cut(_)), texts.to_vec()));
+        Err::<(), _>(StartError::Host(anyhow::anyhow!("the host is gone")))
+    });
+    let warning = crate::offer::text::session_host_failed("the host is gone");
+    assert_eq!(
+        starts,
+        [
+            (false, vec!["the login's".to_owned()]),
+            (true, vec![warning, "the login's".to_owned()]),
+        ]
+    );
+    assert!(matches!(ended, Err(NotStarted::Failed(_))));
 }
 
 /// Without a cut token either, the login gets the answer of an agent that could not step it down, and no program.

@@ -116,6 +116,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::TrySendError;
 #[cfg(windows)]
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+#[cfg(windows)]
+use token::NotStarted;
 
 /// Everything between "the task started us" and "serve": check where we are, make the user's
 /// private folder, and become the one agent that serves this user.
@@ -1082,14 +1084,13 @@ fn read_opening<T>(
     }
 }
 
-/// Show the warning for a shell that could not be used: the first data of the session, on the
-/// terminal for a PTY and on stderr for a command. `launch::start` has logged it.
+/// Show `text` ahead of the session's program: on the terminal for a PTY and on stderr for a command.
 #[cfg(windows)]
 fn show_notice(tx: &mut ConnTx, mode: Mode, text: &str) {
     let (stream, bytes) = launch::notice_frame(mode, text);
     // A client that has gone is found by the relay, which owns that case.
     if let Err(e) = write_data(tx, stream, &bytes) {
-        tracing::debug!("could not show the shell warning: {e:#}");
+        tracing::debug!("could not show {text:?}: {e:#}");
     }
 }
 
@@ -1107,7 +1108,7 @@ fn answer_serving(tx: &mut ConnTx) -> anyhow::Result<()> {
     })
 }
 
-/// Show the warnings of a start, in order, as the first data of a session that was started or ahead of the
+/// Show what a start left to say, in order, as the first data of a session that was started or ahead of the
 /// failure reply of one that was not.
 #[cfg(windows)]
 fn show_notices(tx: &mut ConnTx, mode: Mode, texts: &[String]) {
@@ -1180,15 +1181,17 @@ mod agent_reply_tests;
 // ── PTY relay ────────────────────────────────────────────────────────────────────────
 
 /// This program's path, looked up once for all the agent's sessions: the hidden `console-fallback`
-/// verb is started from it. `None` (with one warning) when it cannot be found, and then the warning of
-/// a terminal session goes out ahead of the shell.
+/// verb is started from it. `None` (with one warning) when it cannot be found, and then what a terminal session has
+/// to say goes out ahead of the shell.
 #[cfg(windows)]
 fn broker_exe() -> Option<&'static Path> {
     static EXE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     EXE.get_or_init(|| {
         std::env::current_exe()
             .inspect_err(|e| {
-                tracing::warn!("cannot find this program, so a shell warning goes out ahead of the terminal: {e}")
+                tracing::warn!(
+                    "cannot find this program, so what a session has to say goes out ahead of its terminal: {e}"
+                )
             })
             .ok()
     })
@@ -1210,44 +1213,38 @@ fn handle_pty(
     let Env {
         hooks,
         control,
-        mut token,
+        token,
         reservation,
         policy,
     } = env;
     let id = reservation.id().to_string();
     let session_env = [(SESSION_VARIABLE, id.as_str())];
-    // The warning for a shell that could not be used is printed by `console-fallback` inside the
-    // pseudoconsole, which clears the screen after anything written ahead of it. Without this
-    // program's path it goes out here, before the output threads exist: after `Serving`.
+    // What the session has to say is said by `console-fallback` inside the pseudoconsole, which clears the screen after
+    // anything written ahead of it. What that verb could not take goes out here, before the output threads exist:
+    // after `Serving`.
     let mut notices = Vec::new();
-    let started = launch::start(
-        &*hooks.shell_host,
-        launched,
-        broker_exe(),
-        |spawn| {
-            token.start(|token| match spawn {
+    let started = token.start(&[], |token, texts| {
+        notices.clear();
+        launch::start(
+            &*hooks.shell_host,
+            launched,
+            texts,
+            broker_exe(),
+            |spawn| match spawn {
                 launch::Spawn::Line(line) => {
                     (hooks.start_pty)(Program::Line(line), cols, rows, cwd, token, &session_env)
                 }
-                launch::Spawn::Verb {
-                    exe,
-                    notice,
-                    line,
-                    login,
-                } => verb::start(exe, notice, line, login, |program| {
+                launch::Spawn::Verb { exe, request } => verb::start(exe, request, |program| {
                     (hooks.start_pty)(program, cols, rows, cwd, token, &session_env)
                 }),
-            })
-        },
-        |text| notices.push(text.to_owned()),
-    );
-    if let Some(refusal) = token.refusal {
-        return refusal.answer(&mut rx, &mut tx, control);
-    }
-    notices.splice(0..0, token.warning);
+            },
+            |text| notices.push(text.to_owned()),
+        )
+    });
     let (mut session, configured) = match started {
         Ok(started) => started,
-        Err(cause) => {
+        Err(NotStarted::Refused(refusal)) => return refusal.answer(&mut rx, &mut tx, control),
+        Err(NotStarted::Failed(cause)) => {
             show_notices(&mut tx, Mode::Pty, &notices);
             return Err(logout::fail_connection(
                 &mut rx,
@@ -1555,35 +1552,34 @@ fn handle_exec(
     let Env {
         hooks,
         control,
-        mut token,
+        token,
         reservation,
         policy,
     } = env;
     let id = reservation.id().to_string();
     let session_env = [(SESSION_VARIABLE, id.as_str())];
-    // The warning for a shell that could not be used goes out after `Serving`.
+    // What the session has to say goes out after `Serving`.
     let mut notices = Vec::new();
-    let started = launch::start(
-        &*hooks.shell_host,
-        launched,
-        None,
-        |spawn| {
-            token.start(|token| match spawn {
+    let started = token.start(&[], |token, texts| {
+        notices.clear();
+        launch::start(
+            &*hooks.shell_host,
+            launched,
+            texts,
+            None,
+            |spawn| match spawn {
                 launch::Spawn::Line(line) => (hooks.start_exec)(line, cwd, token, &session_env),
                 launch::Spawn::Verb { .. } => Err(StartError::Other(anyhow::anyhow!(
                     "a session without a pseudoconsole is given no verb"
                 ))),
-            })
-        },
-        |text| notices.push(text.to_owned()),
-    );
-    if let Some(refusal) = token.refusal {
-        return refusal.answer(&mut rx, &mut tx, control);
-    }
-    notices.splice(0..0, token.warning);
+            },
+            |text| notices.push(text.to_owned()),
+        )
+    });
     let (mut child, configured) = match started {
         Ok(started) => started,
-        Err(cause) => {
+        Err(NotStarted::Refused(refusal)) => return refusal.answer(&mut rx, &mut tx, control),
+        Err(NotStarted::Failed(cause)) => {
             show_notices(&mut tx, Mode::Exec, &notices);
             return Err(logout::fail_connection(
                 &mut rx,
