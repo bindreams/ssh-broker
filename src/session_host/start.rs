@@ -14,14 +14,14 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{PCWSTR, PWSTR};
 
-use super::host::value_of;
-use super::wire::{Answer, Ends, HandleValue, Request, Start, read_message, write_message};
+use super::wire::{Answer, Ends, Request, Start, read_message, write_message};
 use crate::conpty::{Program, create_pipe_pair};
+use crate::handle_value::HandleValue;
 use crate::pipes::set_inheritable;
 use crate::route::SESSION_HOST_VERB;
 use crate::shell::StartError;
 use crate::shell::pack::MAX_LINE_UNITS;
-use crate::winutil::{InteractiveLogon, OwnedHandle, contain_and_resume, environment_block, inheritable_nul};
+use crate::winutil::{InteractiveLogon, OwnedHandle, contain_and_resume, environment_block, inheritable_nul, wide};
 
 /// A program a host created, suspended and in no job but the host's.
 pub(crate) struct HostedProgram {
@@ -166,7 +166,7 @@ impl Host {
             )
         }
         .context("give the session host a pipe")
-        .and_then(|()| value_of(copy))
+        .and_then(|()| Ok(HandleValue::of(copy)?))
         .map_err(StartError::Host)
     }
 
@@ -211,7 +211,7 @@ impl Host {
         unsafe {
             DuplicateHandle(
                 self.process.0,
-                HANDLE(u32::from(value) as usize as *mut core::ffi::c_void),
+                value.to_handle(),
                 GetCurrentProcess(),
                 &mut taken,
                 0,
@@ -235,8 +235,4 @@ impl Host {
             Err(e) => format!("its exit code cannot be read: {e}"),
         }
     }
-}
-
-fn wide(text: &std::ffi::OsStr) -> Vec<u16> {
-    text.encode_wide().chain(std::iter::once(0)).collect()
 }

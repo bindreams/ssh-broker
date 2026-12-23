@@ -8,9 +8,9 @@ use windows::Win32::System::Threading::GetCurrentProcess;
 
 use super::{LogonType, log_on};
 use crate::account::{INTEGRITY_MEDIUM, LocalAccount, integrity_of};
+use crate::handle_value::HandleValue;
 use crate::logon_handover::encode;
 use crate::password_entry::Password;
-use crate::session_host::value_of;
 use crate::winutil::{Handoff, OwnedHandle, inheritable_nul};
 
 /// What the interactive logon of an administrator is good for.
@@ -81,7 +81,7 @@ impl Handover {
         }
         .context("give the agent the logon")?;
         self.pipe
-            .send(&encode(value_of(copy)?))
+            .send(&encode(HandleValue::of(copy)?))
             .context("tell the agent the logon's handle")
     }
 }

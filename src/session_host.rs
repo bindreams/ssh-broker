@@ -14,5 +14,3 @@ pub mod wire;
 
 #[cfg(windows)]
 pub use host::run;
-#[cfg(windows)]
-pub(crate) use host::value_of;

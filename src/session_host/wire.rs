@@ -10,6 +10,7 @@ use anyhow::Context;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::handle_value::HandleValue;
 use crate::shell::pack::MAX_LINE_UNITS;
 
 /// The size of the largest message: a [`Start`] with the longest line and directory Windows takes (one unit less than
@@ -74,34 +75,6 @@ pub enum Answer {
     /// Nothing was created: a [`crate::shell::StartError`], `Program` when `program`.
     Failed { program: bool, cause: String },
 }
-
-/// The value of an open handle in the host: positive, and no wider than 32 bits, which is what Windows gives out. So
-/// it is none of the pseudo-handles, which are negative and would name the process that duplicates them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "u32", into = "u32")]
-pub struct HandleValue(u32);
-
-impl TryFrom<u32> for HandleValue {
-    type Error = NotAHandle;
-
-    fn try_from(value: u32) -> Result<Self, NotAHandle> {
-        if value == 0 || value > i32::MAX as u32 {
-            return Err(NotAHandle(value));
-        }
-        Ok(HandleValue(value))
-    }
-}
-
-impl From<HandleValue> for u32 {
-    fn from(value: HandleValue) -> u32 {
-        value.0
-    }
-}
-
-/// A value that no open handle has.
-#[derive(Debug, thiserror::Error)]
-#[error("{0:#x} is not the value of a handle")]
-pub struct NotAHandle(u32);
 
 /// Write `message` whole.
 pub fn write_message(pipe: &mut impl Write, message: &impl Serialize) -> anyhow::Result<()> {

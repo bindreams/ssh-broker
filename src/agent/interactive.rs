@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-use windows::Win32::Foundation::HANDLE;
 
 use crate::logon_handover;
 use crate::winutil::{InteractiveLogon, OwnedHandle};
@@ -28,7 +27,7 @@ pub(super) fn receive() -> Option<Arc<InteractiveLogon>> {
 fn try_receive() -> anyhow::Result<InteractiveLogon> {
     let value = logon_handover::read(&mut std::io::stdin().lock())?;
     // The shim put the token into this process for it to own.
-    let token = OwnedHandle(HANDLE(u32::from(value) as usize as *mut core::ffi::c_void));
+    let token = OwnedHandle(value.to_handle());
     let broker = std::env::current_exe().context("find this program")?;
     let logon = InteractiveLogon::new(token, broker);
     // Before any session: a process has the default access list its parent's token had when it started. Best effort:

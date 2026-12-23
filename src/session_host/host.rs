@@ -6,10 +6,10 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 
 use anyhow::Context;
-use windows::Win32::Foundation::HANDLE;
 
-use super::wire::{Answer, Ends, HandleValue, Request, Start, read_message, write_message};
+use super::wire::{Answer, Ends, Request, Start, read_message, write_message};
 use crate::conpty::LocalPseudoconsole;
+use crate::handle_value::HandleValue;
 use crate::shell::StartError;
 use crate::winutil::OwnedHandle;
 use crate::{conpty, pipes};
@@ -86,8 +86,8 @@ unsafe fn create(start: Start) -> Result<(Answer, Option<LocalPseudoconsole>), S
         }
     };
     let answer = Answer::Started {
-        process: value_of(process.0).map_err(StartError::Other)?,
-        thread: value_of(thread.0).map_err(StartError::Other)?,
+        process: HandleValue::of(process.0).map_err(|e| StartError::Other(e.into()))?,
+        thread: HandleValue::of(thread.0).map_err(|e| StartError::Other(e.into()))?,
     };
     // The agent's from here on.
     std::mem::forget((process, thread));
@@ -97,13 +97,7 @@ unsafe fn create(start: Start) -> Result<(Answer, Option<LocalPseudoconsole>), S
 /// # Safety
 /// `value` is a handle open in this process that nothing else owns.
 unsafe fn owned(value: HandleValue) -> OwnedHandle {
-    OwnedHandle(HANDLE(u32::from(value) as usize as *mut core::ffi::c_void))
-}
-
-/// The value of `handle`, for the other process.
-pub(crate) fn value_of(handle: HANDLE) -> anyhow::Result<HandleValue> {
-    let value = u32::try_from(handle.0 as usize).context("a handle's value is wider than 32 bits")?;
-    Ok(HandleValue::try_from(value)?)
+    OwnedHandle(value.to_handle())
 }
 
 #[cfg(test)]

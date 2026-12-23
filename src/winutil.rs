@@ -459,6 +459,12 @@ pub(crate) fn inheritable_nul() -> std::io::Result<OwnedHandle> {
     Ok(nul)
 }
 
+/// `text` in UTF-16 with a terminating NUL.
+pub(crate) fn wide(text: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    text.encode_wide().chain(std::iter::once(0)).collect()
+}
+
 /// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (processthreadsapi.h) — restrict the child's inherited handles
 /// to exactly those listed. (windows-rs 0.62 doesn't export it as a usable `usize` FFI value; named
 /// here with its documented value.)

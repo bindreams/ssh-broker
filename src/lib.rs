@@ -41,6 +41,7 @@ pub mod console_prompt;
 pub mod elevate;
 #[cfg(windows)]
 pub mod filelog;
+pub mod handle_value;
 pub mod handoff;
 #[cfg(windows)]
 pub mod hangup;

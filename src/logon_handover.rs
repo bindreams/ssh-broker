@@ -6,7 +6,7 @@ use std::io::Read;
 
 use anyhow::Context;
 
-use crate::session_host::wire::HandleValue;
+use crate::handle_value::HandleValue;
 
 /// What is sent for `value`.
 pub fn encode(value: HandleValue) -> [u8; 4] {

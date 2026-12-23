@@ -58,7 +58,7 @@ fn give(end: OwnedHandle, inheritable: bool) -> HandleValue {
         // SAFETY: no pointers.
         unsafe { SetHandleInformation(end.0, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }.unwrap();
     }
-    let value = value_of(end.0).unwrap();
+    let value = HandleValue::of(end.0).unwrap();
     std::mem::forget(end);
     value
 }
