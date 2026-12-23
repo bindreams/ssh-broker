@@ -36,6 +36,7 @@ fn main() -> anyhow::Result<()> {
         Route::Doctor => provision::doctor(),
         Route::DoctorProbe(link) => provision::doctor_probe(link),
         Route::ConsoleFallback { handle, login } => console_fallback_command(handle, login),
+        Route::SessionHost => session_host_command(),
     }
 }
 
@@ -45,6 +46,7 @@ fn usage(verb: Verb) -> &'static str {
         Verb::Logout => "usage: ssh-broker logout",
         Verb::Elevate => ssh_broker::offer::text::elevate_usage(),
         Verb::ConsoleFallback => "usage: ssh-broker console-fallback [--login] <handle> (internal)",
+        Verb::SessionHost => "usage: ssh-broker session-host (internal: the agent starts it for a session)",
         Verb::InstallSshd => {
             "usage: ssh-broker install-sshd <generation> (internal: the task that install starts runs it)"
         }
@@ -66,6 +68,16 @@ fn console_fallback_command(handle: usize, login: bool) -> anyhow::Result<()> {
 #[cfg(not(windows))]
 fn console_fallback_command(_handle: usize, _login: bool) -> anyhow::Result<()> {
     anyhow::bail!("console-fallback starts a shell for the agent and runs only on Windows")
+}
+
+#[cfg(windows)]
+fn session_host_command() -> anyhow::Result<()> {
+    ssh_broker::session_host::run()
+}
+
+#[cfg(not(windows))]
+fn session_host_command() -> anyhow::Result<()> {
+    anyhow::bail!("session-host starts a session's program for the agent and runs only on Windows")
 }
 
 #[cfg(windows)]

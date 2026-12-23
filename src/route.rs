@@ -1,7 +1,8 @@
 //! argv dispatch.
 //!
 //! The **shim** (the SSH `DefaultShell`) is the default action; `agent`/`install`/
-//! `doctor` are explicit verbs (and `install-sshd`, `doctor-probe` and `console-fallback` hidden ones).
+//! `doctor` are explicit verbs (and `install-sshd`, `doctor-probe`, `console-fallback` and `session-host` hidden
+//! ones).
 //! `DefaultShell` is a bare path and cannot carry a subcommand argument, which is exactly why the shim is the
 //! default: a known verb in first position selects a subcommand, anything else (bare, or sshd's `-c "cmd"`) is
 //! the shim.
@@ -14,6 +15,10 @@ use crate::provision::sshd_task::step_file::Generation;
 /// (`provision::sshd_task::step_file`) all read this one name. The step's process is told by the step file's
 /// record, not by this name.
 pub const INSTALL_SSHD_VERB: &str = "install-sshd";
+
+/// The hidden verb of a session host, which the agent names in the command line it starts one with
+/// (see `session_host`).
+pub const SESSION_HOST_VERB: &str = "session-host";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Route {
@@ -53,6 +58,9 @@ pub enum Route {
         handle: usize,
         login: bool,
     },
+    /// Hidden: the agent's helper on the interactive logon, which creates a session's program there (see
+    /// `session_host`). What it is asked comes on its standard input.
+    SessionHost,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +69,7 @@ pub enum Verb {
     Logout,
     Elevate,
     ConsoleFallback,
+    SessionHost,
     DoctorProbe,
     InstallSshd,
 }
@@ -134,6 +143,8 @@ pub fn route(args: &[String], command_line: &str) -> Route {
             .map_or(Route::Usage(Verb::ConsoleFallback), |(handle, login)| {
                 Route::ConsoleFallback { handle, login }
             }),
+        Some(SESSION_HOST_VERB) if args.len() == 1 => Route::SessionHost,
+        Some(SESSION_HOST_VERB) => Route::Usage(Verb::SessionHost),
         Some("-c") => {
             // `-c` was given, so this is an exec request even when the command is empty.
             let exec = match cmdline::dash_c_tail(command_line) {

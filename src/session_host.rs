@@ -6,4 +6,9 @@
 //! pseudoconsole and creates the program suspended, and the agent takes the program's handles and does the rest as
 //! for any session. The two speak [`wire`] over the host's standard input and output.
 
+#[cfg(windows)]
+mod host;
 pub mod wire;
+
+#[cfg(windows)]
+pub use host::run;

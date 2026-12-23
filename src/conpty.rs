@@ -103,7 +103,7 @@ fn coord(cols: u16, rows: u16) -> COORD {
 // ── decomposed steps ─────────────────────────────────────────────────────────────────
 
 /// Create an anonymous pipe, returning (read end, write end) as owned handles.
-unsafe fn create_pipe_pair() -> windows::core::Result<(OwnedHandle, OwnedHandle)> {
+pub(crate) unsafe fn create_pipe_pair() -> windows::core::Result<(OwnedHandle, OwnedHandle)> {
     let mut read = HANDLE::default();
     let mut write = HANDLE::default();
     unsafe { CreatePipe(&mut read, &mut write, None, 0)? };
@@ -149,6 +149,35 @@ pub fn read_handle(handle: isize, buf: &mut [u8]) -> usize {
     n as usize
 }
 
+/// Create the program of `line` suspended in `console`, optionally in `cwd`, and return its process and primary
+/// thread; `inherit`, `as_user` and `extra_env` are as for [`PtySession::spawn`].
+pub(crate) fn create_suspended(
+    line: &str,
+    console: &Pseudoconsole,
+    cwd: Option<&Path>,
+    inherit: Option<&OwnedHandle>,
+    as_user: Option<&UnelevatedToken>,
+    extra_env: &[(&str, &str)],
+) -> Result<(OwnedHandle, OwnedHandle), StartError> {
+    // A handle besides the pseudoconsole's, when `inherit` names one.
+    let inherited: Option<[HANDLE; 1]> = inherit.map(|handle| [handle.0]);
+    // Null standard handles: over SSH the agent's own are pipes that must not bleed into the child
+    // (microsoft/terminal#4380).
+    let null = HANDLE::default();
+    // SAFETY: `console` is open for the call, and the caller's handle to inherit is open and inheritable.
+    unsafe {
+        spawn_suspended(
+            line,
+            cwd,
+            ChildConsole::Pseudo(console.handle()),
+            [null; 3],
+            inherited.as_ref().map_or(&[], |handles| handles.as_slice()),
+            as_user,
+            extra_env,
+        )
+    }
+}
+
 // ── PtySession ─────────────────────────────────────────────────────────────────────
 
 /// A shell hosted in a pseudoconsole. Holds the pseudoconsole, the child process/thread,
@@ -190,22 +219,9 @@ impl PtySession {
             drop(in_read);
             drop(out_write);
 
-            // A handle besides the pseudoconsole's, when `inherit` names one.
-            let inherited: Option<[HANDLE; 1]> = inherit.map(|handle| [handle.0]);
-            // Null standard handles: over SSH the agent's own are pipes that must not bleed into the child
-            // (microsoft/terminal#4380).
-            let null = HANDLE::default();
             // The shell is inside a job before it runs (`contain_and_resume`), or anything it forks first
             // escapes containment.
-            let (process, thread) = spawn_suspended(
-                command,
-                cwd,
-                ChildConsole::Pseudo(console.handle()),
-                [null; 3],
-                inherited.as_ref().map_or(&[], |handles| handles.as_slice()),
-                as_user,
-                extra_env,
-            )?;
+            let (process, thread) = create_suspended(command, &console, cwd, inherit, as_user, extra_env)?;
 
             let job = crate::winutil::contain_and_resume(process.0, thread.0, "shell")?;
 

@@ -49,6 +49,16 @@ impl OwnedHandle {
     }
 }
 
+/// The handle as a `File`, which owns it from then on.
+impl From<OwnedHandle> for std::fs::File {
+    fn from(handle: OwnedHandle) -> std::fs::File {
+        use std::os::windows::io::{FromRawHandle, RawHandle};
+        let handle = std::mem::ManuallyDrop::new(handle);
+        // SAFETY: an open handle whose one owner gives it up here.
+        unsafe { std::fs::File::from_raw_handle(handle.0.0 as RawHandle) }
+    }
+}
+
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
         if !self.0.is_invalid() {

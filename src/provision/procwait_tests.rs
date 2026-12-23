@@ -577,7 +577,7 @@ fn a_spaced_exe_path_is_parsed() {
 
 #[test]
 fn other_verbs_are_not_agents() {
-    for verb in ["doctor", "install", "logout", "auto-login on"] {
+    for verb in ["doctor", "install", "logout", "auto-login on", "session-host"] {
         assert_eq!(role_of(&format!(r"C:\x\ssh-broker.exe {verb}")), Role::Shim, "{verb}");
     }
 }

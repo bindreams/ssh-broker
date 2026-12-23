@@ -154,11 +154,11 @@ fn start(args: AgentArgs) -> anyhow::Result<()> {
     )
 }
 
-/// Clear the "ignore Ctrl+C" setting that the secondary-logon call of the prompt path sets on its child;
-/// every shell and command in every session would inherit it. The same on every start route. Best
-/// effort: a failure is reported by [`start_with`].
+/// Clear the "ignore Ctrl+C" setting that a secondary-logon call (the prompt path's for the agent, the agent's for a
+/// session host) sets on its child; every shell and command in every session would inherit it. The same on every
+/// start route. Best effort for the agent: a failure is reported by [`start_with`].
 #[cfg(windows)]
-fn reset_inherited_start_state() -> windows::core::Result<()> {
+pub(crate) fn reset_inherited_start_state() -> windows::core::Result<()> {
     use windows::Win32::System::Console::SetConsoleCtrlHandler;
     // SAFETY: no pointers; this process's own setting.
     unsafe { SetConsoleCtrlHandler(None, false) }

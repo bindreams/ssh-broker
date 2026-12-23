@@ -39,6 +39,26 @@ unsafe fn set_inheritable(h: HANDLE) -> windows::core::Result<()> {
     unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
 }
 
+/// Create the program of `line` suspended with `ends` (its standard input, output and error, which must be
+/// inheritable), and return its process and primary thread; the rest is as for [`ExecChild::spawn`]. The caller
+/// closes `ends` after it, or the program's output never ends.
+pub(crate) fn create_suspended(
+    line: &str,
+    ends: &[OwnedHandle; 3],
+    cwd: Option<&Path>,
+    as_user: Option<&UnelevatedToken>,
+    extra_env: &[(&str, &str)],
+) -> Result<(OwnedHandle, OwnedHandle), StartError> {
+    // Inherit EXACTLY these three handles, so the listening socket and other connections'
+    // handles never reach the command.
+    let handles: [HANDLE; 3] = [ends[0].0, ends[1].0, ends[2].0];
+    // The command has a console of its own with no window (see `agent::console`), which also keeps a
+    // Ctrl+C it raises for its console (`GenerateConsoleCtrlEvent`, group 0) from reaching the agent
+    // or other sessions' commands.
+    // SAFETY: the handles are open for the call, and the caller made them inheritable.
+    unsafe { spawn_suspended(line, cwd, ChildConsole::NoWindow, handles, &handles, as_user, extra_env) }
+}
+
 impl ExecChild {
     /// Spawn `command` with redirected std streams, optionally in `cwd`, with the agent's token or the token
     /// `as_user` when it is given, and `extra_env` put over the environment it inherits (see
@@ -59,26 +79,11 @@ impl ExecChild {
             set_inheritable(stdout_write.0)?;
             set_inheritable(stderr_write.0)?;
 
-            // Inherit EXACTLY these three handles, so the listening socket and other connections'
-            // handles never reach the command.
-            let handles: [HANDLE; 3] = [stdin_read.0, stdout_write.0, stderr_write.0];
-            // The command has a console of its own with no window (see `agent::console`), which also keeps a
-            // Ctrl+C it raises for its console (`GenerateConsoleCtrlEvent`, group 0) from reaching the agent
-            // or other sessions' commands.
-            let (process, thread) = spawn_suspended(
-                crate::shim::spawn_line(command),
-                cwd,
-                ChildConsole::NoWindow,
-                handles,
-                &handles,
-                as_user,
-                extra_env,
-            )?;
+            let ends = [stdin_read, stdout_write, stderr_write];
+            let (process, thread) = create_suspended(crate::shim::spawn_line(command), &ends, cwd, as_user, extra_env)?;
             // The parent keeps stdin_write/stdout_read/stderr_read; close the child-side ends
             // so the parent's reads see EOF when the child exits.
-            drop(stdin_read);
-            drop(stdout_write);
-            drop(stderr_write);
+            drop(ends);
 
             let job = crate::winutil::contain_and_resume(process.0, thread.0, "command")?;
 

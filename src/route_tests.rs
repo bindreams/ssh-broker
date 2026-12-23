@@ -419,6 +419,17 @@ fn console_fallback_takes_the_value_of_its_handle() {
     }
 }
 
+/// The hidden verb of the agent's session hosts, which gets everything on its standard input: an argument is a
+/// usage error, never the shim.
+#[test]
+fn session_host_takes_no_arguments() {
+    assert_eq!(route_line("ssh-broker.exe session-host"), Route::SessionHost);
+    assert_eq!(
+        route_line("ssh-broker.exe session-host 4"),
+        Route::Usage(Verb::SessionHost)
+    );
+}
+
 /// `ssh host agent` arrives as `-c agent`, so argv[1] is `-c` and no verb can collide with a
 /// client command, whatever the command is called.
 #[test]
@@ -429,6 +440,7 @@ fn a_command_named_like_a_verb_is_still_shim_exec() {
         "doctor",
         "doctor-probe",
         "console-fallback",
+        "session-host",
         "logout",
         "elevate",
         "auto-login",
