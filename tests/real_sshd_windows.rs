@@ -256,6 +256,20 @@ fn token_of_command(kit: &Kit, login: &Login<'_>, asking: Option<&str>, remote: 
     token_shown(&shown)
 }
 
+/// Fail unless a command of a login that sets no variable, run by `server`, can look up the system drive.
+fn assert_finds_the_system_drive(kit: &Kit, login: &Login<'_>, server: Server) {
+    let drive = std::env::var("SystemDrive").expect("SystemDrive is set");
+    let remote = format!("{} look-up {drive}", kit.helper.display());
+    let (outcome, shown) = run_command_through_sshd(kit, login, None, &remote, server);
+    assert!(
+        outcome.code == Some(0) && shown.contains("device=found;"),
+        "`{remote}` (exit {:?}) showed:\n{shown}\nstderr:\n{}\n{}",
+        outcome.code,
+        outcome.stderr,
+        (login.diagnostics())()
+    );
+}
+
 /// `ssh -tt host -- remote` asking `asking`, run to its end: the token `remote` (a `whoami /groups`) was started
 /// with, by `server`, read from what the terminal showed.
 fn token_of_command_with_terminal(
@@ -421,6 +435,7 @@ fn an_administrators_session_through_real_sshd_is_unelevated_unless_the_login_as
         unelevated,
         "no variable, with a terminal"
     );
+    assert_finds_the_system_drive(&kit, &login, Server::Agent);
     assert_eq!(
         token_of_command(&kit, &login, Some("always"), "whoami /groups", Server::Agent),
         elevated,
@@ -487,6 +502,7 @@ fn an_administrators_fail_open_shell_follows_the_same_rule() {
         TokenShown::new("Medium", "deny-only"),
         "no variable, no agent"
     );
+    assert_finds_the_system_drive(&kit, &login, Server::Shim);
     assert_eq!(
         token_of_command(&kit, &login, Some("always"), "whoami /groups", Server::Shim),
         TokenShown::new("High", "enabled"),

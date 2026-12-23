@@ -10,6 +10,8 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::{CreateEventW, GetProcessId, INFINITE, WaitForSingleObject};
 use windows::core::PCWSTR;
 
+#[path = "../../tests/common/device_name.rs"]
+mod device_name;
 #[path = "../../tests/common/file_signal.rs"]
 mod file_signal;
 #[path = "hosted_console.rs"]
@@ -28,6 +30,7 @@ pub fn main() {
         Some("pty") => pty(Path::new(&args[1]), &args[2], &args[3..]),
         Some("connect") => connect(Path::new(&args[1]), Path::new(&args[2])),
         Some("console-size") => console_size(),
+        Some("look-up") => println!("device={};", device_name::look_up(&args[1])),
         // `<DefaultShell> -c <command>`: what sshd runs when this is the DefaultShell.
         Some("-c") => probe(),
         _ => std::process::exit(2),

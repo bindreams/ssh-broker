@@ -71,6 +71,8 @@ use crate::winutil::OwnedHandle;
 
 mod copy_security;
 pub use copy_security::copy_file_security;
+mod drive_table;
+pub(crate) use drive_table::allow_reading_drives;
 mod admin_file;
 pub use admin_file::{admin_only_file_problem, ensure_admin_only_file};
 mod private_dir;
@@ -850,7 +852,7 @@ fn status_error(status: NTSTATUS) -> windows::core::Error {
     windows::core::Error::from(HRESULT::from_win32(unsafe { RtlNtStatusToDosError(status) }))
 }
 
-/// What the status of an [`nt_create`] means: the one place a status becomes an outcome.
+/// What the status of an NT open or creation means: the one place a status becomes an outcome.
 #[derive(Debug, PartialEq, Eq)]
 enum OpenOutcome {
     Opened,

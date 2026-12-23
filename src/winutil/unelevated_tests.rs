@@ -7,31 +7,10 @@ use crate::account::{Elevation, INTEGRITY_LOW, INTEGRITY_MEDIUM, elevation, elev
 use crate::acl::{Sid, WellKnown};
 use crate::protocol::ElevationPolicy;
 use crate::socket_loc::StepDown;
-use crate::test_support::{drain, own_token_copy, text_of};
+use crate::test_support::{acl_entries, drain, own_token_copy, text_of};
 use crate::winutil::{ChildConsole, own_token, spawn_suspended, token_information};
-use windows::Win32::Foundation::{HLOCAL, LocalFree};
-use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, GetAce, GetAclInformation, PSID,
-    TOKEN_DEFAULT_DACL, TOKEN_QUERY, TokenDefaultDacl,
-};
+use windows::Win32::Security::{ACL, TOKEN_DEFAULT_DACL, TOKEN_QUERY, TokenDefaultDacl};
 use windows::Win32::System::Threading::{OpenProcessToken, TerminateProcess};
-use windows::core::PWSTR;
-
-/// The SDDL text of `sid`, which must be a valid SID.
-///
-/// # Safety
-/// `sid` points to a valid SID.
-unsafe fn sid_text(sid: PSID) -> String {
-    let mut text = PWSTR::null();
-    // SAFETY: a valid SID and out-pointer; the string is freed below.
-    unsafe { ConvertSidToStringSidW(sid, &mut text) }.expect("write the SID as text");
-    // SAFETY: the NUL-terminated string the call made.
-    let owned = unsafe { text.to_string() }.expect("the SID text is UTF-16");
-    // SAFETY: the allocation made by the call above, freed once.
-    let _ = unsafe { LocalFree(Some(HLOCAL(text.0.cast()))) };
-    owned
-}
 
 /// A suspended child that is ended when this drops, also when the test that holds it panics.
 struct Suspended(OwnedHandle);
@@ -144,30 +123,9 @@ fn the_default_dacl_of_the_token_gives_the_user_system_and_the_logon_session_the
         // The ACL is only handed to the ACL functions of Windows, which wrote it into `info`.
         let acl: *mut ACL = default.DefaultDacl;
         assert!(!acl.is_null(), "the token has a default DACL");
-        let mut size = ACL_SIZE_INFORMATION::default();
-        // SAFETY: `size` is the structure the class names.
-        unsafe {
-            GetAclInformation(
-                acl,
-                (&raw mut size).cast(),
-                size_of::<ACL_SIZE_INFORMATION>() as u32,
-                AclSizeInformation,
-            )
-        }
-        .expect("read the ACL's size information");
-        (0..size.AceCount)
-            .map(|index| {
-                let mut ace = std::ptr::null_mut();
-                // SAFETY: `index` is below the ACE count of a valid ACL.
-                unsafe { GetAce(acl, index, &mut ace) }.expect("read an ACE");
-                // SAFETY: the ACEs of this ACL are all access-allowed ones, which the first check pins.
-                let ace = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
-                assert_eq!(ace.Header.AceType, 0, "an access-allowed ACE");
-                // SAFETY: an access-allowed ACE ends in the trustee's SID, which starts at `SidStart`.
-                let trustee = unsafe { sid_text(PSID((&raw const ace.SidStart).cast_mut().cast())) };
-                (trustee, ace.Mask)
-            })
-            .collect::<Vec<_>>()
+        // SAFETY: a valid ACL that `info` holds.
+        let aces = unsafe { acl_entries(acl) };
+        aces.into_iter().map(|ace| (ace.trustee, ace.mask)).collect::<Vec<_>>()
     });
     assert_eq!(aces, expected);
 }
