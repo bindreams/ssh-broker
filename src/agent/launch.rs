@@ -61,7 +61,7 @@ pub(super) fn launch_line<'a>(hs: &'a Handshake, host: &dyn shell::Host) -> Resu
 }
 
 /// What [`start`] asks its caller to start.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Spawn<'a> {
     /// `line`, as it is.
     Line(&'a str),

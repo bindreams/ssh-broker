@@ -12,9 +12,8 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::PCWSTR;
 
 use super::{OwnedHandle, SE_GROUP_INTEGRITY};
-use crate::account::{INTEGRITY_MEDIUM, StepDown, integrity, integrity_of, step_down};
+use crate::account::{INTEGRITY_MEDIUM, integrity_of};
 use crate::acl::{Sid, WellKnown, allow_reading_drives, set_token_default_dacl};
-use crate::protocol::ElevationPolicy;
 
 /// A primary token for a session's program when the session is unelevated: an elevated token with what
 /// UAC takes from an administrator's (`LUA_TOKEN`: `Administrators` becomes deny-only, and the privileges
@@ -69,12 +68,6 @@ impl UnelevatedToken {
         let sddl = default_dacl_sddl(full.0).context("make the token's default DACL")?;
         set_token_default_dacl(token.0, &sddl).context("set the token's default DACL")?;
         Ok(UnelevatedToken(token))
-    }
-
-    /// What a login that `asked` for a level (`None`: set nothing) runs its session with in this process: the
-    /// production maker of [`crate::account::step_down`], for the agent and the shim alike.
-    pub fn for_policy(asked: Option<ElevationPolicy>) -> anyhow::Result<StepDown<UnelevatedToken>> {
-        step_down(asked, integrity, UnelevatedToken::of_this_process)
     }
 
     /// The token itself, with the access of the handle it was made from.

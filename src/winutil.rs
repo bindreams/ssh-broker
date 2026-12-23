@@ -11,7 +11,7 @@
 mod file_id;
 pub use file_id::FileId;
 mod interactive;
-pub use interactive::{InteractiveLogon, SessionToken};
+pub use interactive::{InteractiveLogon, SessionToken, Unelevated};
 mod unelevated;
 pub use unelevated::UnelevatedToken;
 

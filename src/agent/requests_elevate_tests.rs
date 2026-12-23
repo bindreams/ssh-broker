@@ -49,7 +49,7 @@ fn session_of(env: &[(&str, &str)]) -> Option<String> {
 
 fn recording_hooks() -> Hooks {
     Hooks {
-        make_unelevated: |_| Ok(StepDown::Own),
+        make_unelevated: |_, _| Ok(StepDown::Own),
         start_exec: |line, cwd, token, env| {
             STARTED.lock().unwrap().push(Start {
                 terminal: false,

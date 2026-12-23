@@ -1,11 +1,13 @@
 //! The interactive logon an administrator's unelevated sessions run on, and which token a session's program gets.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use windows::Win32::Foundation::HANDLE;
 
 use super::{OwnedHandle, UnelevatedToken};
-use crate::account::{INTEGRITY_MEDIUM, integrity_of};
+use crate::account::{INTEGRITY_MEDIUM, StepDown, integrity, integrity_of, step_down};
+use crate::protocol::ElevationPolicy;
 
 /// An interactive logon of the account, held by its token alone, never above Medium integrity, and the way to start programs on it.
 ///
@@ -42,6 +44,33 @@ impl InteractiveLogon {
     /// The program that has the `session-host` verb.
     pub(crate) fn broker(&self) -> &Path {
         &self.broker
+    }
+}
+
+/// What an unelevated session's program runs with, where the login is stepped down.
+pub enum Unelevated {
+    Cut(UnelevatedToken),
+    Interactive(Arc<InteractiveLogon>),
+}
+
+impl Unelevated {
+    /// What a login that `asked` for a level (`None`: set nothing) runs its session with in an agent that has the
+    /// interactive logon `logon`, if any: the agent's maker of [`crate::account::step_down`].
+    pub fn for_policy(
+        asked: Option<ElevationPolicy>,
+        logon: Option<&Arc<InteractiveLogon>>,
+    ) -> anyhow::Result<StepDown<Unelevated>> {
+        step_down(asked, integrity, || match logon {
+            Some(logon) => Ok(Unelevated::Interactive(Arc::clone(logon))),
+            None => UnelevatedToken::of_this_process().map(Unelevated::Cut),
+        })
+    }
+
+    pub fn session_token(&self) -> SessionToken<'_> {
+        match self {
+            Unelevated::Cut(token) => SessionToken::Cut(token),
+            Unelevated::Interactive(logon) => SessionToken::Interactive(logon),
+        }
     }
 }
 

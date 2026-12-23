@@ -398,7 +398,7 @@ const REQUESTS: [(&str, Mode, Option<&str>); 3] = [
 fn agent_refuses_a_login_that_asked_when_the_token_cannot_be_made_and_names_both_ways_out() {
     for (tag, mode, command) in REQUESTS {
         let hooks = Hooks {
-            make_unelevated: |_| Err(anyhow::anyhow!("the token cannot be made")),
+            make_unelevated: |_, _| Err(anyhow::anyhow!("the token cannot be made")),
             start_exec: |_, _, _, _| panic!("a command was started for a session with no token"),
             start_pty: |_, _, _, _, _, _| panic!("a shell was started for a session with no token"),
             ..Hooks::production()
@@ -429,7 +429,7 @@ fn agent_refuses_a_login_that_asked_when_the_token_cannot_be_made_and_names_both
 #[test]
 fn agent_refuses_always_with_an_unreadable_level_and_does_not_tell_it_to_ask_for_always() {
     let hooks = Hooks {
-        make_unelevated: |_| Err(anyhow::anyhow!("the level cannot be read")),
+        make_unelevated: |_, _| Err(anyhow::anyhow!("the level cannot be read")),
         start_exec: |_, _, _, _| panic!("a command was started for a refused login"),
         start_pty: |_, _, _, _, _, _| panic!("a shell was started for a refused login"),
         ..Hooks::production()
@@ -456,11 +456,11 @@ fn agent_refuses_always_with_an_unreadable_level_and_does_not_tell_it_to_ask_for
 fn agent_refuses_always_below_high_with_the_sentence_and_starts_nothing() {
     for (tag, mode, command) in REQUESTS {
         let hooks = Hooks {
-            make_unelevated: |policy| {
+            make_unelevated: |policy, _| {
                 crate::account::step_down(
                     policy,
                     || Ok(crate::socket_loc::Integrity::Medium),
-                    || -> anyhow::Result<UnelevatedToken> { panic!("a token was made below High") },
+                    || -> anyhow::Result<Unelevated> { panic!("a token was made below High") },
                 )
             },
             start_exec: |_, _, _, _| panic!("a command was started for a refused login"),
@@ -488,7 +488,7 @@ static MADE_FOR: std::sync::Mutex<Vec<Option<ElevationPolicy>>> = std::sync::Mut
 #[test]
 fn the_agent_asks_for_the_token_once_with_the_policy_of_the_login() {
     let hooks = Hooks {
-        make_unelevated: |policy| {
+        make_unelevated: |policy, _| {
             MADE_FOR.lock().unwrap().push(policy);
             Ok(StepDown::Own)
         },
@@ -518,11 +518,11 @@ static STARTS: std::sync::Mutex<Vec<(&'static str, bool, bool)>> = std::sync::Mu
 fn at_high(tag: &str, policy: ElevationPolicy, host: TestHost, mode: Mode, command: Option<&str>) {
     let recording = Hooks {
         shell_host: Box::new(host),
-        make_unelevated: |policy| {
+        make_unelevated: |policy, _| {
             crate::account::step_down(
                 policy,
                 || Ok(crate::socket_loc::Integrity::High),
-                crate::winutil::UnelevatedToken::of_this_process,
+                || UnelevatedToken::of_this_process().map(Unelevated::Cut),
             )
         },
         start_exec: |_, _, token, _| {
@@ -622,11 +622,11 @@ fn agent_gives_always_its_own_token_at_high() {
 fn hooks_at_high_without_a_token(host: TestHost) -> Hooks {
     Hooks {
         shell_host: Box::new(host),
-        make_unelevated: |asked| {
+        make_unelevated: |asked, _| {
             crate::account::step_down(
                 asked,
                 || Ok(crate::socket_loc::Integrity::High),
-                || -> anyhow::Result<UnelevatedToken> { Err(anyhow::anyhow!("the token cannot be made")) },
+                || -> anyhow::Result<Unelevated> { Err(anyhow::anyhow!("the token cannot be made")) },
             )
         },
         start_exec: |_, _, token, _| {
@@ -735,11 +735,11 @@ fn agent_hands_back_before_it_reads_a_broken_shell_into_a_warning() {
 fn agent_does_not_hand_back_a_login_that_set_a_level() {
     for (tag, mode, command) in REQUESTS {
         let hooks = Hooks {
-            make_unelevated: |asked| {
+            make_unelevated: |asked, _| {
                 crate::account::step_down(
                     asked,
                     || Ok(crate::socket_loc::Integrity::High),
-                    || -> anyhow::Result<UnelevatedToken> { Err(anyhow::anyhow!("the token cannot be made")) },
+                    || -> anyhow::Result<Unelevated> { Err(anyhow::anyhow!("the token cannot be made")) },
                 )
             },
             start_exec: |_, _, _, _| panic!("a command was started for a refused login"),
@@ -757,17 +757,150 @@ fn agent_does_not_hand_back_a_login_that_set_a_level() {
     }
 }
 
+// The interactive logon -----
+
+/// How many tokens were cut by [`cuts_a_token`], and what it answers.
+static CUTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn cuts_a_token() -> anyhow::Result<Unelevated> {
+    CUTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    UnelevatedToken::of_this_process().map(Unelevated::Cut)
+}
+
+/// The rule of an agent at High that has an interactive logon; without it, the token is what `cut` makes.
+fn with_the_logon(
+    asked: Option<ElevationPolicy>,
+    logon: Option<&SharedLogon>,
+    cut: fn() -> anyhow::Result<Unelevated>,
+) -> anyhow::Result<StepDown<Unelevated>> {
+    crate::account::step_down(
+        asked,
+        || Ok(crate::socket_loc::Integrity::High),
+        || match logon {
+            Some(logon) => Ok(Unelevated::Interactive(Arc::clone(logon))),
+            None => cut(),
+        },
+    )
+}
+
+/// An agent at High whose session host fails, and which has no luck with the program either once it is started
+/// without a host. The starters record into [`STARTS`].
+fn hooks_with_a_failing_host(host: TestHost, make: UnelevatedMaker) -> Hooks {
+    fn outcome(token: SessionToken<'_>) -> StartError {
+        match token {
+            SessionToken::Interactive(_) => StartError::Host(anyhow::anyhow!("the host is gone")),
+            SessionToken::Cut(_) | SessionToken::Own => StartError::Program(anyhow::anyhow!("recorded")),
+        }
+    }
+    let logon = InteractiveLogon::new(crate::test_support::own_token_copy(), PathBuf::from("ssh-broker.exe"));
+    Hooks {
+        shell_host: Box::new(host),
+        logon: Some(Arc::new(logon.unwrap())),
+        make_unelevated: make,
+        start_exec: |_, _, token, _| {
+            let cut = matches!(token, SessionToken::Cut(_));
+            STARTS.lock().unwrap().push(("exec", false, cut));
+            Err(outcome(token))
+        },
+        start_pty: |program, _, _, _, token, _| {
+            let verb = matches!(program, Program::WithHandle { .. });
+            let cut = matches!(token, SessionToken::Cut(_));
+            STARTS.lock().unwrap().push(("pty", verb, cut));
+            Err(outcome(token))
+        },
+        ..Hooks::production()
+    }
+}
+
+/// A host that fails costs the session the interactive logon, not its start: the same program is started with the cut
+/// token, which is made once and used by the later attempts too, and the client is told.
+#[test]
+fn a_session_whose_host_fails_is_started_on_the_cut_token_with_a_warning() {
+    let _serial = STARTS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let broken = || TestHost::new().with_user_config("shell: {strt: x}\n");
+    for (tag, host, mode, command, starts) in [
+        (
+            "exec",
+            TestHost::new(),
+            Mode::Exec,
+            Some("whoami"),
+            vec![("exec", false, false), ("exec", false, true)],
+        ),
+        (
+            "pty",
+            TestHost::new(),
+            Mode::Pty,
+            None,
+            vec![("pty", false, false), ("pty", false, true)],
+        ),
+        (
+            "verb",
+            broken(),
+            Mode::Pty,
+            None,
+            // The verb without a host cannot be started either, and the line that follows it asks no host again.
+            vec![("pty", true, false), ("pty", true, true), ("pty", false, true)],
+        ),
+    ] {
+        taken_starts();
+        CUTS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let hooks = hooks_with_a_failing_host(host, |asked, logon| with_the_logon(asked, logon, cuts_a_token));
+        let (answer, _) = answered(&format!("host-{tag}"), hooks, request_asking(mode, command, None));
+        assert_eq!(taken_starts(), starts, "{tag}");
+        assert_eq!(CUTS.load(std::sync::atomic::Ordering::SeqCst), 1, "{tag}");
+        assert_eq!(answer.outcome, Outcome::Exited(255), "{tag}: the program did not start");
+        let shown = format!("{}{}", answer.stdout, answer.stderr);
+        let warning = crate::offer::text::session_host_failed("the host is gone");
+        assert_eq!(shown.matches(&warning).count(), 1, "{tag}: {shown}");
+    }
+}
+
+/// Without a cut token either, the login gets the answer of an agent that could not step it down, and no program.
+#[test]
+fn a_login_whose_host_fails_and_that_cannot_be_cut_down_is_answered_as_without_the_logon() {
+    let _serial = STARTS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let no_token: UnelevatedMaker =
+        |asked, logon| with_the_logon(asked, logon, || Err(anyhow::anyhow!("the token cannot be made")));
+    let broken = || TestHost::new().with_user_config("shell: {strt: x}\n");
+    for (tag, mode, command) in REQUESTS {
+        for asked in [None, Some(ElevationPolicy::Prompt)] {
+            taken_starts();
+            let (answer, _) = answered(
+                &format!("host-no-token-{tag}-{}", asked.is_some()),
+                hooks_with_a_failing_host(broken(), no_token),
+                request_asking(mode, command, asked),
+            );
+            assert_eq!(taken_starts().len(), 1, "{tag}: only the host was tried");
+            let expected = match asked {
+                None => (
+                    Outcome::HandedBack("the token cannot be made".to_owned()),
+                    String::new(),
+                ),
+                Some(_) => (
+                    Outcome::Exited(255),
+                    format!(
+                        "{}\r\n",
+                        crate::offer::text::unelevated_unavailable(asked, "the token cannot be made")
+                    ),
+                ),
+            };
+            assert_eq!((answer.outcome, answer.stderr), expected, "{tag} {asked:?}");
+            assert!(answer.stdout.is_empty(), "{tag} {asked:?}: {}", answer.stdout);
+        }
+    }
+}
+
 // The answer -----
 
 /// `Serving` means the session's process has started: a start that fails is answered with the ordinary failure
 /// reply, and `Serving` was never sent. A working maker, `Own` and a `Token` alike.
 #[test]
 fn a_start_that_fails_is_never_answered_with_serving() {
-    fn own(_: Option<ElevationPolicy>) -> anyhow::Result<StepDown<UnelevatedToken>> {
+    fn own(_: Option<ElevationPolicy>, _: Option<&SharedLogon>) -> anyhow::Result<StepDown<Unelevated>> {
         Ok(StepDown::Own)
     }
-    fn token(_: Option<ElevationPolicy>) -> anyhow::Result<StepDown<UnelevatedToken>> {
-        Ok(StepDown::Token(UnelevatedToken::of_this_process()?))
+    fn token(_: Option<ElevationPolicy>, _: Option<&SharedLogon>) -> anyhow::Result<StepDown<Unelevated>> {
+        Ok(StepDown::Token(Unelevated::Cut(UnelevatedToken::of_this_process()?)))
     }
     for (tag, mode, command) in REQUESTS {
         for (which, maker) in [("own", own as UnelevatedMaker), ("token", token)] {
@@ -800,7 +933,7 @@ fn a_start_that_fails_is_never_answered_with_serving() {
 fn agent_answers_serving_first_and_then_the_output_of_a_session_that_starts() {
     for (tag, mode) in [("exec", Mode::Exec), ("pty", Mode::Pty)] {
         let hooks = Hooks {
-            make_unelevated: |_| Ok(StepDown::Own),
+            make_unelevated: |_, _| Ok(StepDown::Own),
             ..Hooks::production()
         };
         let hs = Handshake {
@@ -839,7 +972,7 @@ fn nothing_is_written_until_started(tag: &str, mode: Mode) {
     let (client_has_looked, agent_waits_for_it) = mpsc::channel::<()>();
     let agent_waits_for_it = Mutex::new(agent_waits_for_it);
     let hooks = Hooks {
-        make_unelevated: |_| Ok(StepDown::Own),
+        make_unelevated: |_, _| Ok(StepDown::Own),
         after_spawn: Box::new(move || {
             started.send(()).unwrap();
             // An error is the test having failed before it looked; the agent goes on and ends.

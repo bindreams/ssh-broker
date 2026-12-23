@@ -161,6 +161,15 @@ pub fn unelevated_fallback(cause: &str) -> String {
     )
 }
 
+/// The warning of a session whose program could not be started on the interactive logon; `cause` is why. The session
+/// runs all the same. No line terminator.
+pub fn session_host_failed(cause: &str) -> String {
+    format!(
+        "ssh-broker: this session could not run on the interactive logon ({cause}), so it runs on the background \
+         session's own and can do less than a terminal opened at the desktop: Get-Service, for one, is refused."
+    )
+}
+
 // ssh-broker elevate =====
 //
 // What `elevate` and the agent say when a command is not run elevated. Each is one line, ending in a line break, so

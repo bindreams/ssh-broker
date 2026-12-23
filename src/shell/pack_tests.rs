@@ -392,20 +392,22 @@ fn a_shell_that_cannot_start_is_replaced_by_cmd_exe_with_a_problem_naming_the_os
 fn a_failure_the_shell_did_not_cause_is_reported_as_itself_and_not_replaced() {
     let host = pwsh_host();
     let first = plan(&host, &Session::Interactive).unwrap();
-    let mut calls = 0;
-    let error = start_or_fall_back(
-        &host,
-        &Session::Interactive,
-        &first,
-        |_| -> Result<(), StartError> {
-            calls += 1;
-            Err(StartError::Other(anyhow::anyhow!("no such working directory")))
-        },
-        |_| panic!("the shell was not at fault"),
-    )
-    .unwrap_err();
-    assert_eq!(calls, 1);
-    assert!(format!("{error:#}").contains("no such working directory"), "{error:#}");
+    for kind in [StartError::Other, StartError::Host] {
+        let mut calls = 0;
+        let error = start_or_fall_back(
+            &host,
+            &Session::Interactive,
+            &first,
+            |_| -> Result<(), StartError> {
+                calls += 1;
+                Err(kind(anyhow::anyhow!("no such working directory")))
+            },
+            |_| panic!("the shell was not at fault"),
+        )
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert!(format!("{error:#}").contains("no such working directory"), "{error:#}");
+    }
 }
 
 /// The built-in shell whatever the config says, for a session whose planned shell is out of reach.

@@ -379,7 +379,7 @@ fn failures(agent: &Agent) {
     // No host at all: not the program's fault.
     let no_broker = SessionToken::Interactive(&agent.no_broker);
     let error = ExecChild::spawn("cmd.exe /c exit", None, no_broker, &[]).err();
-    assert!(matches!(error, Some(StartError::Other(_))), "{error:?}");
+    assert!(matches!(error, Some(StartError::Host(_))), "{error:?}");
 }
 
 fn hand_off(agent: &Agent) {

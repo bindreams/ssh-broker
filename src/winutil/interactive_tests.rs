@@ -3,11 +3,50 @@ use super::*;
 use crate::account::{Elevation, elevation_of};
 use crate::test_support::own_token_copy;
 
+fn own_logon() -> Arc<InteractiveLogon> {
+    Arc::new(InteractiveLogon::new(own_token_copy(), PathBuf::from("ssh-broker.exe")).unwrap())
+}
+
 /// The runner's own token stands in for the logon of an account whose logons Windows does not split. Elevated (CI), it
 /// is cut down; at Medium it is kept.
 #[test]
 fn an_elevated_logon_is_cut_down() {
-    let logon = InteractiveLogon::new(own_token_copy(), PathBuf::from("ssh-broker.exe")).unwrap();
+    let logon = own_logon();
     assert!(integrity_of(logon.token()).unwrap() <= INTEGRITY_MEDIUM);
     assert_ne!(elevation_of(logon.token()).unwrap(), Elevation::Full);
+}
+
+/// The agent's maker of the step-down follows the table of [`crate::account::step_down`] for this process's own level:
+/// a token for the three policies that start unelevated and for a login that set nothing, exactly when this process is
+/// at High; for `always`, the process's own token at High and a refusal below it. The token is the interactive
+/// logon's where there is one.
+#[test]
+fn the_agents_step_down_follows_the_table_at_this_process_s_level() {
+    let at_high = integrity().unwrap() == crate::socket_loc::Integrity::High;
+    let logon = own_logon();
+    for policy in [
+        Some(ElevationPolicy::Never),
+        Some(ElevationPolicy::Prompt),
+        Some(ElevationPolicy::AutoApprove),
+        None,
+    ] {
+        let with = Unelevated::for_policy(policy, Some(&logon)).unwrap();
+        let without = Unelevated::for_policy(policy, None).unwrap();
+        assert!(
+            matches!(
+                (at_high, &with, &without),
+                (
+                    true,
+                    StepDown::Token(Unelevated::Interactive(_)),
+                    StepDown::Token(Unelevated::Cut(_))
+                ) | (false, StepDown::Own, StepDown::Own)
+            ),
+            "{policy:?}"
+        );
+    }
+    let always = Unelevated::for_policy(Some(ElevationPolicy::Always), Some(&logon)).unwrap();
+    assert!(
+        matches!((at_high, &always), (true, StepDown::Own) | (false, StepDown::Refused)),
+        "always"
+    );
 }

@@ -402,13 +402,16 @@ pub enum StartError {
     /// Something else failed (the working directory, the pseudoconsole, the job): the shell is not
     /// at fault, and the built-in would meet the same failure.
     Other(anyhow::Error),
+    /// The session host that was to create the program failed (see `session_host`). Nothing has run, and the
+    /// session can start without a host.
+    Host(anyhow::Error),
 }
 
 impl StartError {
     /// The cause, whichever kind it is.
     pub fn into_cause(self) -> anyhow::Error {
         match self {
-            StartError::Program(cause) | StartError::Other(cause) => cause,
+            StartError::Program(cause) | StartError::Other(cause) | StartError::Host(cause) => cause,
         }
     }
 }
@@ -416,7 +419,9 @@ impl StartError {
 impl std::fmt::Display for StartError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            StartError::Program(cause) | StartError::Other(cause) => write!(f, "{cause:#}"),
+            StartError::Program(cause) | StartError::Other(cause) | StartError::Host(cause) => {
+                write!(f, "{cause:#}")
+            }
         }
     }
 }
@@ -450,7 +455,7 @@ pub fn start_or_fall_back<T>(
 ) -> anyhow::Result<(T, Option<ConfiguredShell>)> {
     let error = match spawn(&plan.command_line) {
         Ok(started) => return Ok((started, ConfiguredShell::of(plan))),
-        Err(StartError::Other(cause)) => return Err(cause),
+        Err(StartError::Other(cause) | StartError::Host(cause)) => return Err(cause),
         Err(StartError::Program(error)) => error,
     };
     let file = match &plan.effective.origin {

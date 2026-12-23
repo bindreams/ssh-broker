@@ -44,7 +44,7 @@ pub(crate) fn terminal(
     cwd: Option<&Path>,
     extra_env: &[(&str, &str)],
 ) -> Result<HostedProgram, StartError> {
-    let host = Host::start(logon, extra_env)?;
+    let host = Host::start(logon, extra_env).map_err(StartError::Host)?;
     // The program inherits the hand-off from the host, so its line names the value there.
     let (line, handoff) = match program {
         Program::Line(line) => (line.to_owned(), None),
@@ -73,7 +73,7 @@ pub(crate) fn command(
     cwd: Option<&Path>,
     extra_env: &[(&str, &str)],
 ) -> Result<HostedProgram, StartError> {
-    let host = Host::start(logon, extra_env)?;
+    let host = Host::start(logon, extra_env).map_err(StartError::Host)?;
     let given = Ends::Pipes {
         stdin: host.give(&ends[0], true)?,
         stdout: host.give(&ends[1], true)?,
@@ -95,14 +95,12 @@ struct Host {
 impl Host {
     /// Start `ssh-broker session-host` on `logon`, in a job of its own, with this process's environment and
     /// `extra_env` over it: the program it creates inherits both.
-    fn start(logon: &InteractiveLogon, extra_env: &[(&str, &str)]) -> Result<Host, StartError> {
+    fn start(logon: &InteractiveLogon, extra_env: &[(&str, &str)]) -> anyhow::Result<Host> {
         // SAFETY: no arguments.
         let ((requests_read, requests), (answers, answers_write)) =
             unsafe { (create_pipe_pair()?, create_pipe_pair()?) };
         // What a panic would print has nowhere to go: an answer is all this process reads.
-        let nowhere = inheritable_nul()
-            .context("open NUL for the session host's standard error")
-            .map_err(StartError::Other)?;
+        let nowhere = inheritable_nul().context("open NUL for the session host's standard error")?;
         for end in [&requests_read, &answers_write] {
             // SAFETY: an open handle.
             unsafe { set_inheritable(end.0) }?;
@@ -138,8 +136,7 @@ impl Host {
                 &mut info,
             )
         }
-        .context("start the session host on the interactive logon")
-        .map_err(StartError::Other)?;
+        .context("start the session host on the interactive logon")?;
         let (process, thread) = (OwnedHandle(info.hProcess), OwnedHandle(info.hThread));
         // The host has its own copies. Kept here, they would hide its end from the reads and writes below.
         drop((requests_read, answers_write, nowhere));
@@ -170,7 +167,7 @@ impl Host {
         }
         .context("give the session host a pipe")
         .and_then(|()| value_of(copy))
-        .map_err(StartError::Other)
+        .map_err(StartError::Host)
     }
 
     /// Ask for the program and take it. An error ends the host, with the program if it had created one.
@@ -190,7 +187,7 @@ impl Host {
         let answer = write_message(&mut self.requests, &start)
             .and_then(|()| read_message(&mut self.answers)?.context("it gave no answer"))
             .with_context(|| format!("the session host failed ({})", self.exit_status()))
-            .map_err(StartError::Other)?;
+            .map_err(StartError::Host)?;
         match answer {
             Answer::Failed { program, cause } => Err(if program {
                 StartError::Program(anyhow::anyhow!(cause))
@@ -208,7 +205,7 @@ impl Host {
 
     /// Move the handle `value` out of the host into this process. The value is the host's word, so it only ever names
     /// something the host itself had open, with the access it had.
-    fn take(&self, value: HandleValue) -> windows::core::Result<OwnedHandle> {
+    fn take(&self, value: HandleValue) -> Result<OwnedHandle, StartError> {
         let mut taken = HANDLE::default();
         // SAFETY: a host held open and a valid out-pointer; a value the host has no handle for fails the call.
         unsafe {
@@ -221,7 +218,9 @@ impl Host {
                 false,
                 DUPLICATE_HANDLE_OPTIONS(DUPLICATE_SAME_ACCESS.0 | DUPLICATE_CLOSE_SOURCE.0),
             )
-        }?;
+        }
+        .context("take the program from the session host")
+        .map_err(StartError::Host)?;
         Ok(OwnedHandle(taken))
     }
 
