@@ -408,6 +408,33 @@ fn an_administrators_prompt_session_can_elevate_and_log_out() {
     host.wait_for_exit(&logs_of(&account));
 }
 
+/// Elevated (CI only). A session host that is ended takes its terminal with it, which on the screen is a shell that
+/// exited: the agent's log says what it was. The log has it once the shim has ended, which it does on the exit code the
+/// agent sends after it.
+#[test]
+fn a_session_whose_host_is_ended_ends_and_the_agents_log_says_why() {
+    let _machine = machine::shared();
+    account_fixture::assert_elevated();
+    let kit = kit("pphe");
+    let account = Account::create("pphe", true);
+    account.make_administrator();
+    let mut run = start_run(&kit, &account);
+    log_in(&mut run, &account.password);
+    let host = parent_pid(&mut run);
+    let line = command_line_of(host);
+    assert!(
+        line.contains("session-host"),
+        "the shell's parent is no session host: {line}"
+    );
+    run.type_line(&format!("Stop-Process -Force -Id {host}"));
+    run.finish();
+    let logs = stand_in::read_logs(&account.socket_location());
+    assert!(
+        logs.contains("while its terminal was open, which ended the session"),
+        "the agent did not say what became of its host:\n{logs}"
+    );
+}
+
 /// Elevated (CI only). An administrator who may not log on locally gets an unelevated session all the same, and the
 /// reason Windows gives is on the screen once the session's shell runs.
 #[test]

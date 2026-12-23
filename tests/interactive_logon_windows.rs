@@ -231,11 +231,19 @@ impl Agent {
 }
 
 /// Wait for the program of `session`, close its terminal and return the exit code and the rest of the output.
-fn finish(mut session: PtySession, output: JoinHandle<Vec<u8>>) -> (i32, String) {
+fn finish(session: PtySession, output: JoinHandle<Vec<u8>>) -> (i32, String) {
+    let (code, shown, host) = finish_with_host(session, output);
+    assert_eq!(host, 0, "the host's exit code:\n{shown}");
+    (code, shown)
+}
+
+/// [`finish`] with the exit code of the session's host, whatever it is.
+fn finish_with_host(mut session: PtySession, output: JoinHandle<Vec<u8>>) -> (i32, String, u32) {
     let code = session.wait();
     session.close_pty(); // the output ends once the pseudoconsole is closed
     let shown = drain::text_of(output);
-    (code.expect("the exit code"), shown)
+    let host = session.wait_for_host().expect("the terminal has a host");
+    (code.expect("the exit code"), shown, host.expect("the host's exit code"))
 }
 
 /// Read `session`'s output until it has shown `wanted`.
@@ -375,10 +383,11 @@ fn host_ended(agent: &Agent) {
     let running = hosts();
     assert_eq!(running.len(), 1, "the hosts of one running terminal");
     // SAFETY: the host this process started, held open with the right to end it.
-    unsafe { TerminateProcess(running[0].handle(), 1) }.expect("end the host");
+    unsafe { TerminateProcess(running[0].handle(), 77) }.expect("end the host");
     // `wait` returns once the program is gone, and the drain once nobody holds the output open.
     let output = drain::drain(session.out_read_raw());
-    finish(session, output);
+    let (_, shown, host) = finish_with_host(session, output);
+    assert_eq!(host, 77, "the session does not know how its host ended:\n{shown}");
 }
 
 /// A program started by the secondary logon service ignores Ctrl+C and hands that on; the host clears it. Were it not

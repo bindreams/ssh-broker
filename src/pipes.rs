@@ -7,12 +7,14 @@
 //! global inheritable-flag approach would race.
 
 use crate::session_host;
+use crate::session_host::start::HostProcess;
 use crate::shell::StartError;
-use crate::winutil::{ChildConsole, OwnedHandle, SessionToken, UnelevatedToken, spawn_suspended};
+use crate::winutil::{
+    ChildConsole, OwnedHandle, SessionToken, UnelevatedToken, contain_and_resume, spawn_suspended, wait_for_exit,
+};
 use std::path::Path;
 use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
 use windows::Win32::System::Pipes::CreatePipe;
-use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
 
 /// A child process with redirected stdin/stdout/stderr (the EXEC path).
 pub struct ExecChild {
@@ -25,9 +27,9 @@ pub struct ExecChild {
     stdin_write: Option<OwnedHandle>,
     stdout_read: OwnedHandle,
     stderr_read: OwnedHandle,
-    /// The job of the session host that created the command, if one did. The command was born in it, so it is held
-    /// until this drops, after the last of the output was read.
-    _host: Option<cosca::Job>,
+    /// The session host that created the command, if one did: held until this drops, after the last of the output was
+    /// read.
+    _host: Option<HostProcess>,
 }
 
 /// Create an anonymous pipe (read, write) as owned handles.
@@ -81,25 +83,25 @@ impl ExecChild {
             let ends = [stdin_read, stdout_write, stderr_write];
             // Only the child-side ends are inheritable; the parent-side ends stay private. Both ways close them:
             // the parent's reads see EOF when the child exits.
-            let create = |ends: [OwnedHandle; 3], as_user| -> Result<_, StartError> {
+            let start = |ends: [OwnedHandle; 3], as_user| -> Result<_, StartError> {
                 for end in &ends {
                     set_inheritable(end.0)?;
                 }
                 let (process, thread) = create_suspended(line, &ends, cwd, as_user, extra_env)?;
-                Ok((process, thread, None))
+                let job = contain_and_resume(process.0, thread.0, "command")?;
+                Ok((process, thread, job, None))
             };
-            let (process, thread, host) = match on {
-                SessionToken::Own => create(ends, None)?,
-                SessionToken::Cut(token) => create(ends, Some(token))?,
+            let (process, thread, job, host) = match on {
+                SessionToken::Own => start(ends, None)?,
+                SessionToken::Cut(token) => start(ends, Some(token))?,
                 SessionToken::Interactive(logon) => {
                     let hosted = session_host::start::command(logon, line, ends, cwd, extra_env)?;
+                    let job = hosted.contain_and_resume("command")?;
                     // Nothing more to ask: the host ends.
                     drop(hosted.requests);
-                    (hosted.process, hosted.thread, Some(hosted.host))
+                    (hosted.process, hosted.thread, job, Some(hosted.host))
                 }
             };
-
-            let job = crate::winutil::contain_and_resume(process.0, thread.0, "command")?;
 
             Ok(ExecChild {
                 process,
@@ -137,12 +139,7 @@ impl ExecChild {
 
     /// Block until the child exits and return its exit code (bit-preserving `u32`→`i32`).
     pub fn wait(&self) -> windows::core::Result<i32> {
-        unsafe {
-            WaitForSingleObject(self.process.0, INFINITE);
-            let mut code = 0u32;
-            GetExitCodeProcess(self.process.0, &mut code)?;
-            Ok(code as i32)
-        }
+        wait_for_exit(&self.process).map(|code| code as i32)
     }
 }
 

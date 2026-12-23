@@ -29,9 +29,9 @@ use windows::Win32::System::Diagnostics::Debug::{
 };
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateProcessW,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, UpdateProcThreadAttribute,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, INFINITE,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, PROCESS_CREATION_FLAGS,
+    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -457,6 +457,17 @@ pub(crate) fn inheritable_nul() -> std::io::Result<OwnedHandle> {
     // SAFETY: an open handle.
     unsafe { crate::pipes::set_inheritable(nul.0) }?;
     Ok(nul)
+}
+
+/// Block until `process` has ended and return its exit code.
+pub(crate) fn wait_for_exit(process: &OwnedHandle) -> windows::core::Result<u32> {
+    let mut code = 0u32;
+    // SAFETY: an open process handle and a valid out-pointer.
+    unsafe {
+        WaitForSingleObject(process.0, INFINITE);
+        GetExitCodeProcess(process.0, &mut code)?;
+    }
+    Ok(code)
 }
 
 /// `text` in UTF-16 with a terminating NUL.

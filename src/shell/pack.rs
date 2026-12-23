@@ -402,8 +402,8 @@ pub enum StartError {
     /// Something else failed (the working directory, the pseudoconsole, the job): the shell is not
     /// at fault, and the built-in would meet the same failure.
     Other(anyhow::Error),
-    /// The session host that was to create the program failed (see `session_host`). Nothing has run, and the
-    /// session can start without a host.
+    /// The session host that was to create the program failed, or a step that only a session with a host takes (see
+    /// `session_host`). Nothing has run, and the session can start without a host.
     Host(anyhow::Error),
 }
 

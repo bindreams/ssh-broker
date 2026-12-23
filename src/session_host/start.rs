@@ -21,7 +21,9 @@ use crate::pipes::set_inheritable;
 use crate::route::SESSION_HOST_VERB;
 use crate::shell::StartError;
 use crate::shell::pack::MAX_LINE_UNITS;
-use crate::winutil::{InteractiveLogon, OwnedHandle, contain_and_resume, environment_block, inheritable_nul, wide};
+use crate::winutil::{
+    InteractiveLogon, OwnedHandle, contain_and_resume, environment_block, inheritable_nul, wait_for_exit, wide,
+};
 
 /// A program a host created, suspended and in no job but the host's.
 pub(crate) struct HostedProgram {
@@ -29,9 +31,32 @@ pub(crate) struct HostedProgram {
     pub thread: OwnedHandle,
     /// The pipe the host reads its requests from. Closing it closes the program's pseudoconsole and ends the host.
     pub requests: File,
-    /// The host's job. The program was born in it, and so was the pseudoconsole: dropping it ends all of them, so it
-    /// is held until the program's output has been read.
-    pub host: cosca::Job,
+    pub host: HostProcess,
+}
+
+impl HostedProgram {
+    /// [`contain_and_resume`] for the program. A failure is the host's: only here is the program's job inside
+    /// another of ours, and the program has not run.
+    pub fn contain_and_resume(&self, what: &str) -> Result<cosca::Job, StartError> {
+        // SAFETY: the live handles of the program, which the host created suspended.
+        unsafe { contain_and_resume(self.process.0, self.thread.0, what) }.map_err(|e| StartError::Host(e.into()))
+    }
+}
+
+/// The process of a session host that has created its program. The program was born in the host's job, and so was the
+/// pseudoconsole: dropping this ends all of them, so it is held until the program's output has been read.
+pub(crate) struct HostProcess {
+    /// First, so that a drop ends the host before its handle is closed.
+    _job: cosca::Job,
+    process: OwnedHandle,
+}
+
+impl HostProcess {
+    /// Wait until the host has ended and return its exit code: 0 when it ended because its requests did. Close them
+    /// first, and have the output read to its end, or the host does not end.
+    pub fn wait(&self) -> windows::core::Result<u32> {
+        wait_for_exit(&self.process)
+    }
 }
 
 /// Have `program` created on `logon` in a pseudoconsole of `cols`x`rows` that reads the pipe end `input` and writes
@@ -86,8 +111,7 @@ pub(crate) fn command(
 /// A running session host that has not been asked yet. Dropped, it is ended with whatever it created.
 struct Host {
     /// First, so that a drop ends the host before anything it could still use is closed.
-    job: cosca::Job,
-    process: OwnedHandle,
+    host: HostProcess,
     requests: File,
     answers: File,
 }
@@ -143,8 +167,7 @@ impl Host {
         // SAFETY: the live handles of the process just created suspended.
         let job = unsafe { contain_and_resume(process.0, thread.0, "session host") }?;
         Ok(Host {
-            job,
-            process,
+            host: HostProcess { _job: job, process },
             requests: requests.into(),
             answers: answers.into(),
         })
@@ -158,7 +181,7 @@ impl Host {
             DuplicateHandle(
                 GetCurrentProcess(),
                 handle.0,
-                self.process.0,
+                self.host.process.0,
                 &mut copy,
                 0,
                 inheritable,
@@ -174,7 +197,7 @@ impl Host {
     fn create(mut self, line: String, cwd: Option<&Path>, ends: Ends) -> Result<HostedProgram, StartError> {
         let units = line.encode_utf16().count();
         if units >= MAX_LINE_UNITS {
-            // What `CreateProcessW` refuses, and blames on the line, when there is no host.
+            // Without a host `CreateProcessW` refuses such a line as the program's fault; answer the same here.
             return Err(StartError::Program(anyhow::anyhow!(
                 "the command line is {units} UTF-16 units; Windows takes at most {MAX_LINE_UNITS} with the terminating NUL"
             )));
@@ -194,7 +217,7 @@ impl Host {
                 process: self.take(process)?,
                 thread: self.take(thread)?,
                 requests: self.requests,
-                host: self.job,
+                host: self.host,
             }),
         }
     }
@@ -206,7 +229,7 @@ impl Host {
         // SAFETY: a host held open and a valid out-pointer; a value the host has no handle for fails the call.
         unsafe {
             DuplicateHandle(
-                self.process.0,
+                self.host.process.0,
                 value.to_handle(),
                 GetCurrentProcess(),
                 &mut taken,
@@ -225,10 +248,14 @@ impl Host {
         const STILL_ACTIVE: u32 = 259;
         let mut code = 0;
         // SAFETY: an open process handle and a valid out-pointer.
-        match unsafe { GetExitCodeProcess(self.process.0, &mut code) } {
+        match unsafe { GetExitCodeProcess(self.host.process.0, &mut code) } {
             Ok(()) if code == STILL_ACTIVE => "it is still running".to_owned(),
             Ok(()) => format!("it ended with {code:#x}"),
             Err(e) => format!("its exit code cannot be read: {e}"),
         }
     }
 }
+
+#[cfg(test)]
+#[path = "start_tests.rs"]
+mod start_tests;

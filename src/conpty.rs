@@ -34,14 +34,16 @@ use std::path::Path;
 use anyhow::Context;
 
 use crate::session_host;
+use crate::session_host::start::HostProcess;
 use crate::session_host::wire::{Request, write_message};
 use crate::shell::StartError;
-use crate::winutil::{ChildConsole, OwnedHandle, SessionToken, UnelevatedToken, spawn_suspended};
+use crate::winutil::{
+    ChildConsole, OwnedHandle, SessionToken, UnelevatedToken, contain_and_resume, spawn_suspended, wait_for_exit,
+};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows::Win32::System::Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole};
 use windows::Win32::System::Pipes::CreatePipe;
-use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
 
 // windows-rs 0.62 does not export these as plain flag values usable with the `u32`/`usize`
 // FFI parameters, so they are named here with their documented winnt/consoleapi values.
@@ -212,25 +214,27 @@ pub enum Program<'a> {
     },
 }
 
-/// A program just created, suspended, with the pseudoconsole it is in.
-struct Created {
+/// A program just started, with the pseudoconsole it is in.
+struct Started {
     process: OwnedHandle,
     thread: OwnedHandle,
+    /// The program was put in it before it ran (`contain_and_resume`), or anything it forks first escapes containment.
+    job: cosca::Job,
     console: Pseudoconsole,
-    /// The job of the session host that created it, if one did.
-    host: Option<cosca::Job>,
+    /// The session host that created it, if one did.
+    host: Option<HostProcess>,
 }
 
-/// Create `program` in a pseudoconsole of this process's own over the pipe ends `input` and `output`, which are closed
+/// Start `program` in a pseudoconsole of this process's own over the pipe ends `input` and `output`, which are closed
 /// here: the pseudoconsole has its own.
-fn create_here(
+fn start_here(
     program: Program<'_>,
     (cols, rows): (u16, u16),
     (input, output): (OwnedHandle, OwnedHandle),
     cwd: Option<&Path>,
     as_user: Option<&UnelevatedToken>,
     extra_env: &[(&str, &str)],
-) -> Result<Created, StartError> {
+) -> Result<Started, StartError> {
     let console = LocalPseudoconsole::open(cols, rows, &input, &output)?;
     drop((input, output));
     let (process, thread) = match program {
@@ -240,9 +244,12 @@ fn create_here(
             create_suspended(&line, &console, cwd, Some(handle), as_user, extra_env)
         }
     }?;
-    Ok(Created {
+    // SAFETY: the live handles of the program just created suspended.
+    let job = unsafe { contain_and_resume(process.0, thread.0, "shell") }?;
+    Ok(Started {
         process,
         thread,
+        job,
         console: Pseudoconsole(Place::Here(console)),
         host: None,
     })
@@ -261,9 +268,9 @@ pub struct PtySession {
     _thread: OwnedHandle,
     in_write: OwnedHandle,
     out_read: OwnedHandle,
-    /// The job of the session host that created the shell, if one did. The shell and the pseudoconsole were born in
-    /// it, so it is held until this drops, after the last of the output was read.
-    _host: Option<cosca::Job>,
+    /// The session host that created the shell, if one did: held until this drops, after the last of the output was
+    /// read.
+    host: Option<HostProcess>,
 }
 
 impl PtySession {
@@ -284,12 +291,13 @@ impl PtySession {
 
             // The pseudoconsole owns the child-side ends; the parent keeps in_write+out_read.
             let (size, ends) = ((cols, rows), (in_read, out_write));
-            let created = match on {
-                SessionToken::Own => create_here(program, size, ends, cwd, None, extra_env)?,
-                SessionToken::Cut(token) => create_here(program, size, ends, cwd, Some(token), extra_env)?,
+            let started = match on {
+                SessionToken::Own => start_here(program, size, ends, cwd, None, extra_env)?,
+                SessionToken::Cut(token) => start_here(program, size, ends, cwd, Some(token), extra_env)?,
                 SessionToken::Interactive(logon) => {
                     let hosted = session_host::start::terminal(logon, program, size, ends, cwd, extra_env)?;
-                    Created {
+                    Started {
+                        job: hosted.contain_and_resume("shell")?,
                         process: hosted.process,
                         thread: hosted.thread,
                         console: Pseudoconsole(Place::InHost(hosted.requests)),
@@ -298,18 +306,14 @@ impl PtySession {
                 }
             };
 
-            // The shell is inside a job before it runs (`contain_and_resume`), or anything it forks first
-            // escapes containment.
-            let job = crate::winutil::contain_and_resume(created.process.0, created.thread.0, "shell")?;
-
             Ok(PtySession {
-                console: Some(created.console),
-                process: created.process,
-                _thread: created.thread,
-                job: std::sync::Arc::new(job),
+                console: Some(started.console),
+                process: started.process,
+                _thread: started.thread,
+                job: std::sync::Arc::new(started.job),
                 in_write,
                 out_read,
-                _host: created.host,
+                host: started.host,
             })
         }
     }
@@ -346,12 +350,14 @@ impl PtySession {
 
     /// Block until the child exits and return its exit code (bit-preserving `u32`→`i32`).
     pub fn wait(&self) -> windows::core::Result<i32> {
-        unsafe {
-            WaitForSingleObject(self.process.0, INFINITE);
-            let mut code = 0u32;
-            GetExitCodeProcess(self.process.0, &mut code)?;
-            Ok(code as i32)
-        }
+        wait_for_exit(&self.process).map(|code| code as i32)
+    }
+
+    /// Wait for the session host to end and return its exit code; `None` for a session without one. Call it once the
+    /// pseudoconsole is closed and the output was read to its end, which is what ends the host, with 0. Any other code
+    /// is that of a host that ended before, and took the pseudoconsole with it.
+    pub fn wait_for_host(&self) -> Option<windows::core::Result<u32>> {
+        self.host.as_ref().map(HostProcess::wait)
     }
 
     /// A share of the containment handle, for a relay thread that must tear the tree down
