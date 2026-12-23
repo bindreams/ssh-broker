@@ -257,7 +257,8 @@ fn an_administrators_prompt_session_is_unelevated_by_default() {
 }
 
 /// What a program can do that depends on its logon, one `what = result` a line, into the file `$Out`. The groups go
-/// without the logon session's own SID, which no two logons share.
+/// without the logon session's own SID, which no two logons share, and without `LOCAL` (S-1-2-0), which the token of
+/// `LogonUserW` lacks (README, "What an unelevated session is").
 const COMPARED: &str = r#"param([string]$Helper, [string]$Out)
 function Test-Case([string]$What, [scriptblock]$Do) {
     try { $result = & $Do } catch { $result = 'failed: ' + $_.Exception.Message }
@@ -267,7 +268,7 @@ $ErrorActionPreference = 'Stop'
 @(
     Test-Case 'groups' {
         $groups = whoami.exe /groups /fo csv /nh | ConvertFrom-Csv -Header Name, Type, Sid, Attributes
-        ($groups | Where-Object Sid -notlike 'S-1-5-5-*' | ForEach-Object { $_.Sid + ' (' + $_.Attributes + ')' } | Sort-Object) -join '; '
+        ($groups | Where-Object { $_.Sid -notlike 'S-1-5-5-*' -and $_.Sid -ne 'S-1-2-0' } | ForEach-Object { $_.Sid + ' (' + $_.Attributes + ')' } | Sort-Object) -join '; '
     }
     Test-Case 'most services are listed' {
         $all = @(Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\*' -ErrorAction SilentlyContinue | Where-Object { $_.Type -band 0x30 })
