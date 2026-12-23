@@ -9,7 +9,7 @@ use anyhow::Context;
 use windows::Win32::Foundation::HANDLE;
 
 use super::wire::{Answer, Ends, HandleValue, Request, Start, read_message, write_message};
-use crate::conpty::Pseudoconsole;
+use crate::conpty::LocalPseudoconsole;
 use crate::shell::StartError;
 use crate::winutil::OwnedHandle;
 use crate::{conpty, pipes};
@@ -51,9 +51,7 @@ fn serve(requests: &mut impl Read, answers: &mut impl Write) -> anyhow::Result<(
             (request, _) => anyhow::bail!("the agent asked for what this session has not: {request:?}"),
         }
     }
-    if let Some(console) = console {
-        console.close();
-    }
+    drop(console);
     Ok(())
 }
 
@@ -64,7 +62,7 @@ fn serve(requests: &mut impl Read, answers: &mut impl Write) -> anyhow::Result<(
 /// # Safety
 /// The handles `start` names are open in this process, nothing else owns them, and those a program inherits (all but a
 /// terminal's `input` and `output`) are inheritable.
-unsafe fn create(start: Start) -> Result<(Answer, Option<Pseudoconsole>), StartError> {
+unsafe fn create(start: Start) -> Result<(Answer, Option<LocalPseudoconsole>), StartError> {
     let cwd = start.cwd.map(|units| PathBuf::from(OsString::from_wide(&units)));
     let cwd = cwd.as_deref();
     let (console, (process, thread)) = match start.ends {
@@ -77,7 +75,7 @@ unsafe fn create(start: Start) -> Result<(Answer, Option<Pseudoconsole>), StartE
         } => {
             // SAFETY: the caller's promise.
             let (input, output, handoff) = unsafe { (owned(input), owned(output), handoff.map(|h| owned(h))) };
-            let console = Pseudoconsole::open(cols, rows, &input, &output)?;
+            let console = LocalPseudoconsole::open(cols, rows, &input, &output)?;
             let made = conpty::create_suspended(&start.line, &console, cwd, handoff.as_ref(), None, &[])?;
             (Some(console), made)
         }

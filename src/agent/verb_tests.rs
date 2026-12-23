@@ -6,18 +6,31 @@ use std::path::Path;
 
 use super::start;
 use crate::cmdline::split_args;
+use crate::conpty::Program;
 use crate::route::{Route, route};
 use crate::shell::StartError;
+use crate::winutil::OwnedHandle;
 
 const EXE: &str = r"C:\Program Files\ssh-broker\ssh-broker.exe";
+
+/// The handle and the line maker of the verb's program.
+fn parts(program: Program<'_>) -> (&OwnedHandle, &dyn Fn(usize) -> String) {
+    match program {
+        Program::WithHandle { handle, line } => (handle, line),
+        Program::Line(line) => panic!("the verb was given no handle: {line}"),
+    }
+}
 
 /// What a verb started by `start` is given: its route, and what it reads from the handle it names.
 fn given(login: bool, notice: &str, line: &str) -> (Route, (String, String)) {
     let mut seen = None;
-    start(Path::new(EXE), notice, line, login, |verb_line, read| {
-        let args = split_args(verb_line);
+    start(Path::new(EXE), notice, line, login, |program| {
+        let (read, line_for) = parts(program);
+        // A parent in which the handle has another value, as a session host's.
+        let verb_line = line_for(4711);
+        let args = split_args(&verb_line);
         assert_eq!(args[0], EXE, "{verb_line}");
-        let routed = route(&args[1..], verb_line);
+        let routed = route(&args[1..], &verb_line);
         // The child's inherited copy of the handle.
         let copy = unsafe { BorrowedHandle::borrow_raw(read.0.0 as RawHandle) }
             .try_clone_to_owned()
@@ -37,7 +50,7 @@ fn given(login: bool, notice: &str, line: &str) -> (Route, (String, String)) {
 }
 
 #[test]
-fn the_verb_names_the_handle_it_inherits_and_reads_the_notice_and_the_line_from_it() {
+fn the_verb_names_its_parents_value_of_the_handle_and_reads_the_notice_and_the_line_from_it() {
     for login in [false, true] {
         let line = r#""C:\Windows\System32\cmd.exe" /c echo "a  b" \"#.repeat(500);
         let (routed, (notice, got)) = given(login, "the notice\r\n", &line);
@@ -48,7 +61,7 @@ fn the_verb_names_the_handle_it_inherits_and_reads_the_notice_and_the_line_from_
         else {
             panic!("{routed:?}")
         };
-        assert_ne!(handle, 0);
+        assert_eq!(handle, 4711, "the line names another value than its parent has");
         assert_eq!(routed_login, login);
         assert_eq!((notice.as_str(), got.as_str()), ("the notice\r\n", line.as_str()));
     }
@@ -58,7 +71,8 @@ fn the_verb_names_the_handle_it_inherits_and_reads_the_notice_and_the_line_from_
 fn a_start_that_fails_is_the_error_and_nothing_is_written() {
     let mut reached = false;
     let mut pipe_read = None;
-    let error = start(Path::new(EXE), "n", "l", false, |_, read| -> Result<(), StartError> {
+    let error = start(Path::new(EXE), "n", "l", false, |program| -> Result<(), StartError> {
+        let (read, _) = parts(program);
         reached = true;
         // A copy of the read end outlives `start`, so what the failed start left in the pipe can be read.
         pipe_read = Some(
@@ -82,7 +96,8 @@ fn a_start_that_fails_is_the_error_and_nothing_is_written() {
 fn start_returns_when_the_verb_has_not_read_the_longest_line() {
     let line = "x".repeat(3 * 32_766);
     let mut unread = None;
-    start(Path::new(EXE), "the notice\r\n", &line, false, |_, read| {
+    start(Path::new(EXE), "the notice\r\n", &line, false, |program| {
+        let (read, _) = parts(program);
         unread = Some(
             unsafe { BorrowedHandle::borrow_raw(read.0.0 as RawHandle) }
                 .try_clone_to_owned()

@@ -8,6 +8,8 @@
 
 #[cfg(windows)]
 mod host;
+#[cfg(windows)]
+pub(crate) mod start;
 pub mod wire;
 
 #[cfg(windows)]

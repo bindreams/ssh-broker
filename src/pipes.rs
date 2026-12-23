@@ -6,8 +6,9 @@
 //! handles are never leaked into the child — even under concurrent EXEC spawns, where a
 //! global inheritable-flag approach would race.
 
+use crate::session_host;
 use crate::shell::StartError;
-use crate::winutil::{ChildConsole, OwnedHandle, UnelevatedToken, spawn_suspended};
+use crate::winutil::{ChildConsole, OwnedHandle, SessionToken, UnelevatedToken, spawn_suspended};
 use std::path::Path;
 use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
 use windows::Win32::System::Pipes::CreatePipe;
@@ -24,6 +25,9 @@ pub struct ExecChild {
     stdin_write: Option<OwnedHandle>,
     stdout_read: OwnedHandle,
     stderr_read: OwnedHandle,
+    /// The job of the session host that created the command, if one did. The command was born in it, so it is held
+    /// until this drops, after the last of the output was read.
+    _host: Option<cosca::Job>,
 }
 
 /// Create an anonymous pipe (read, write) as owned handles.
@@ -35,7 +39,7 @@ unsafe fn create_pipe() -> windows::core::Result<(OwnedHandle, OwnedHandle)> {
 }
 
 /// Mark a handle inheritable.
-unsafe fn set_inheritable(h: HANDLE) -> windows::core::Result<()> {
+pub(crate) unsafe fn set_inheritable(h: HANDLE) -> windows::core::Result<()> {
     unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
 }
 
@@ -60,30 +64,40 @@ pub(crate) fn create_suspended(
 }
 
 impl ExecChild {
-    /// Spawn `command` with redirected std streams, optionally in `cwd`, with the agent's token or the token
-    /// `as_user` when it is given, and `extra_env` put over the environment it inherits (see
-    /// [`spawn_suspended`]). `CreateProcessW` cannot run leading whitespace, which [`crate::shim::spawn_line`]
-    /// trims.
+    /// Spawn `command` with redirected std streams, optionally in `cwd`, with the token `on` says and `extra_env` put
+    /// over the environment it inherits (see [`spawn_suspended`]). `CreateProcessW` cannot run leading whitespace,
+    /// which [`crate::shim::spawn_line`] trims.
     pub fn spawn(
         command: &str,
         cwd: Option<&Path>,
-        as_user: Option<&UnelevatedToken>,
+        on: SessionToken<'_>,
         extra_env: &[(&str, &str)],
     ) -> Result<ExecChild, StartError> {
         unsafe {
             let (stdin_read, stdin_write) = create_pipe()?;
             let (stdout_read, stdout_write) = create_pipe()?;
             let (stderr_read, stderr_write) = create_pipe()?;
-            // Only the child-side ends are inheritable; the parent-side ends stay private.
-            set_inheritable(stdin_read.0)?;
-            set_inheritable(stdout_write.0)?;
-            set_inheritable(stderr_write.0)?;
-
+            let line = crate::shim::spawn_line(command);
             let ends = [stdin_read, stdout_write, stderr_write];
-            let (process, thread) = create_suspended(crate::shim::spawn_line(command), &ends, cwd, as_user, extra_env)?;
-            // The parent keeps stdin_write/stdout_read/stderr_read; close the child-side ends
-            // so the parent's reads see EOF when the child exits.
-            drop(ends);
+            // Only the child-side ends are inheritable; the parent-side ends stay private. Both ways close them:
+            // the parent's reads see EOF when the child exits.
+            let create = |ends: [OwnedHandle; 3], as_user| -> Result<_, StartError> {
+                for end in &ends {
+                    set_inheritable(end.0)?;
+                }
+                let (process, thread) = create_suspended(line, &ends, cwd, as_user, extra_env)?;
+                Ok((process, thread, None))
+            };
+            let (process, thread, host) = match on {
+                SessionToken::Own => create(ends, None)?,
+                SessionToken::Cut(token) => create(ends, Some(token))?,
+                SessionToken::Interactive(logon) => {
+                    let hosted = session_host::start::command(logon, line, ends, cwd, extra_env)?;
+                    // Nothing more to ask: the host ends.
+                    drop(hosted.requests);
+                    (hosted.process, hosted.thread, Some(hosted.host))
+                }
+            };
 
             let job = crate::winutil::contain_and_resume(process.0, thread.0, "command")?;
 
@@ -94,6 +108,7 @@ impl ExecChild {
                 stdin_write: Some(stdin_write),
                 stdout_read,
                 stderr_read,
+                _host: host,
             })
         }
     }

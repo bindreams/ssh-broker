@@ -10,6 +10,8 @@
 
 mod file_id;
 pub use file_id::FileId;
+mod interactive;
+pub use interactive::{InteractiveLogon, SessionToken};
 mod unelevated;
 pub use unelevated::UnelevatedToken;
 

@@ -28,12 +28,15 @@
 //! profile/environment for free (`CreateProcessAsUserW` with a null environment block
 //! hands the child SYSTEM's environment, not the user's).
 
+use std::fs::File;
 use std::path::Path;
 
 use anyhow::Context;
 
+use crate::session_host;
+use crate::session_host::wire::{Request, write_message};
 use crate::shell::StartError;
-use crate::winutil::{ChildConsole, OwnedHandle, UnelevatedToken, spawn_suspended};
+use crate::winutil::{ChildConsole, OwnedHandle, SessionToken, UnelevatedToken, spawn_suspended};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows::Win32::System::Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole};
@@ -51,11 +54,36 @@ const PSEUDOCONSOLE_PASSTHROUGH_MODE: u32 = 0x0008;
 
 // ── the pseudoconsole (pipe/process handles use winutil::OwnedHandle) ────────────────
 
-/// An open pseudoconsole. Closing it, by [`Pseudoconsole::close`] or a drop, makes the output pipe deliver its
-/// buffered tail and then end; the close can wait until that output is read, so somebody must be reading it.
-pub struct Pseudoconsole(HPCON);
+/// The pseudoconsole of a session. Closing it, by [`Pseudoconsole::close`] or a drop, makes the output pipe deliver
+/// its buffered tail and then end; the close can wait until that output is read, so somebody must be reading it.
+pub struct Pseudoconsole(Place);
+
+/// Where a pseudoconsole is open.
+enum Place {
+    Here(LocalPseudoconsole),
+    /// In a session host, which resizes it when the pipe of its requests says so and closes it when the pipe ends.
+    InHost(File),
+}
 
 impl Pseudoconsole {
+    /// Resize the pseudoconsole.
+    pub fn resize(&self, cols: u16, rows: u16) -> anyhow::Result<()> {
+        match &self.0 {
+            Place::Here(console) => console.resize(cols, rows),
+            Place::InHost(requests) => write_message(&mut &*requests, &Request::Resize { cols, rows }),
+        }
+    }
+
+    /// Close the pseudoconsole.
+    pub fn close(self) {
+        drop(self);
+    }
+}
+
+/// A pseudoconsole open in this process, closed by its drop.
+pub(crate) struct LocalPseudoconsole(HPCON);
+
+impl LocalPseudoconsole {
     /// Open a pseudoconsole of `cols`x`rows` that reads its input from `input` and writes its output to `output`.
     /// It keeps handles of its own to both: close these, or the output never ends.
     pub(crate) fn open(
@@ -63,29 +91,19 @@ impl Pseudoconsole {
         rows: u16,
         input: &OwnedHandle,
         output: &OwnedHandle,
-    ) -> windows::core::Result<Pseudoconsole> {
+    ) -> windows::core::Result<LocalPseudoconsole> {
         // SAFETY: both are open handles, which the call duplicates.
-        unsafe { create_pty(coord(cols, rows), input.0, output.0) }.map(Pseudoconsole)
+        unsafe { create_pty(coord(cols, rows), input.0, output.0) }.map(LocalPseudoconsole)
     }
 
     /// Resize the pseudoconsole.
-    pub fn resize(&self, cols: u16, rows: u16) -> anyhow::Result<()> {
+    pub(crate) fn resize(&self, cols: u16, rows: u16) -> anyhow::Result<()> {
         // SAFETY: the pseudoconsole is open for as long as `self` lives.
         unsafe { ResizePseudoConsole(self.0, coord(cols, rows)) }.context("resize the pseudoconsole")
     }
-
-    /// Close the pseudoconsole.
-    pub fn close(self) {
-        drop(self);
-    }
-
-    /// The pseudoconsole to start a program in; valid while `self` lives.
-    pub(crate) fn handle(&self) -> HPCON {
-        self.0
-    }
 }
 
-impl Drop for Pseudoconsole {
+impl Drop for LocalPseudoconsole {
     fn drop(&mut self) {
         // SAFETY: open until here, and closed once.
         unsafe { ClosePseudoConsole(self.0) };
@@ -150,10 +168,10 @@ pub fn read_handle(handle: isize, buf: &mut [u8]) -> usize {
 }
 
 /// Create the program of `line` suspended in `console`, optionally in `cwd`, and return its process and primary
-/// thread; `inherit`, `as_user` and `extra_env` are as for [`PtySession::spawn`].
+/// thread. It inherits `inherit` besides, an inheritable handle; the rest is as for [`spawn_suspended`].
 pub(crate) fn create_suspended(
     line: &str,
-    console: &Pseudoconsole,
+    console: &LocalPseudoconsole,
     cwd: Option<&Path>,
     inherit: Option<&OwnedHandle>,
     as_user: Option<&UnelevatedToken>,
@@ -169,7 +187,7 @@ pub(crate) fn create_suspended(
         spawn_suspended(
             line,
             cwd,
-            ChildConsole::Pseudo(console.handle()),
+            ChildConsole::Pseudo(console.0),
             [null; 3],
             inherited.as_ref().map_or(&[], |handles| handles.as_slice()),
             as_user,
@@ -179,6 +197,56 @@ pub(crate) fn create_suspended(
 }
 
 // ── PtySession ─────────────────────────────────────────────────────────────────────
+
+/// What a session starts in its pseudoconsole.
+#[derive(Clone, Copy)]
+pub enum Program<'a> {
+    /// The program of this command line.
+    Line(&'a str),
+    /// A program that inherits `handle` (an inheritable handle of this process, such as
+    /// [`crate::winutil::Handoff::read`]) and is told its value on its command line, which `line` makes from it. The
+    /// value is the one the program's parent has, and on an interactive logon the parent is a session host.
+    WithHandle {
+        handle: &'a OwnedHandle,
+        line: &'a dyn Fn(usize) -> String,
+    },
+}
+
+/// A program just created, suspended, with the pseudoconsole it is in.
+struct Created {
+    process: OwnedHandle,
+    thread: OwnedHandle,
+    console: Pseudoconsole,
+    /// The job of the session host that created it, if one did.
+    host: Option<cosca::Job>,
+}
+
+/// Create `program` in a pseudoconsole of this process's own over the pipe ends `input` and `output`, which are closed
+/// here: the pseudoconsole has its own.
+fn create_here(
+    program: Program<'_>,
+    (cols, rows): (u16, u16),
+    (input, output): (OwnedHandle, OwnedHandle),
+    cwd: Option<&Path>,
+    as_user: Option<&UnelevatedToken>,
+    extra_env: &[(&str, &str)],
+) -> Result<Created, StartError> {
+    let console = LocalPseudoconsole::open(cols, rows, &input, &output)?;
+    drop((input, output));
+    let (process, thread) = match program {
+        Program::Line(line) => create_suspended(line, &console, cwd, None, as_user, extra_env),
+        Program::WithHandle { handle, line } => {
+            let line = line(handle.0.0 as usize);
+            create_suspended(&line, &console, cwd, Some(handle), as_user, extra_env)
+        }
+    }?;
+    Ok(Created {
+        process,
+        thread,
+        console: Pseudoconsole(Place::Here(console)),
+        host: None,
+    })
+}
 
 /// A shell hosted in a pseudoconsole. Holds the pseudoconsole, the child process/thread,
 /// and the parent's input-write / output-read pipe ends.
@@ -193,21 +261,21 @@ pub struct PtySession {
     _thread: OwnedHandle,
     in_write: OwnedHandle,
     out_read: OwnedHandle,
+    /// The job of the session host that created the shell, if one did. The shell and the pseudoconsole were born in
+    /// it, so it is held until this drops, after the last of the output was read.
+    _host: Option<cosca::Job>,
 }
 
 impl PtySession {
-    /// Spawn `command` in a fresh pseudoconsole of `cols`x`rows`, optionally in `cwd`. The
-    /// child inherits the agent's (session-1) token and environment, or the token `as_user` when it is
-    /// given, and exactly one handle besides the pseudoconsole's when `inherit` names it (an inheritable
-    /// handle of this process, such as [`crate::winutil::Handoff::read`]). `extra_env` is put over the
-    /// environment it inherits (see [`spawn_suspended`]).
+    /// Spawn `program` in a fresh pseudoconsole of `cols`x`rows`, optionally in `cwd`. The child runs with the token
+    /// `on` says and inherits the agent's environment, with `extra_env` put over it (see [`spawn_suspended`]), and
+    /// no handle but the pseudoconsole's and the one `program` names.
     pub fn spawn(
-        command: &str,
+        program: Program<'_>,
         cols: u16,
         rows: u16,
         cwd: Option<&Path>,
-        inherit: Option<&OwnedHandle>,
-        as_user: Option<&UnelevatedToken>,
+        on: SessionToken<'_>,
         extra_env: &[(&str, &str)],
     ) -> Result<PtySession, StartError> {
         unsafe {
@@ -215,23 +283,33 @@ impl PtySession {
             let (out_read, out_write) = create_pipe_pair()?;
 
             // The pseudoconsole owns the child-side ends; the parent keeps in_write+out_read.
-            let console = Pseudoconsole::open(cols, rows, &in_read, &out_write)?;
-            drop(in_read);
-            drop(out_write);
+            let (size, ends) = ((cols, rows), (in_read, out_write));
+            let created = match on {
+                SessionToken::Own => create_here(program, size, ends, cwd, None, extra_env)?,
+                SessionToken::Cut(token) => create_here(program, size, ends, cwd, Some(token), extra_env)?,
+                SessionToken::Interactive(logon) => {
+                    let hosted = session_host::start::terminal(logon, program, size, ends, cwd, extra_env)?;
+                    Created {
+                        process: hosted.process,
+                        thread: hosted.thread,
+                        console: Pseudoconsole(Place::InHost(hosted.requests)),
+                        host: Some(hosted.host),
+                    }
+                }
+            };
 
             // The shell is inside a job before it runs (`contain_and_resume`), or anything it forks first
             // escapes containment.
-            let (process, thread) = create_suspended(command, &console, cwd, inherit, as_user, extra_env)?;
-
-            let job = crate::winutil::contain_and_resume(process.0, thread.0, "shell")?;
+            let job = crate::winutil::contain_and_resume(created.process.0, created.thread.0, "shell")?;
 
             Ok(PtySession {
-                console: Some(console),
-                process,
-                _thread: thread,
+                console: Some(created.console),
+                process: created.process,
+                _thread: created.thread,
                 job: std::sync::Arc::new(job),
                 in_write,
                 out_read,
+                _host: created.host,
             })
         }
     }

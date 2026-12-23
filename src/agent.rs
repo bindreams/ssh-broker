@@ -74,7 +74,7 @@ use crate::agent_background::{Refusal, check_start, mark_listening};
 #[cfg(windows)]
 use crate::agent_lock::{SessionSlot, UserLock};
 #[cfg(windows)]
-use crate::conpty::{self, Pseudoconsole, PtySession};
+use crate::conpty::{self, Program, Pseudoconsole, PtySession};
 #[cfg(windows)]
 use crate::hangup::{HangupWatcher, Waker};
 #[cfg(windows)]
@@ -97,7 +97,7 @@ use crate::socket_loc::{Integrity, REQUEST_SOCKET_FILE_NAME, SOCKET_FILE_NAME, S
 #[cfg(windows)]
 use crate::userdir::SocketDir;
 #[cfg(windows)]
-use crate::winutil::{OwnedHandle, UnelevatedToken};
+use crate::winutil::{OwnedHandle, SessionToken, UnelevatedToken};
 #[cfg(all(windows, test))]
 use connections::HeldListener;
 #[cfg(windows)]
@@ -852,25 +852,16 @@ struct Env<'a> {
 #[cfg(windows)]
 type WatchFactory = fn(Conn) -> std::io::Result<(HangupWatcher, Waker)>;
 
-/// How a session starts its shell in a pseudoconsole (`command`, `cols`, `rows`, `cwd`, and the one
-/// handle besides the pseudoconsole's that the shell inherits, if any, the token the shell runs
-/// with in place of the agent's, if any, and the variables put over its environment); a parameter so a
-/// test can force a failure without starting a process.
+/// How a session starts its shell in a pseudoconsole (the program, `cols`, `rows`, `cwd`, the token it runs with, and
+/// the variables put over its environment); a parameter so a test can force a failure without starting a process.
 #[cfg(windows)]
-type PtyStarter = fn(
-    &str,
-    u16,
-    u16,
-    Option<&Path>,
-    Option<&OwnedHandle>,
-    Option<&UnelevatedToken>,
-    &[(&str, &str)],
-) -> Result<PtySession, StartError>;
+type PtyStarter =
+    fn(Program<'_>, u16, u16, Option<&Path>, SessionToken<'_>, &[(&str, &str)]) -> Result<PtySession, StartError>;
 
-/// How a session starts its command on pipes (`command`, `cwd`, the token it runs with in place of
-/// the agent's, if any, and the variables put over its environment); a parameter like [`PtyStarter`].
+/// How a session starts its command on pipes (`command`, `cwd`, the token it runs with, and the variables put over its
+/// environment); a parameter like [`PtyStarter`].
 #[cfg(windows)]
-type ExecStarter = fn(&str, Option<&Path>, Option<&UnelevatedToken>, &[(&str, &str)]) -> Result<ExecChild, StartError>;
+type ExecStarter = fn(&str, Option<&Path>, SessionToken<'_>, &[(&str, &str)]) -> Result<ExecChild, StartError>;
 
 /// How a session gets what its shell runs with, given what the login asked of elevation: the stepped-down token,
 /// the agent's own, or a refusal (see [`crate::account::step_down`]); a parameter so a test can force a failure.
@@ -1209,6 +1200,12 @@ fn broker_exe() -> Option<&'static Path> {
     .as_deref()
 }
 
+/// What a session's program runs with: the token its login was stepped down to, or the agent's own.
+#[cfg(windows)]
+fn session_token(unelevated: Option<&UnelevatedToken>) -> SessionToken<'_> {
+    unelevated.map_or(SessionToken::Own, SessionToken::Cut)
+}
+
 /// Interactive PTY relay: spawn the shell in a ConPTY and bridge it with three threads and
 /// an ordered, race-free teardown (criterion 2).
 #[cfg(windows)]
@@ -1230,6 +1227,7 @@ fn handle_pty(
     } = env;
     let id = reservation.id().to_string();
     let session_env = [(SESSION_VARIABLE, id.as_str())];
+    let token = session_token(unelevated.as_ref());
     // The warning for a shell that could not be used is printed by `console-fallback` inside the
     // pseudoconsole, which clears the screen after anything written ahead of it. Without this
     // program's path it goes out here, before the output threads exist: after `Serving`.
@@ -1239,24 +1237,14 @@ fn handle_pty(
         launched,
         broker_exe(),
         |spawn| match spawn {
-            launch::Spawn::Line(line) => {
-                (hooks.start_pty)(line, cols, rows, cwd, None, unelevated.as_ref(), &session_env)
-            }
+            launch::Spawn::Line(line) => (hooks.start_pty)(Program::Line(line), cols, rows, cwd, token, &session_env),
             launch::Spawn::Verb {
                 exe,
                 notice,
                 line,
                 login,
-            } => verb::start(exe, notice, line, login, |verb_line, read| {
-                (hooks.start_pty)(
-                    verb_line,
-                    cols,
-                    rows,
-                    cwd,
-                    Some(read),
-                    unelevated.as_ref(),
-                    &session_env,
-                )
+            } => verb::start(exe, notice, line, login, |program| {
+                (hooks.start_pty)(program, cols, rows, cwd, token, &session_env)
             }),
         },
         |text| notices.push(text.to_owned()),
@@ -1577,6 +1565,7 @@ fn handle_exec(
     } = env;
     let id = reservation.id().to_string();
     let session_env = [(SESSION_VARIABLE, id.as_str())];
+    let token = session_token(unelevated.as_ref());
     // The warning for a shell that could not be used goes out after `Serving`.
     let mut notices = Vec::new();
     let started = launch::start(
@@ -1584,7 +1573,7 @@ fn handle_exec(
         launched,
         None,
         |spawn| match spawn {
-            launch::Spawn::Line(line) => (hooks.start_exec)(line, cwd, unelevated.as_ref(), &session_env),
+            launch::Spawn::Line(line) => (hooks.start_exec)(line, cwd, token, &session_env),
             launch::Spawn::Verb { .. } => Err(StartError::Other(anyhow::anyhow!(
                 "a session without a pseudoconsole is given no verb"
             ))),

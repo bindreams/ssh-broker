@@ -493,21 +493,27 @@ fn read_console_until(output: isize, seen: &mut String, needle: &str) {
 /// probe start as from a clean process.
 #[test]
 fn console_fallback_stays_through_a_ctrl_c_that_the_shell_answers() {
-    use ssh_broker::conpty::{PtySession, write_all_handle};
+    use ssh_broker::conpty::{Program, PtySession, write_all_handle};
     use ssh_broker::vtinput::{KeyEvent, encode_key_event};
+    use ssh_broker::winutil::SessionToken;
     use windows::Win32::System::Console::SetConsoleCtrlHandler;
 
     // SAFETY: no pointers. This process's own setting, which nextest gives to this test alone.
     unsafe { SetConsoleCtrlHandler(None, false) }.expect("clear the inherited ignore of Ctrl+C");
     let probe = command_line_probe::example("ctrl_probe");
     let pipe = ssh_broker::winutil::Handoff::new(0).expect("make the hand-off pipe");
-    let verb_line = join_args(&[
-        env!("CARGO_BIN_EXE_ssh-broker"),
-        "console-fallback",
-        &(pipe.read().0.0 as usize).to_string(),
-    ]);
-    let mut console =
-        PtySession::spawn(&verb_line, 120, 30, None, Some(pipe.read()), None, &[]).expect("start the verb");
+    let verb_line = |handle: usize| {
+        join_args(&[
+            env!("CARGO_BIN_EXE_ssh-broker"),
+            "console-fallback",
+            &handle.to_string(),
+        ])
+    };
+    let verb = Program::WithHandle {
+        handle: pipe.read(),
+        line: &verb_line,
+    };
+    let mut console = PtySession::spawn(verb, 120, 30, None, SessionToken::Own, &[]).expect("start the verb");
     pipe.send(&ssh_broker::handoff::encode("the notice", &join_args(&[&probe.to_string_lossy()])).unwrap())
         .expect("hand the verb its line");
     let output = console.out_read_raw();

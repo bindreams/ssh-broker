@@ -17,9 +17,11 @@ use super::{
     reap_tree, spawn_stream_pump, start_watch_with, teardown_warning,
 };
 use crate::afunix::ConnTx;
+use crate::conpty::Program;
 use crate::hangup::HangupWatcher;
 use crate::offer::text;
 use crate::protocol::{ConsentAnswer, ElevationPolicy, ElevationRequest, SESSION_VARIABLE, SessionId, Stream};
+use crate::winutil::SessionToken;
 
 // Whether a request is allowed =====
 
@@ -304,7 +306,7 @@ fn on_a_pseudoconsole(
         "decide refuses --terminal in a session without a terminal"
     );
     let (cols, rows) = link.size();
-    let mut session = match (starts.pty)(line, cols, rows, cwd, None, None, env) {
+    let mut session = match (starts.pty)(Program::Line(line), cols, rows, cwd, SessionToken::Own, env) {
         Ok(session) => session,
         Err(cause) => return RunOutcome::NotStarted(cause.into_cause()),
     };
@@ -364,7 +366,7 @@ fn on_pipes(
     env: &[(&str, &str)],
 ) -> RunOutcome {
     let output = Link::new(conn.share(), false, (0, 0), None);
-    let mut child = match (starts.exec)(line, cwd, None, env) {
+    let mut child = match (starts.exec)(line, cwd, SessionToken::Own, env) {
         Ok(child) => child,
         Err(cause) => return RunOutcome::NotStarted(cause.into_cause()),
     };

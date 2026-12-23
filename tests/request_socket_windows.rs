@@ -23,7 +23,7 @@ use ssh_broker::provision::{canonical_exe, procwait};
 use ssh_broker::request::UNREACHABLE_CODE;
 use ssh_broker::socket_loc::{self, Integrity};
 use ssh_broker::userdir;
-use ssh_broker::winutil::{UnelevatedToken, own_token};
+use ssh_broker::winutil::{SessionToken, UnelevatedToken, own_token};
 
 #[path = "common/account.rs"]
 mod account_fixture;
@@ -84,7 +84,7 @@ fn an_unelevated_process_of_the_account_connects_to_request_sock_bound_by_a_high
     child_entry::write_input(&pair.0, &format!("profile={}\n", profile.0.display()));
     let token = UnelevatedToken::of_this_process().expect("make the unelevated token");
     let line = child_entry::command_line(&std::env::current_exe().unwrap(), CHILD, &pair.0);
-    let child = ExecChild::spawn(&line, None, Some(&token), &[]).expect("start the child on pipes");
+    let child = ExecChild::spawn(&line, None, SessionToken::Cut(&token), &[]).expect("start the child on pipes");
     let (out, err) = (
         drain::drain(child.stdout_read_raw()),
         drain::drain(child.stderr_read_raw()),
