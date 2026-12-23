@@ -330,10 +330,24 @@ fn an_administrators_prompt_session_can_do_what_a_program_at_the_desktop_can() {
     drop(later);
     leave(&mut run);
 
-    let stand_in = account.spawn_as_at_the_desktop(&compare_into(&desktop), kit.dir(), &logs_of(&account));
+    // What the stand-in prints, for the report when it fails.
+    let printed = kit.path("desktop.log");
+    let line = format!(
+        "cmd.exe /d /c {} > \"{}\" 2>&1",
+        compare_into(&desktop),
+        printed.display()
+    );
+    let stand_in = account.spawn_as_at_the_desktop(&line, kit.dir(), &logs_of(&account));
     stand_in.resume();
-    assert_eq!(stand_in.wait(), 0);
+    let code = stand_in.wait();
     let read = |path| std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+    let (session, command) = (read(&session), read(&command));
+    assert_eq!(
+        code,
+        0,
+        "the desktop's program: {}\nthe prompt's session:\n{session}",
+        read(&printed)
+    );
     let desktop = read(&desktop);
     for can in [
         "most services are listed = True",
@@ -344,8 +358,8 @@ fn an_administrators_prompt_session_can_do_what_a_program_at_the_desktop_can() {
     ] {
         assert!(desktop.contains(can), "control: no {can:?} at the desktop:\n{desktop}");
     }
-    assert_eq!(read(&session), desktop, "the prompt's session against the desktop");
-    assert_eq!(read(&command), desktop, "a later command against the desktop");
+    assert_eq!(session, desktop, "the prompt's session against the desktop");
+    assert_eq!(command, desktop, "a later command against the desktop");
 }
 
 /// Elevated (CI only). From a session on the interactive logon, `elevate` reaches the agent, whose command is
