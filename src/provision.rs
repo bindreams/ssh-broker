@@ -417,13 +417,12 @@ mod imp {
 
     /// The last part of the stop: what the ended agents, desktop ones too, had started for their sessions from the exe is
     /// gone when this returns. An agent's end ends them, but not before the agent is gone itself; and one whose agent
-    /// ended between creating it and putting it in its job would stay for good, so they are ended here as well. The wait
-    /// has no bound: a process that was ended is the kernel's to finish.
+    /// ended between creating it and putting it in its job would stay for good, so they are ended here as well.
     fn end_orphaned_session_processes(image: &Path) -> anyhow::Result<()> {
         flow::end_until_none(
             || procwait::orphaned_session_processes(image),
             |process| process.terminate(),
-            |processes| processes.iter().try_for_each(procwait::Process::wait_for_exit),
+            |processes| procwait::wait_session_processes_exited(&processes, procwait::EXIT_BOUND),
         )
         .context("end the processes of the stopped agents' sessions")
     }

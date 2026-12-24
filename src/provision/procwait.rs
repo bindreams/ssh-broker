@@ -854,6 +854,12 @@ pub fn wait_all_exited(processes: &[Process], bound: Duration) -> anyhow::Result
     wait_all_exited_by(processes, bound, &wait_on)
 }
 
+/// [`wait_all_exited`] for the processes of ended agents' sessions. The error is not [`StillRunning`], whose survivors
+/// are agents: these hold no session's slot, so an agent may start beside them.
+pub fn wait_session_processes_exited(processes: &[Process], bound: Duration) -> anyhow::Result<()> {
+    wait_all_exited(processes, bound).map_err(|e| anyhow::anyhow!("{e:#}"))
+}
+
 /// Wait up to `millis` for `process` to exit: `true` if it did, `false` if the time ran out. What the expiry
 /// means is the caller's: [`wait_all_exited`] reports it as a failure bound, and the restart of sshd uses it as
 /// the pause between two looks at something else.
