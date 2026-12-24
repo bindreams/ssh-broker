@@ -9,5 +9,11 @@ if [[ ! -f "$std_page" ]]; then
     exit 1
 fi
 
-cargo about generate --locked --fail about.hbs
+crates="$(cargo about generate --locked --fail about.hbs)"
+# For a crate whose license file it does not find, `cargo about` prints the license's template and says nothing.
+if grep -qi '&lt;copyright holders\?&gt;' <<<"$crates"; then
+    echo "::error::a crate's copyright notice was not found; name its license file in about.toml" >&2
+    exit 1
+fi
+printf '%s\n' "$crates"
 sed '1,/<body>/d' "$std_page"
