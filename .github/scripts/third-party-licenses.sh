@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Print the page of the licenses of everything the release exes contain: the crates (`about.toml`, `about.hbs`), then
+# the body of the page the Rust toolchain carries for its standard library. Needs `cargo-about`.
+set -euo pipefail
+
+std_page="$(rustc --print sysroot | tr -d '\r')/share/doc/rust/COPYRIGHT-library.html"
+if [[ ! -f "$std_page" ]]; then
+    echo "::error::the toolchain has no ${std_page}" >&2
+    exit 1
+fi
+
+cargo about generate --locked --fail about.hbs
+sed '1,/<body>/d' "$std_page"

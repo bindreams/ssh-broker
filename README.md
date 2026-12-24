@@ -414,4 +414,4 @@ Working and tested, but pre-1.0. See [CONTRIBUTING.md](CONTRIBUTING.md) for how 
 
 ## License
 
-[GPL-3.0](LICENSE.md)
+[GPL-3.0](LICENSE.md). The licenses of the libraries in the exes are in `THIRD-PARTY-LICENSES.html` on [the release's page](https://github.com/bindreams/ssh-broker/releases/latest).

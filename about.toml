@@ -1,0 +1,10 @@
+# The licenses a dependency of the release exes may have, for `.github/scripts/third-party-licenses.sh`: one that has
+# none of these fails the packaging. All are compatible with GPL-3.0.
+accepted = ["MIT", "Apache-2.0", "BSD-3-Clause", "Unicode-3.0"]
+targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# The page is of what others wrote; its first paragraph names ssh-broker's own license.
+[ssh-broker]
+accepted = ["GPL-3.0-or-later"]

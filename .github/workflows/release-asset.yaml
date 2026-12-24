@@ -19,6 +19,8 @@ on:
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
+      - about.toml
+      - about.hbs
 
 env:
   CARGO_TERM_COLOR: always
@@ -106,6 +108,18 @@ jobs:
           sums="$(bash .github/scripts/asset-name.sh --sums)"
           bash .github/scripts/sums-lines.sh dist "${exes[@]}" >"dist/${sums}"
           cat "dist/${sums}"
+
+      - name: Install cargo-about
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-about@0.9.3
+
+      - name: Write the page of third-party licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+          page="$(bash .github/scripts/asset-name.sh --licenses)"
+          bash .github/scripts/third-party-licenses.sh >"dist/${page}"
 
       # A pull request from a fork gets a read-only token with no OIDC, so it cannot attest. It
       # still builds, runs the import gate and stages; only the attestation is skipped.
