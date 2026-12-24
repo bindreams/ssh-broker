@@ -7,7 +7,7 @@ use crate::protocol::{ElevationPolicy, FrameKind, Handshake, Launch, Mode, Strea
 use crate::relay::{Outcome, TestSink, pump_decode, write_data};
 use crate::shell::test_host::{TestHost, USER_CONFIG};
 use crate::socket_loc::StepDown;
-use crate::winutil::UnelevatedToken;
+use crate::winutil::{InteractiveLogon, UnelevatedToken};
 
 /// What a client saw: how the session ended, what the agent wrote to its stderr and to its terminal, and whether its
 /// first frame was the answer `Serving`.
@@ -811,7 +811,7 @@ fn hooks_with_a_failing_host(host: TestHost, make: UnelevatedMaker) -> Hooks {
     .unwrap();
     Hooks {
         shell_host: Box::new(host),
-        logon: Some(Arc::new(logon)),
+        logon: SessionsLogon::Received(Arc::new(logon)),
         make_unelevated: make,
         start_exec: |_, _, token, _| {
             let cut = matches!(token, SessionToken::Cut(_));
@@ -978,7 +978,7 @@ fn the_start_after_a_failed_host_has_the_cut_token_and_says_so_first() {
     let token = token::LoginToken::prepare(
         |asked, logon| with_the_logon(asked, logon, cuts_a_token),
         None,
-        Some(&Arc::new(logon)),
+        &SessionsLogon::Received(Arc::new(logon)),
     )
     .expect("the interactive logon is the token");
     let mut starts = Vec::new();
@@ -995,6 +995,55 @@ fn the_start_after_a_failed_host_has_the_cut_token_and_says_so_first() {
         ]
     );
     assert!(matches!(ended, Err(NotStarted::Failed(_))));
+}
+
+/// An agent that could not take the interactive logon it was promised runs its unelevated sessions on the cut token, and
+/// each of them says why, ahead of what the login brought. An elevated session would not have run on that logon.
+#[test]
+fn every_unelevated_session_of_an_agent_that_lost_its_logon_says_why() {
+    let _serial = STARTS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let lost = SessionsLogon::Lost {
+        cause: "nothing came".to_owned(),
+    };
+    let line = crate::offer::text::no_interactive_logon("nothing came");
+    for (asked, on_the_cut_token) in [
+        (None, true),
+        (Some(ElevationPolicy::Prompt), true),
+        (Some(ElevationPolicy::Always), false),
+    ] {
+        let make: UnelevatedMaker = |asked, logon| with_the_logon(asked, logon, cuts_a_token);
+        let token = token::LoginToken::prepare(make, asked, &lost).expect("there is a token without the logon");
+        let mut starts = Vec::new();
+        let started = token.start(&["the login's".to_owned()], |token, texts| {
+            starts.push((matches!(token, SessionToken::Cut(_)), texts.to_vec()));
+            Ok(())
+        });
+        assert!(started.is_ok(), "{asked:?}");
+        let told = on_the_cut_token.then(|| line.clone()).into_iter();
+        let texts: Vec<String> = told.chain(["the login's".to_owned()]).collect();
+        assert_eq!(starts, [(on_the_cut_token, texts)], "{asked:?}");
+    }
+
+    // To the client, in both modes.
+    for (tag, mode, command) in [("exec", Mode::Exec, Some("whoami")), ("pty", Mode::Pty, None)] {
+        let hooks = Hooks {
+            logon: lost.clone(),
+            ..hooks_with_a_failing_host(TestHost::new(), |asked, logon| {
+                with_the_logon(asked, logon, cuts_a_token)
+            })
+        };
+        let hs = Handshake {
+            mode,
+            command: command.map(str::to_owned),
+            launch: Launch::Shell,
+            ..Handshake::pty_default()
+        };
+        let (answer, _) = answered(&format!("lost-logon-{tag}"), hooks, move |tx| {
+            write_frame(tx, FrameKind::Handshake, &hs.encode().unwrap()).unwrap();
+        });
+        let shown = format!("{}{}", answer.stdout, answer.stderr);
+        assert_eq!(shown.matches(&line).count(), 1, "{tag}: {shown}");
+    }
 }
 
 /// Without a cut token either, the login gets the answer of an agent that could not step it down, and no program.

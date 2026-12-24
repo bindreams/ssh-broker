@@ -78,7 +78,8 @@ pub enum LogonKind {
 pub struct StartedAgent {
     pub process: OwnedHandle,
     pub survival: Survival,
-    /// Why the agent of a [`LogonKind::Batch`] has no interactive logon for its unelevated sessions, for the user.
+    /// Why the agent of a [`LogonKind::Batch`] was started without the promise of an interactive logon for its
+    /// unelevated sessions, for the user. One that was promised a logon and does not get it says so itself.
     pub no_interactive_logon: Option<String>,
 }
 
@@ -458,9 +459,16 @@ pub fn start_background_agent(
             let no_interactive_logon = match sessions {
                 SessionLogon::Agent => None,
                 SessionLogon::Refused(e) => Some(e),
-                SessionLogon::HandOver(handover) => handover.give(&process).err().inspect(|e| {
-                    tracing::warn!("the agent did not get the interactive logon for its unelevated sessions: {e:#}");
-                }),
+                // An agent that was promised a logon and does not get it says so in every session that would have run on
+                // it, this login's too.
+                SessionLogon::HandOver(handover) => {
+                    if let Err(e) = handover.give(&process) {
+                        tracing::warn!(
+                            "the agent did not get the interactive logon for its unelevated sessions: {e:#}"
+                        );
+                    }
+                    None
+                }
             };
             let survival = survival_of(&job, probe, kept_breakaway);
             // The child's own membership is logged for comparison with the probe's.

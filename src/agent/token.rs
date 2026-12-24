@@ -1,5 +1,6 @@
 //! What a login's program runs with, and what the client is told when the agent cannot step the login down.
 
+use super::interactive::SessionsLogon;
 use super::logout::{self, Control};
 use super::{ConnRx, ConnTx, UnelevatedMaker};
 use crate::offer::text;
@@ -55,6 +56,8 @@ pub(super) struct LoginToken {
     unelevated: Option<Unelevated>,
     make: UnelevatedMaker,
     asked: Option<ElevationPolicy>,
+    /// What the user is to be told of the token, if anything.
+    notice: Option<String>,
 }
 
 /// Why no program of a login runs.
@@ -65,28 +68,34 @@ pub(super) enum NotStarted {
 }
 
 impl LoginToken {
-    /// The token for a login that `asked`, which `make` prepares; `logon` is the interactive logon, if the agent has
-    /// one.
+    /// The token for a login that `asked`, which `make` prepares; `logon` is what the agent has of an
+    /// interactive logon.
     pub(super) fn prepare(
         make: UnelevatedMaker,
         asked: Option<ElevationPolicy>,
-        logon: Option<&super::SharedLogon>,
+        logon: &SessionsLogon,
     ) -> Result<LoginToken, Refusal> {
-        let unelevated = match make(asked, logon) {
+        let unelevated = match make(asked, logon.shared()) {
             Ok(StepDown::Token(token)) => Some(token),
             Ok(StepDown::Own) => None,
             Ok(StepDown::Fallback(cause)) => return Err(Refusal::HandBack { cause }),
             Ok(StepDown::Refused) => return Err(Refusal::BelowHigh),
             Err(cause) => return Err(Refusal::Unavailable { asked, cause }),
         };
+        let notice = match (&unelevated, logon) {
+            (Some(_), SessionsLogon::Lost { cause }) => Some(text::no_interactive_logon(cause)),
+            _ => None,
+        };
         Ok(LoginToken {
             unelevated,
             make,
             asked,
+            notice,
         })
     }
 
-    /// Start a program with `start`, which gets the token and what the user is to be told first. A session host that
+    /// Start a program with `start`, which gets the token and what the user is to be told first: that the agent could not
+    /// take the interactive logon it was promised, if this login would have run on it, and `notices`. A session host that
     /// fails costs this login the interactive logon and nothing else: `start` is called once more, with what an agent
     /// without that logon gives the login, and says so ahead of `notices`. That token has no host to fail.
     pub(super) fn start<T>(
@@ -94,15 +103,17 @@ impl LoginToken {
         notices: &[String],
         mut start: impl FnMut(SessionToken<'_>, &[String]) -> Result<T, StartError>,
     ) -> Result<T, NotStarted> {
-        let cause = match start(self.token(), notices) {
+        let notices: Vec<String> = self.notice.iter().chain(notices).cloned().collect();
+        let cause = match start(self.token(), &notices) {
             Ok(started) => return Ok(started),
             Err(StartError::Host(cause)) => cause,
             Err(e) => return Err(NotStarted::Failed(e.into_cause())),
         };
         let warning = text::session_host_failed(&format!("{cause:#}"));
         tracing::warn!("{warning}");
-        let without_the_logon = LoginToken::prepare(self.make, self.asked, None).map_err(NotStarted::Refused)?;
-        let notices: Vec<String> = std::iter::once(warning).chain(notices.iter().cloned()).collect();
+        let without_the_logon =
+            LoginToken::prepare(self.make, self.asked, &SessionsLogon::Unpromised).map_err(NotStarted::Refused)?;
+        let notices: Vec<String> = std::iter::once(warning).chain(notices).collect();
         start(without_the_logon.token(), &notices).map_err(|e| NotStarted::Failed(e.into_cause()))
     }
 

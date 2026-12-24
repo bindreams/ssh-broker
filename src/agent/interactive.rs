@@ -7,19 +7,45 @@ use anyhow::Context;
 use crate::logon_handover;
 use crate::winutil::{InteractiveLogon, OwnedHandle};
 
-/// Take the logon the shim hands over, which waits until the shim has sent it or is gone. `None`, with the reason in
-/// the log, when there is none to use: the agent then serves its unelevated sessions with a token cut from its own.
+/// The interactive logon, shared by the sessions that run on it.
+pub(super) type SharedLogon = Arc<InteractiveLogon>;
+
+/// What an agent has of an interactive logon for its unelevated sessions. Without one they run on a token cut from its
+/// own.
+#[derive(Clone)]
+pub(super) enum SessionsLogon {
+    /// The agent was not promised one.
+    Unpromised,
+    Received(SharedLogon),
+    /// The agent was promised one and could not take it. The cause is for the user of each of those sessions.
+    Lost {
+        cause: String,
+    },
+}
+
+impl SessionsLogon {
+    pub(super) fn shared(&self) -> Option<&SharedLogon> {
+        match self {
+            SessionsLogon::Received(logon) => Some(logon),
+            SessionsLogon::Unpromised | SessionsLogon::Lost { .. } => None,
+        }
+    }
+}
+
+/// Take the logon the shim hands over, which waits until the shim has sent it or is gone.
 ///
 /// Call it once: the handle it reads names a token nothing else owns.
-pub(super) fn receive() -> Option<Arc<InteractiveLogon>> {
+pub(super) fn receive() -> SessionsLogon {
     match try_receive() {
         Ok(logon) => {
             tracing::info!("unelevated sessions run on an interactive logon");
-            Some(Arc::new(logon))
+            SessionsLogon::Received(Arc::new(logon))
         }
         Err(e) => {
             tracing::warn!("no interactive logon, so unelevated sessions run on the agent's own: {e:#}");
-            None
+            SessionsLogon::Lost {
+                cause: format!("{e:#}"),
+            }
         }
     }
 }

@@ -46,7 +46,7 @@ mod stand_in;
 mod whoami_groups;
 
 use account_fixture::Account;
-use agent_conn::{AgentConn, BackgroundAgent};
+use agent_conn::{AgentConn, BackgroundAgent, Finished};
 use job::KillOnCloseJob;
 use stand_in::file_signal::FileWaited;
 use stand_in::{Kit, RealAgent, SeclogonGuard, start_shim, start_shim_as_service, start_shim_typing};
@@ -147,7 +147,7 @@ fn an_administrators_shim_sees_the_elevated_agent_it_starts() {
 
 /// What `whoami /groups` shows in an unelevated session of `account`'s agent, which must be Medium and no
 /// administrator's.
-fn groups_of_an_unelevated_session(account: &Account) -> String {
+fn groups_of_an_unelevated_session(account: &Account) -> Finished {
     let mut session = AgentConn::connect(&account.socket_location(), &account.sid);
     session.start_exec("whoami.exe /groups");
     session.end_stdin();
@@ -160,7 +160,7 @@ fn groups_of_an_unelevated_session(account: &Account) -> String {
         "{}",
         done.stdout
     );
-    done.stdout
+    done
 }
 
 /// Elevated (CI only). The interactive logon arrives: the real agent that an administrator's shim starts runs the
@@ -175,7 +175,7 @@ fn the_agent_an_administrators_shim_starts_runs_unelevated_sessions_on_the_inter
     let account = Account::create("rhand", true);
     shim_logs_on_as(&kit, &account, LogonKind::Batch);
     let shim = start_shim(&kit, &account, false, |_| {});
-    let shown = groups_of_an_unelevated_session(&account);
+    let shown = groups_of_an_unelevated_session(&account).stdout;
     assert_eq!(
         logons_shown(&shown),
         ["interactive"],
@@ -187,7 +187,8 @@ fn the_agent_an_administrators_shim_starts_runs_unelevated_sessions_on_the_inter
 }
 
 /// Elevated (CI only). An agent that is promised an interactive logon and gets none (the shim ended, or sent less than
-/// a handle, or one that is not open here) serves all the same, its unelevated sessions on its own logon.
+/// a handle, or one that is not open here) serves all the same, its unelevated sessions on its own logon, and each of
+/// them says so.
 /// Covers the real agent's `agent::interactive`.
 #[test]
 fn an_agent_that_does_not_get_its_interactive_logon_serves_without_it() {
@@ -203,9 +204,14 @@ fn an_agent_that_does_not_get_its_interactive_logon_serves_without_it() {
         account.make_administrator();
         let agent = RealAgent::start_awaiting_a_logon(&kit, &account, sent);
         stand_in::wait_for_serving_marker(&account.socket_location(), agent.process.process.0);
-        let shown = groups_of_an_unelevated_session(&account);
+        let sessions = [(); 2].map(|()| groups_of_an_unelevated_session(&account));
         let logs = stand_in::read_logs(&account.socket_location());
-        assert_eq!(logons_shown(&shown), ["network"], "{tag}: {shown}\n{logs}");
+        // The line without its reason, which is the agent's.
+        let line = ssh_broker::offer::text::no_interactive_logon("");
+        for Finished { stdout, stderr, .. } in &sessions {
+            assert_eq!(logons_shown(stdout), ["network"], "{tag}: {stdout}\n{logs}");
+            assert_eq!(stderr.matches(&line).count(), 1, "{tag}: {stderr}\n{logs}");
+        }
         assert!(logs.contains("no interactive logon"), "{tag}: {logs}");
     }
 }
@@ -876,7 +882,7 @@ fn an_exec_command_raising_a_ctrl_event_on_its_console_does_not_end_the_agent() 
 }
 
 /// Ask the agent to end from inside it, over a second connection.
-fn logout_from_inside(kit: &Kit, agent: &BackgroundAgent, account: &Account) -> agent_conn::Finished {
+fn logout_from_inside(kit: &Kit, agent: &BackgroundAgent, account: &Account) -> Finished {
     let mut asker = AgentConn::connect(&agent.location, &account.sid);
     asker.start_exec(&logout_command(kit));
     asker.end_stdin();

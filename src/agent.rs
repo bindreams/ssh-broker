@@ -99,13 +99,15 @@ use crate::socket_loc::{Integrity, REQUEST_SOCKET_FILE_NAME, SOCKET_FILE_NAME, S
 #[cfg(windows)]
 use crate::userdir::SocketDir;
 #[cfg(windows)]
-use crate::winutil::{InteractiveLogon, OwnedHandle, SessionToken, Unelevated};
+use crate::winutil::{OwnedHandle, SessionToken, Unelevated};
 #[cfg(all(windows, test))]
 use connections::HeldListener;
 #[cfg(windows)]
 use connections::{Connections, Drained, Live, WakeConnect};
 #[cfg(windows)]
 use elevation::{HostedSession, Starts};
+#[cfg(windows)]
+use interactive::{SessionsLogon, SharedLogon};
 #[cfg(windows)]
 use link::{Carrier, InputTarget, Link};
 #[cfg(windows)]
@@ -155,7 +157,11 @@ fn start(args: AgentArgs) -> anyhow::Result<()> {
                 Err(e) => tracing::warn!("could not detach from the console: {e}"),
             }
             // Before serving: no session may start without the logon that is on its way.
-            let logon = unelevated_logon.then(interactive::receive).flatten();
+            let logon = if unelevated_logon {
+                interactive::receive()
+            } else {
+                SessionsLogon::Unpromised
+            };
             serve(location, session, background, logon)
         },
     )
@@ -222,7 +228,7 @@ fn start_with(
 
 /// Become the one agent that serves this user, then serve.
 #[cfg(windows)]
-fn serve(folder: &Arc<SocketDir>, session: u32, background: bool, logon: Option<SharedLogon>) -> anyhow::Result<()> {
+fn serve(folder: &Arc<SocketDir>, session: u32, background: bool, logon: SessionsLogon) -> anyhow::Result<()> {
     serve_in(folder, session, |folder| run_on(folder, background, logon))
 }
 
@@ -284,7 +290,7 @@ fn serve_with(
 /// can reach (see [`requests`]). Without it the agent serves its sessions all the same, and `logout` from an
 /// unelevated process reports which case it is (see [`crate::logout`]). `logon` is what its unelevated sessions run on.
 #[cfg(windows)]
-fn run_on(folder: &Arc<SocketDir>, background: bool, logon: Option<SharedLogon>) -> anyhow::Result<()> {
+fn run_on(folder: &Arc<SocketDir>, background: bool, logon: SessionsLogon) -> anyhow::Result<()> {
     let connections = Connections::new();
     let integrity = folder.location().integrity();
     // Held to the end of the function so the plain folder cannot be renamed or removed.
@@ -476,7 +482,7 @@ fn serve_until_drained(
     wake: WakeConnect,
     connections: &Arc<Connections>,
     control: &Arc<Control>,
-    logon: Option<SharedLogon>,
+    logon: SessionsLogon,
 ) -> anyhow::Error {
     serve_until_drained_in(
         listener,
@@ -867,10 +873,6 @@ type PtyStarter =
 #[cfg(windows)]
 type ExecStarter = fn(&str, Option<&Path>, SessionToken<'_>, &[(&str, &str)]) -> Result<ExecChild, StartError>;
 
-/// The interactive logon, shared by the sessions that run on it.
-#[cfg(windows)]
-type SharedLogon = Arc<InteractiveLogon>;
-
 /// How a session gets what its shell runs with, given what the login asked of elevation and the interactive logon, if
 /// there is one: the stepped-down token, the agent's own, or a refusal (see [`crate::account::step_down`]); a
 /// parameter so a test can force a failure.
@@ -882,8 +884,8 @@ type UnelevatedMaker = fn(Option<ElevationPolicy>, Option<&SharedLogon>) -> anyh
 struct Hooks {
     make_watcher: WatchFactory,
     make_unelevated: UnelevatedMaker,
-    /// The interactive logon the agent was started with.
-    logon: Option<SharedLogon>,
+    /// What the agent has of an interactive logon.
+    logon: SessionsLogon,
     start_pty: PtyStarter,
     start_exec: ExecStarter,
     /// What the shell configuration is resolved against: the machine, in production.
@@ -917,7 +919,7 @@ impl Hooks {
         Self {
             make_watcher: HangupWatcher::new,
             make_unelevated: Unelevated::for_policy,
-            logon: None,
+            logon: SessionsLogon::Unpromised,
             start_pty: PtySession::spawn,
             start_exec: ExecChild::spawn,
             shell_host: Box::new(crate::shell::WindowsHost),
@@ -964,7 +966,7 @@ fn handle_connection_in(conn: Conn, hooks: Hooks, control: &Control) -> anyhow::
     }
     // Decided before the shell's configuration is read: a handed-back login's shell is the shim's to plan
     // (see `crate::account::step_down`).
-    let token = match token::LoginToken::prepare(hooks.make_unelevated, hs.elevation, hooks.logon.as_ref()) {
+    let token = match token::LoginToken::prepare(hooks.make_unelevated, hs.elevation, &hooks.logon) {
         Ok(token) => token,
         Err(refusal) => return refusal.answer(&mut rx, &mut tx, control),
     };
