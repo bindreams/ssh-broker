@@ -341,6 +341,18 @@ fn token_of_shell(session: &mut SshSession) -> TokenShown {
     }
 }
 
+/// The kinds of logon of the token of a PowerShell session, asked as [`token_of_shell`] asks: of the groups, the SIDs
+/// that name one.
+fn logons_of_shell(session: &mut SshSession) -> Vec<&'static str> {
+    session.type_line(
+        r#"$l = (whoami /groups | Select-String -AllMatches 'S-1-5-[234](?![-\d])').Matches.Value -join ' '; Write-Output ('wg' + '-logons=' + $l + ' wg' + '-logons-end')"#,
+    );
+    session.read_until("wg-logons-end");
+    let text = session.text();
+    let at = text.rfind("wg-logons=").expect("the logons were printed");
+    logons_shown(&text[at..])
+}
+
 /// `ssh -T host -- remote` asking `asking` where the login is refused before anything runs: exit 255 and nothing
 /// on stdout, and a sentence on stderr that names the variable.
 fn assert_refused_naming_the_variable(kit: &Kit, login: &Login<'_>, asking: &str, remote: &str, said: &str) {
@@ -489,10 +501,12 @@ fn an_administrators_session_through_real_sshd_is_unelevated_unless_the_login_as
     let broken = kit.path("not-a-program.exe");
     std::fs::write(&broken, "this is not a program").unwrap();
     account.write_user_config(&format!("shell: '{}'\n", broken.display()));
+    let shown = output_of_command_with_terminal(&kit, &login, None, "whoami /groups", Server::Agent);
+    assert_eq!(token_shown(&shown), unelevated, "through the session-shell verb");
     assert_eq!(
-        token_of_command_with_terminal(&kit, &login, None, "whoami /groups", Server::Agent),
-        unelevated,
-        "through the session-shell verb"
+        logons_shown(&shown),
+        ["interactive"],
+        "through the session-shell verb:\n{shown}"
     );
     assert_eq!(
         token_of_command_with_terminal(&kit, &login, Some("always"), "whoami /groups", Server::Agent),
@@ -525,6 +539,7 @@ fn powershell_works_in_an_unelevated_session_opened_beside_an_elevated_one() {
     assert_eq!(token_of_shell(&mut elevated), TokenShown::new("High", "enabled"));
     let mut beside = login.start_into_running_session();
     assert_eq!(token_of_shell(&mut beside), TokenShown::new("Medium", "deny-only"));
+    assert_eq!(logons_of_shell(&mut beside), ["interactive"]);
     // Each fails on an error PSReadLine printed.
     beside.leave();
     elevated.leave();
