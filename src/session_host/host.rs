@@ -11,13 +11,13 @@ use super::wire::{Answer, Ends, Failure, Request, Start, read_message, write_mes
 use crate::conpty::LocalPseudoconsole;
 use crate::handle_value::HandleValue;
 use crate::shell::StartError;
-use crate::winutil::OwnedHandle;
+use crate::winutil::{OwnedHandle, reset_inherited_start_state};
 use crate::{conpty, pipes};
 
 /// `session-host`: serve the agent that started this process, on its standard input and output, to the end of the
 /// session.
 pub fn run() -> anyhow::Result<()> {
-    let ready = crate::agent::reset_inherited_start_state().context("clear the inherited ignore of Ctrl+C");
+    let ready = reset_inherited_start_state().context("clear the inherited ignore of Ctrl+C");
     serve(ready, &mut std::io::stdin().lock(), &mut std::io::stdout().lock())
 }
 

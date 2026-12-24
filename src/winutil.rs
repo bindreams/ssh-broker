@@ -459,6 +459,14 @@ pub fn inheritable_nul() -> std::io::Result<OwnedHandle> {
     Ok(nul)
 }
 
+/// Clear the "ignore Ctrl+C" setting that a secondary-logon call (the prompt path's for the agent, the agent's for a
+/// session host) sets on its child; every shell and command in every session would inherit it.
+pub(crate) fn reset_inherited_start_state() -> windows::core::Result<()> {
+    use windows::Win32::System::Console::SetConsoleCtrlHandler;
+    // SAFETY: no pointers; this process's own setting.
+    unsafe { SetConsoleCtrlHandler(None, false) }
+}
+
 /// Block until `process` has ended and return its exit code.
 pub(crate) fn wait_for_exit(process: &OwnedHandle) -> windows::core::Result<u32> {
     let mut code = 0u32;

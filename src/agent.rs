@@ -135,7 +135,7 @@ fn start(args: AgentArgs) -> anyhow::Result<()> {
         &current_sid,
         crate::account::elevation,
         &mut std::io::stderr(),
-        reset_inherited_start_state,
+        crate::winutil::reset_inherited_start_state,
         crate::userdir::current_socket_location,
         |logs| crate::filelog::init_in(logs, "agent.log"),
         |location, session| {
@@ -159,16 +159,6 @@ fn start(args: AgentArgs) -> anyhow::Result<()> {
             serve(location, session, background, logon)
         },
     )
-}
-
-/// Clear the "ignore Ctrl+C" setting that a secondary-logon call (the prompt path's for the agent, the agent's for a
-/// session host) sets on its child; every shell and command in every session would inherit it. The same on every
-/// start route. Best effort for the agent: a failure is reported by [`start_with`].
-#[cfg(windows)]
-pub(crate) fn reset_inherited_start_state() -> windows::core::Result<()> {
-    use windows::Win32::System::Console::SetConsoleCtrlHandler;
-    // SAFETY: no pointers; this process's own setting.
-    unsafe { SetConsoleCtrlHandler(None, false) }
 }
 
 /// [`start`] with its inputs as parameters, so a test can pick the session and see what runs.

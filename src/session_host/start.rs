@@ -6,7 +6,7 @@ use std::path::Path;
 
 use anyhow::Context;
 use windows::Win32::Foundation::{
-    DUPLICATE_CLOSE_SOURCE, DUPLICATE_HANDLE_OPTIONS, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE,
+    DUPLICATE_CLOSE_SOURCE, DUPLICATE_HANDLE_OPTIONS, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, STILL_ACTIVE,
 };
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW, GetCurrentProcess,
@@ -249,11 +249,10 @@ impl Host {
 
     /// What became of the host so far, for an error text.
     fn exit_status(&self) -> String {
-        const STILL_ACTIVE: u32 = 259;
         let mut code = 0;
         // SAFETY: an open process handle and a valid out-pointer.
         match unsafe { GetExitCodeProcess(self.host.process.0, &mut code) } {
-            Ok(()) if code == STILL_ACTIVE => "it is still running".to_owned(),
+            Ok(()) if code == STILL_ACTIVE.0 as u32 => "it is still running".to_owned(),
             Ok(()) => format!("it ended with {code:#x}"),
             Err(e) => format!("its exit code cannot be read: {e}"),
         }
