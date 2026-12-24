@@ -493,12 +493,12 @@ pub(crate) struct Absent<'a> {
 /// How the shim goes on.
 pub(crate) enum Rescued {
     /// A session now serves: relay into it. `modes` is the raw console the prompt used, to be
-    /// reused by the interactive relay. `notices` is what the user is to be told about the session, for the
-    /// handshake (see [`crate::protocol::Handshake::notices`]).
+    /// reused by the interactive relay. `started` is the agent this login started, if it started one: another may
+    /// be the one that serves (see [`notices_of`]).
     Connected {
         socket: Socket,
         modes: Option<ConsoleModes>,
-        notices: Vec<String>,
+        started: Option<StartedAgent>,
     },
     /// Carry on with today's fail-open.
     Plain,
@@ -567,7 +567,7 @@ impl Rescue for Prompting {
                     return Rescued::Connected {
                         socket,
                         modes: None,
-                        notices: Vec::new(),
+                        started: None,
                     };
                 }
                 Ok(Starting::No | Starting::Gone) => {}
@@ -630,11 +630,17 @@ fn limit_notices(survival: Survival, no_interactive_logon: Option<&str>) -> Vec<
     survival.map(str::to_owned).into_iter().chain(logon).collect()
 }
 
-/// The [`limit_notices`] of a login that started `agent` and is connected by `socket`: none when another agent answers
-/// there, one that another login started at the same time, whose limits are not `agent`'s.
-fn notices_of(agent: &StartedAgent, socket: &Socket) -> Vec<String> {
+/// The [`limit_notices`] of a login that started `agent` and is connected by `socket`, for its handshake (see
+/// [`crate::protocol::Handshake::notices`]): none when another agent answers there (one that another login started),
+/// whose limits are not `agent`'s.
+pub(crate) fn notices_of(agent: &StartedAgent, socket: &Socket) -> Vec<String> {
     // SAFETY: the open handle of a process, whose id is not given to another while the handle is open.
     let own = unsafe { GetProcessId(agent.process.0) };
+    if own == 0 {
+        let e = std::io::Error::last_os_error();
+        tracing::warn!("cannot tell which process was started here, so nothing is said of its limits: {e}");
+        return Vec::new();
+    }
     match crate::afunix::peer_pid(socket) {
         Ok(peer) if peer == own => limit_notices(agent.survival, agent.no_interactive_logon.as_deref()),
         Ok(peer) => {
@@ -747,12 +753,12 @@ fn run_offer(account: LocalAccount, kind_of_absence: Absence, logon: LogonKind) 
                 return Rescued::Plain;
             };
             match settle(started) {
-                // `notices` travel in the handshake: written to this console, the session's pseudoconsole would clear
-                // them.
-                Ok((socket, notices)) => Rescued::Connected {
+                // What it has to tell travels in the handshake: written to this console, the session's pseudoconsole
+                // would clear it.
+                Ok((socket, agent)) => Rescued::Connected {
                     socket,
                     modes: Some(prompt.into_modes()),
-                    notices,
+                    started: Some(agent),
                 },
                 Err(line) => {
                     prompt.write_text(&line);
@@ -764,9 +770,10 @@ fn run_offer(account: LocalAccount, kind_of_absence: Absence, logon: LogonKind) 
     }
 }
 
-/// Wait until the agent just started serves and return the connection with what to tell the user of it
-/// ([`notices_of`]), or the line that says why it will not. Every wait here is on the agent itself: its process, and the files it writes.
-fn settle(started: Started) -> Result<(Socket, Vec<String>), String> {
+/// Wait until the agent just started, or one that another login started, serves and return the connection with the agent
+/// just started, or the line that says why none will. Every wait here is on the agent itself: its process, and the files
+/// it writes.
+fn settle(started: Started) -> Result<(Socket, StartedAgent), String> {
     let Started { agent } = started;
     let logs = || logs_dir(crate::userdir::current_socket_location());
     let failed = |e: anyhow::Error| text::start_failed(&format!("{e:#}"));
@@ -785,10 +792,7 @@ fn settle(started: Started) -> Result<(Socket, Vec<String>), String> {
     })
     .map_err(failed)?;
     match served {
-        Served::Connected(socket) => {
-            let notices = notices_of(&agent, &socket);
-            Ok((socket, notices))
-        }
+        Served::Connected(socket) => Ok((socket, agent)),
         Served::Ended { code } => Err(text::agent_ended(code, logs().as_deref())),
         // `Woke::Gone` is never returned by the wait above, which watches the agent's own process.
         Served::Gone => Err(text::start_failed("the agent ended before it served")),

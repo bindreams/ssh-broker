@@ -582,7 +582,7 @@ fn a_rescue_that_connects_gets_the_session_relayed_through_its_connection() {
     let mut rescue = Scripted::answering(Rescued::Connected {
         socket,
         modes: None,
-        notices: Vec::new(),
+        started: None,
     });
 
     let relayed = super::try_relay_at(
@@ -952,7 +952,7 @@ fn a_no_byte_close_before_and_after_a_connect_that_failed_are_not_consecutive() 
             Rescued::Connected {
                 socket,
                 modes: None,
-                notices: Vec::new(),
+                started: None,
             },
             Rescued::Plain,
         ]
@@ -988,28 +988,51 @@ fn a_no_byte_close_before_and_after_a_connect_that_failed_are_not_consecutive() 
     assert!(rescue.0.is_empty(), "the rescue was asked after each failed connect");
 }
 
-/// What the user is to be told about the session a rescue started goes with every handshake to that agent: one that
-/// ends the connection without a byte said nothing of it. An agent found without a rescue brings nothing, and
-/// neither does what an earlier one brought outlive it.
-#[test]
-fn the_notices_of_a_rescue_go_with_each_connection_to_its_agent_and_with_no_other() {
-    use crate::afunix::Listener;
-    use crate::socket_loc::Integrity::Medium;
-    let (_profile, location, listener) = location_with_listener("notices");
+// What the user is told of the agent a rescue started -----
+
+/// This process as the agent a rescue started, with the limit of `survival`: the stand-in agents of these tests
+/// listen in it.
+fn started_here(survival: crate::logon::Survival) -> Option<crate::logon::StartedAgent> {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: a plain open by id; the handle is closed by `OwnedHandle`.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, std::process::id()) }.unwrap();
+    Some(crate::logon::StartedAgent {
+        process: crate::winutil::OwnedHandle(process),
+        survival,
+        no_interactive_logon: None,
+    })
+}
+
+/// A stand-in agent that holds every connection open and says nothing.
+fn agent_that_is_silent(listener: crate::afunix::Listener, socket: &std::path::Path) -> CountingAgent {
+    let mut held = Vec::new();
+    CountingAgent::start(listener, socket, move |_, rx, tx| {
+        held.push((rx, tx));
+        After::Keep
+    })
+}
+
+/// The notices of each handshake of a login that finds an agent, which ends; is rescued by one that this process is;
+/// and then finds the one that `next` makes listen at the path it is given. Every connection ends without a byte.
+fn told_before_and_after_a_rescue<T>(
+    tag: &str,
+    next: impl FnOnce(&std::path::Path) -> T,
+) -> (crate::test_support::TempProfile, Vec<Vec<String>>, T) {
+    let (profile, location, listener) = location_with_listener(tag);
     let at = location.path().to_path_buf();
     let mut first = Some(agent_that_hangs_up(listener, &at, 0));
-    // What the rescue connects to: any agent will do, since the relay is a stand-in.
-    let (_rescued, rescued_at, rescued_listener) = location_with_listener("notices-r");
-    let rescued = agent_that_always_hangs_up(rescued_listener, rescued_at.path());
+    let (_rescued, rescued_at, rescued_listener) = location_with_listener(&format!("{tag}-r"));
+    let rescued = agent_that_is_silent(rescued_listener, rescued_at.path());
     let mut rescue = Answers(
         [Rescued::Connected {
             socket: crate::afunix::connect(rescued_at.path()).unwrap(),
             modes: None,
-            notices: vec!["a limit".to_owned()],
+            started: started_here(crate::logon::Survival::EndsWithConnection),
         }]
         .into(),
     );
-    let mut again = None;
+    let mut next = Some(next);
+    let mut found = None;
     let mut told = Vec::new();
 
     let relayed = super::try_relay_with(
@@ -1031,10 +1054,9 @@ fn the_notices_of_a_rescue_go_with_each_connection_to_its_agent_and_with_no_othe
                     first.wait_retired();
                     assert_eq!(first.finish(), 1);
                 }
-                // The next connect finds the agent without a rescue.
                 2 => {
                     let _ = std::fs::remove_file(&at);
-                    again = Some(agent_that_always_hangs_up(Listener::bind(&at, Medium).unwrap(), &at));
+                    found = Some(next.take().expect("asked once")(&at));
                 }
                 _ => {}
             }
@@ -1043,10 +1065,118 @@ fn the_notices_of_a_rescue_go_with_each_connection_to_its_agent_and_with_no_othe
     )
     .unwrap();
     rescued.finish();
-    again.expect("the relay went on after the rescue").finish();
 
-    assert_eq!(relayed, Some(254), "the same agent hung up twice");
-    assert_eq!(told, [vec![], vec!["a limit".to_owned()], vec!["a limit".to_owned()]]);
+    assert_eq!(relayed, Some(254), "two connections in a row ended without a byte");
+    (profile, told, found.expect("the relay went on after the rescue"))
+}
+
+/// A rescue's notices go with every handshake to its agent, since a connection that ends without a byte showed none.
+#[test]
+fn the_notices_of_a_rescue_go_with_each_connection_to_its_agent() {
+    use crate::socket_loc::Integrity::Medium;
+    let (_profile, told, again) = told_before_and_after_a_rescue("told-same", |at| {
+        agent_that_is_silent(crate::afunix::Listener::bind(at, Medium).unwrap(), at)
+    });
+    again.finish();
+    let limit = vec![crate::offer::text::SESSION_ENDS_WITH_CONNECTION_LINE.to_owned()];
+    assert_eq!(told, [vec![], limit.clone(), limit]);
+}
+
+/// Another agent, found after the rescue's, gets none of them: they are not true of it.
+#[test]
+fn the_notices_of_a_rescue_do_not_go_to_an_agent_that_it_did_not_start() {
+    let (_profile, told, mut other) = told_before_and_after_a_rescue("told-other", |at| {
+        let mut other = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "shim_pty::shim_pty_tests::child_listens_until_its_input_ends",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(LISTEN_AT, at)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Until it listens, or ends.
+        let output = std::io::BufReader::new(other.stdout.take().unwrap());
+        let listens = std::io::BufRead::lines(output).any(|line| line.unwrap().contains(LISTENS));
+        assert!(listens, "the other agent ended before it listened");
+        other
+    });
+    drop(other.stdin.take());
+    let _ = other.wait().unwrap();
+    let limit = vec![crate::offer::text::SESSION_ENDS_WITH_CONNECTION_LINE.to_owned()];
+    assert_eq!(told, [vec![], limit, vec![]]);
+}
+
+/// Where the child half listens. Set by its parent.
+const LISTEN_AT: &str = "SSH_BROKER_TEST_LISTEN_AT";
+const LISTENS: &str = "the other agent listens";
+
+#[test]
+#[ignore = "child half of the_notices_of_a_rescue_do_not_go_to_an_agent_that_it_did_not_start"]
+fn child_listens_until_its_input_ends() {
+    let at = std::env::var_os(LISTEN_AT).expect("this is a child half; a test of this module starts it");
+    let _listener =
+        crate::afunix::Listener::bind(std::path::Path::new(&at), crate::socket_loc::Integrity::Medium).unwrap();
+    // Its own line: the harness has written the test's name without an end.
+    println!("\n{LISTENS}");
+    std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).unwrap();
+}
+
+/// What a later rescue has to tell replaces what an earlier one had, also when it is nothing: that rescue waited for
+/// an agent that another login started.
+#[test]
+fn the_notices_of_a_later_rescue_replace_those_of_an_earlier_one() {
+    use crate::logon::Survival::{EndsWithConnection, MayEndWithConnection};
+    let (_empty, nowhere) = no_agent_location("told-later");
+    let (_served, at, listener) = location_with_listener("told-later-r");
+    let agent = agent_that_is_silent(listener, at.path());
+    let connected = |started| Rescued::Connected {
+        socket: crate::afunix::connect(at.path()).unwrap(),
+        modes: None,
+        started,
+    };
+    let mut rescue = Answers(
+        [
+            connected(started_here(EndsWithConnection)),
+            connected(started_here(MayEndWithConnection)),
+            connected(None),
+            Rescued::Plain,
+        ]
+        .into(),
+    );
+    let mut told = Vec::new();
+
+    let relayed = super::try_relay_with(
+        &folder_of(Ok(nowhere)),
+        &Login {
+            exec: None,
+            elevation: None,
+        },
+        &mut Vec::new(),
+        None,
+        std::io::empty(),
+        &mut rescue,
+        &mut |_conn, _modes, _login, notices| {
+            told.push(notices.to_vec());
+            Ok(hung_up())
+        },
+    )
+    .unwrap();
+    agent.finish();
+
+    assert_eq!(relayed, None, "the last rescue gave up: the shim fails open");
+    let line = |line: &str| vec![line.to_owned()];
+    assert_eq!(
+        told,
+        [
+            line(crate::offer::text::SESSION_ENDS_WITH_CONNECTION_LINE),
+            line(crate::offer::text::SESSION_MAY_END_WITH_CONNECTION_LINE),
+            vec![]
+        ]
+    );
 }
 
 // A command with a terminal -----

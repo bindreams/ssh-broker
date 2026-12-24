@@ -1304,6 +1304,25 @@ fn the_limits_of_an_agent_that_lost_to_another_are_not_told() {
     assert_eq!(of_the_winner, [ENDS, NO_LOGON]);
 }
 
+/// An agent whose process cannot be named has no limits to tell, and the log says why.
+#[test]
+fn an_agent_whose_process_id_cannot_be_read_is_told_of_in_the_log_only() {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+    // SAFETY: a plain open by id, without the right to query; the handle is closed by `OwnedHandle`.
+    let unreadable = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, std::process::id()) }.unwrap();
+    let agent = StartedAgent {
+        process: crate::winutil::OwnedHandle(unreadable),
+        survival: Survival::EndsWithConnection,
+        no_interactive_logon: None,
+    };
+    let (server, client, dir) = crate::test_support::raw_socket_pair("unread-agent");
+    let (log, told) = crate::test_support::logged(|| notices_of(&agent, &client));
+    drop((server, client));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(told.is_empty(), "{told:?}");
+    assert!(log.contains("os error 5"), "the cause is not named: {log}");
+}
+
 // the agents a shim waits for -----
 
 /// The folder level of this process, which the agents the test starts inherit, and the other one.

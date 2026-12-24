@@ -21,6 +21,7 @@ use crate::console_modes::ConsoleModes;
 use crate::console_prompt::{ConsoleInput, InputQueue, ask_consent, write_console};
 use crate::handle_value::HandleValue;
 use crate::handoff::SessionRequest;
+use crate::logon::StartedAgent;
 use crate::offer::text;
 use crate::protocol::{
     ConsentAnswer, ConsentReply, ConsentRequest, ConsentWithdrawal, ElevationPolicy, FrameKind, FrameReader, Handshake,
@@ -33,7 +34,9 @@ use crate::shim::{
     decide_fallback, fail_open, is_blank_command, make_handshake, peer_gone, pump_exec, pump_heard, run_shell,
     size_to_resize, start_exec_input,
 };
-use crate::shim_offer::{Absent, Folder, Prompting, Rescue, Rescued, Stance, blank_command_ends_run, stance};
+use crate::shim_offer::{
+    Absent, Folder, Prompting, Rescue, Rescued, Stance, blank_command_ends_run, notices_of, stance,
+};
 use crate::socket_loc::SocketLocation;
 use crate::winutil::{ChildConsole, UnelevatedToken, contain_and_resume, spawn_suspended};
 use crate::{afunix, conpty, vtinput};
@@ -245,7 +248,9 @@ fn try_relay_with(
 ) -> anyhow::Result<Option<i32>> {
     if let Some(exec) = login.exec.as_ref().filter(|exec| !exec.terminal) {
         return match connect_or_rescue(folder, true, stderr, log_failure, rescue)? {
-            Connected::Agent { socket, .. } => relay_exec(socket, &exec.command, login.elevation, stdin, stderr),
+            Connected::Found(socket) | Connected::Rescued { socket, .. } => {
+                relay_exec(socket, &exec.command, login.elevation, stdin, stderr)
+            }
             Connected::Done(code) => Ok(code),
         };
     }
@@ -259,20 +264,28 @@ fn try_relay_with(
     // breaks the protocol, and the session ends there. A connect that fails in between (and the rescue
     // that follows it) starts the count again: that agent is gone.
     let mut closed_before = false;
-    // What the last rescue has to say of the agent it started. A login that is not relayed in the end does not show
-    // it: it describes the agent's sessions, and the shim's log has it.
-    let mut notices = Vec::new();
+    // The agent the last rescue started. Its handle stays open, so that its process id stays its own. A login that is not
+    // relayed in the end does not show what there is to tell of it: that describes the agent's sessions, and the
+    // shim's log has it.
+    let mut started = None;
     loop {
         let (conn, rescued_modes) = match connect_or_rescue(folder, command.is_some(), stderr, log_failure, rescue)? {
-            Connected::Agent { socket, modes, rescued } => {
-                if let Some(told) = rescued {
-                    closed_before = false;
-                    notices = told;
-                }
+            Connected::Found(socket) => (socket, None),
+            Connected::Rescued {
+                socket,
+                modes,
+                started: by_rescue,
+            } => {
+                closed_before = false;
+                started = by_rescue;
                 (socket, modes)
             }
             Connected::Done(code) => return Ok(code),
         };
+        let notices = started
+            .as_ref()
+            .map(|agent| notices_of(agent, &conn))
+            .unwrap_or_default();
         match interactive(conn, rescued_modes, login, &notices)? {
             Interactive::Pumped(pumped) if pumped.no_answer() && command.is_none() => {
                 if closed_before {
@@ -304,12 +317,13 @@ fn try_relay_with(
 
 /// What [`connect_or_rescue`] came to.
 enum Connected {
-    /// A connection to the agent, with the console a rescue left raw. `rescued`: the connect found no
-    /// agent and the rescue made this connection, with these notices.
-    Agent {
+    /// A connection to the agent that was there.
+    Found(Socket),
+    /// The connect found no agent and the rescue made this connection: [`Rescued::Connected`].
+    Rescued {
         socket: Socket,
         modes: Option<ConsoleModes>,
-        rescued: Option<Vec<String>>,
+        started: Option<StartedAgent>,
     },
     /// There is none: what [`try_relay_with`] returns instead.
     Done(Option<i32>),
@@ -328,13 +342,7 @@ fn connect_or_rescue(
 ) -> anyhow::Result<Connected> {
     let location = folder.location();
     let connection: anyhow::Result<Socket> = match folder.connect() {
-        Ok(socket) => {
-            return Ok(Connected::Agent {
-                socket,
-                modes: None,
-                rescued: None,
-            });
-        }
+        Ok(socket) => return Ok(Connected::Found(socket)),
         Err(e) => Err(e),
     };
     let absent = Absent {
@@ -343,11 +351,7 @@ fn connect_or_rescue(
         connect: &connection,
     };
     Ok(match rescue.rescue(&absent, stderr) {
-        Rescued::Connected { socket, modes, notices } => Connected::Agent {
-            socket,
-            modes,
-            rescued: Some(notices),
-        },
+        Rescued::Connected { socket, modes, started } => Connected::Rescued { socket, modes, started },
         Rescued::Gone => Connected::Done(Some(255)),
         Rescued::Plain => {
             // The latest refusal, not the log's failure, which predates the connect's look.
