@@ -1,15 +1,6 @@
 //! Unit tests for `session_host::start`. What takes a host on a logon of its own is in `tests/interactive_logon_windows.rs`.
 use super::*;
-
-/// A host that is only a process in its job: `line`'s.
-fn stand_in_host(line: &str) -> HostProcess {
-    let nowhere = || inheritable_nul().unwrap();
-    let ends = [nowhere(), nowhere(), nowhere()];
-    let (process, thread) = crate::pipes::create_suspended(line, &ends, None, None, &[]).unwrap();
-    // SAFETY: the live handles of the process just created suspended.
-    let job = unsafe { contain_and_resume(process.0, thread.0, "stand-in host") }.unwrap();
-    HostProcess { _job: job, process }
-}
+use crate::test_support::stand_in_host;
 
 /// A session's end sends the exit code after this, so a host that does not end by itself must not hold it up. Were it
 /// waited for, this test would not return.

@@ -22,15 +22,26 @@ struct Answer {
 /// what the client was told and what the handler returned. The client closes after the reply, which
 /// is what the agent waits for.
 fn answered(tag: &str, hooks: Hooks, send: impl FnOnce(&mut ConnTx) + Send + 'static) -> (Answer, anyhow::Result<()>) {
+    let (answer, result, _log) = answered_and_logged(tag, hooks, send);
+    (answer, result)
+}
+
+/// [`answered`], with what the agent logged on the connection's thread.
+fn answered_and_logged(
+    tag: &str,
+    hooks: Hooks,
+    send: impl FnOnce(&mut ConnTx) + Send + 'static,
+) -> (Answer, anyhow::Result<()>, String) {
     let (server, client, dir) = crate::test_support::raw_socket_pair(tag);
-    let agent =
-        std::thread::spawn(move || handle_connection_in(Conn::new(server).unwrap(), hooks, &Control::standalone()));
+    let agent = std::thread::spawn(move || {
+        crate::test_support::logged(|| handle_connection_in(Conn::new(server).unwrap(), hooks, &Control::standalone()))
+    });
     let (mut rx, mut tx) = afunix::split(client).unwrap();
     send(&mut tx);
     let mut sink = TestSink::default();
     let outcome = pump_decode(&mut rx, &mut FrameReader::new(), &mut sink).expect("the reply was lost");
     drop((rx, tx));
-    let result = agent.join().unwrap();
+    let (log, result) = agent.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     (
         Answer {
@@ -40,6 +51,7 @@ fn answered(tag: &str, hooks: Hooks, send: impl FnOnce(&mut ConnTx) + Send + 'st
             stdout: String::from_utf8(sink.stdout).unwrap(),
         },
         result,
+        log,
     )
 }
 
@@ -920,6 +932,37 @@ fn a_session_whose_host_fails_runs_on_the_cut_token_after_one_warning() {
         assert_eq!(told.matches(&warning).count(), 1, "{tag}: {told}");
         assert!(told.starts_with(&warning), "{tag}: {told}");
         assert!(output.contains("served"), "{tag}: {output}");
+    }
+}
+
+/// A host that fails after it has created a command does not change the command's session, so only the log can tell.
+#[test]
+fn a_command_whose_host_failed_after_it_started_ends_as_usual_and_the_log_has_the_hosts_code() {
+    /// A command whose host is a program that has ended with `host_code`.
+    fn start(line: &str, cwd: Option<&Path>, env: &[(&str, &str)], host_code: u32) -> Result<ExecChild, StartError> {
+        let host = crate::test_support::stand_in_host(&format!("cmd.exe /c exit {host_code}"));
+        assert_eq!(crate::winutil::wait_for_exit(&host.process).unwrap(), host_code);
+        let mut child = ExecChild::spawn(line, cwd, SessionToken::Own, env)?;
+        child.host = Some(host);
+        Ok(child)
+    }
+    let starters: [(u32, ExecStarter); 2] = [
+        (0, |line, cwd, _, env| start(line, cwd, env, 0)),
+        (3, |line, cwd, _, env| start(line, cwd, env, 3)),
+    ];
+    for (code, start_exec) in starters {
+        let hooks = Hooks {
+            start_exec,
+            ..Hooks::production()
+        };
+        let line = "cmd.exe /c echo served& exit 7";
+        let (answer, result, log) =
+            answered_and_logged(&format!("lost-host-{code}"), hooks, handshake(Mode::Exec, line));
+        result.unwrap();
+        assert_eq!(answer.outcome, Outcome::Exited(7), "{code}");
+        assert_eq!(answer.stdout.trim_end(), "served", "{code}");
+        assert_eq!(log.contains("a session host ended with"), code != 0, "{code}: {log}");
+        assert_eq!(log.contains("ended with 0x3 after"), code == 3, "{code}: {log}");
     }
 }
 

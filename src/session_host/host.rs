@@ -11,21 +11,37 @@ use super::wire::{Answer, Ends, Failure, Request, Start, read_message, write_mes
 use crate::conpty::LocalPseudoconsole;
 use crate::handle_value::HandleValue;
 use crate::shell::StartError;
+use crate::shim_offer::Folder;
 use crate::winutil::{OwnedHandle, reset_inherited_start_state};
 use crate::{conpty, pipes};
 
 /// `session-host`: serve the agent that started this process, on its standard input and output, to the end of the
 /// session.
+///
+/// After its answer nothing reads what the host prints, so what fails is in its log, `session-host.log` in the user's
+/// plain folder.
 pub fn run() -> anyhow::Result<()> {
+    // Without a log the session is the same, and the agent's log has the exit code of a host that failed.
+    if let Err(e) = Folder::of_current_user()
+        .logs()
+        .and_then(|logs| crate::filelog::init_in(logs, "session-host.log"))
+    {
+        eprintln!("ssh-broker session-host: no log: {e:#}");
+    }
     let ready = reset_inherited_start_state().context("clear the inherited ignore of Ctrl+C");
     serve(ready, &mut std::io::stdin().lock(), &mut std::io::stdout().lock())
+}
+
+/// [`carry_out`] the `requests`, and log what it failed with.
+fn serve(ready: anyhow::Result<()>, requests: &mut impl Read, answers: &mut impl Write) -> anyhow::Result<()> {
+    carry_out(ready, requests, answers).inspect_err(|e| tracing::error!("the session host failed: {e:#}"))
 }
 
 /// Create the program the first of `requests` asks for, answer, and then carry out resizes until `requests` ends,
 /// which closes the pseudoconsole. A host that is not `ready`, or cannot read what it is asked, answers with the reason.
 ///
 /// The process and thread handles of an answer are never closed here: the agent takes them out of this process.
-fn serve(ready: anyhow::Result<()>, requests: &mut impl Read, answers: &mut impl Write) -> anyhow::Result<()> {
+fn carry_out(ready: anyhow::Result<()>, requests: &mut impl Read, answers: &mut impl Write) -> anyhow::Result<()> {
     let start = match ready.and_then(|()| read_start(requests)) {
         Ok(Some(start)) => start,
         Ok(None) => return Ok(()),
@@ -44,8 +60,12 @@ fn serve(ready: anyhow::Result<()>, requests: &mut impl Read, answers: &mut impl
     write_message(answers, &answer)?;
     while let Some(request) = read_message(requests)? {
         match (request, &console) {
-            // A size that could not be set leaves the terminal at the old one, as in the agent.
-            (Request::Resize { cols, rows }, Some(console)) => drop(console.resize(cols, rows)),
+            (Request::Resize { cols, rows }, Some(console)) => {
+                // The terminal stays at the old size, as in the agent.
+                if let Err(e) = console.resize(cols, rows) {
+                    tracing::warn!("could not resize the terminal to {cols}x{rows}: {e:#}");
+                }
+            }
             (request, _) => anyhow::bail!("the agent asked for what this session has not: {request:?}"),
         }
     }

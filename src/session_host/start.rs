@@ -47,8 +47,8 @@ impl HostedProgram {
 /// pseudoconsole: dropping this ends all of them, so it is held until the program's output has been read.
 pub(crate) struct HostProcess {
     /// First, so that a drop ends the host before its handle is closed.
-    _job: cosca::Job,
-    process: OwnedHandle,
+    pub(crate) job: cosca::Job,
+    pub(crate) process: OwnedHandle,
 }
 
 impl HostProcess {
@@ -56,7 +56,7 @@ impl HostProcess {
     /// did, the code it ended with otherwise. Nothing the host does can hold this up. Have the output read to its end
     /// first: the pseudoconsole ends with the host.
     pub fn end(self) -> windows::core::Result<u32> {
-        let HostProcess { _job: job, process } = self;
+        let HostProcess { job, process } = self;
         // Closing the job ends what is in it with code 0, and leaves the code of a process that has ended.
         drop(job);
         wait_for_exit(&process)
@@ -171,7 +171,7 @@ impl Host {
         // SAFETY: the live handles of the process just created suspended.
         let job = unsafe { contain_and_resume(process.0, thread.0, "session host") }?;
         Ok(Host {
-            host: HostProcess { _job: job, process },
+            host: HostProcess { job, process },
             requests: requests.into(),
             answers: answers.into(),
         })

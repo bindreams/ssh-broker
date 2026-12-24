@@ -18,6 +18,7 @@ use ssh_broker::handoff::SessionRequest;
 use ssh_broker::logon::{LogonType, log_on};
 use ssh_broker::pipes::ExecChild;
 use ssh_broker::shell::StartError;
+use ssh_broker::socket_loc::Integrity;
 use ssh_broker::winutil::{Handoff, InteractiveLogon, OwnedHandle, SessionToken, UnelevatedToken};
 use windows::Win32::System::Threading::{CREATE_NO_WINDOW, GetCurrentProcess, LOGON_WITH_PROFILE, TerminateProcess};
 
@@ -367,6 +368,9 @@ fn terminal_resize(agent: &Agent) {
     read_until(&session, &mut seen, "size 80x24.");
     let beside = agent.run(agent.on(), "cmd.exe /c echo beside", b"");
     assert_eq!(beside.out.trim_end(), "beside", "{beside:?}");
+    session
+        .resize(40000, 41)
+        .expect("ask for a resize that the host cannot make");
     session.resize(101, 41).expect("ask for a resize");
     read_until(&session, &mut seen, "size 101x41.");
     // The probe runs until its console closes, which is what closing the terminal does.
@@ -374,6 +378,20 @@ fn terminal_resize(agent: &Agent) {
     session.close_pty();
     drain::text_of(output);
     session.wait().expect("the probe ends with its console");
+    // The host's own log, in the folder of its level.
+    let profile = ssh_broker::userdir::current_profile_dir().expect("the account's profile");
+    let logs = ssh_broker::socket_loc::for_profile(&profile, Integrity::Medium)
+        .expect("the profile path is short enough")
+        .logs_dir();
+    let mut logged = String::new();
+    for file in std::fs::read_dir(&logs).unwrap_or_else(|e| panic!("{logs:?}: {e}")) {
+        let path = file.unwrap().path();
+        logged.push_str(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}")));
+    }
+    assert!(
+        logged.contains("could not resize the terminal to 40000x41"),
+        "the host did not say what failed: {logged}"
+    );
 }
 
 /// The host is ended from outside while its terminal's program runs: the program goes with its console, the output

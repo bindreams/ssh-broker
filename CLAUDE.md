@@ -36,7 +36,7 @@ Levels and `ssh-broker elevate` are described in README.md#elevated-sessions; `a
 | `agent` | the interactive-session side: accept, handshake, relay threads, teardown |
 | `conpty` | pseudoconsole host for the PTY path |
 | `pipes` | redirected-pipe child for the EXEC path |
-| `session_host` | the hidden `session-host` verb, which creates an administrator's unelevated session's program on the interactive logon and hands it to the agent, and the agent's side of that exchange |
+| `session_host` | the hidden `session-host` verb, which creates an administrator's unelevated session's program on the interactive logon and hands it to the agent, and the agent's side of that exchange; what fails in the host after its answer is in `session-host.log`, in the plain folder |
 | `handle_value` | the value of a handle that two processes tell each other, in a message or on a command line: checked, with the way from a handle and back |
 | `protocol` | frame codec, handshake, `FrameReader` |
 | `relay` | transport-agnostic pumping; `PumpError` names which side failed |

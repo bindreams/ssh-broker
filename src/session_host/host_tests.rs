@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::conpty::{create_pipe_pair, read_handle};
-use crate::test_support::{Watchdog, drain, pipe_pending, text_of};
+use crate::test_support::{Watchdog, drain, logged, pipe_pending, text_of};
 use windows::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
 use windows::Win32::System::Threading::ResumeThread;
 
@@ -20,7 +20,8 @@ const BOUND: Duration = Duration::from_secs(60);
 struct Host {
     requests: File,
     answers: File,
-    serving: JoinHandle<anyhow::Result<()>>,
+    /// What it logged, and how it ended.
+    serving: JoinHandle<(String, anyhow::Result<()>)>,
 }
 
 impl Host {
@@ -30,8 +31,9 @@ impl Host {
 
     fn started(ready: anyhow::Result<()>) -> Host {
         let ((requests_read, requests), (answers, answers_write)) = (pipe(), pipe());
-        let serving =
-            std::thread::spawn(move || serve(ready, &mut File::from(requests_read), &mut File::from(answers_write)));
+        let serving = std::thread::spawn(move || {
+            logged(|| serve(ready, &mut File::from(requests_read), &mut File::from(answers_write)))
+        });
         Host {
             requests: requests.into(),
             answers: answers.into(),
@@ -46,6 +48,11 @@ impl Host {
 
     /// Close the request pipe and return how serving ended.
     fn end(self) -> anyhow::Result<()> {
+        self.end_with_log().1
+    }
+
+    /// [`Host::end`], with what the host logged.
+    fn end_with_log(self) -> (String, anyhow::Result<()>) {
         drop(self.requests);
         self.serving.join().expect("the host panicked")
     }
@@ -334,8 +341,41 @@ fn a_second_start_and_a_resize_of_a_command_end_the_host_with_an_error() {
         write_message(&mut host.requests, &refused).unwrap();
         let answer = read_message::<Answer>(&mut host.answers).unwrap();
         assert!(answer.is_none(), "{refused:?} was answered: {answer:?}");
-        assert!(host.end().is_err(), "{refused:?} was served");
+        let (log, ended) = host.end_with_log();
+        assert!(ended.is_err(), "{refused:?} was served");
+        assert!(log.contains("what this session has not"), "{refused:?}: {log}");
     }
+}
+
+/// A size the console API cannot take costs the terminal its new size and nothing else, and the log says so.
+#[test]
+fn a_resize_that_is_refused_is_logged_and_the_next_one_is_carried_out() {
+    let mut host = Host::new();
+    let probe = crate::command_line_probe::example("size_probe");
+    let (start, _input, output) = a_terminal(&format!("\"{}\"", probe.display()));
+    let program = run_program(host.ask(start));
+    let _watchdog = Watchdog::arm("a resize after a refused one", BOUND, String::new);
+    for (cols, rows) in [(40000, 41), (101, 41)] {
+        write_message(&mut host.requests, &Request::Resize { cols, rows }).unwrap();
+    }
+    let mut shown = String::new();
+    while !shown.contains("size 101x41.") {
+        let mut chunk = [0; 4096];
+        let n = read_handle(output.raw(), &mut chunk);
+        assert!(n > 0, "the terminal ended before it had its size:\n{shown}");
+        shown.push_str(&String::from_utf8_lossy(&chunk[..n]));
+    }
+    // The probe ends with its console, whose last output has to be read.
+    let rest = drain(output.raw());
+    let (log, ended) = host.end_with_log();
+    text_of(rest);
+    exit_code(&program);
+    ended.expect("the host served to the end of the requests");
+    assert_eq!(
+        log.matches("could not resize the terminal to 40000x41: ").count(),
+        1,
+        "{log}"
+    );
 }
 
 /// An agent that ended before it asked leaves a host with nothing to do; one that was cut off while asking, or asks

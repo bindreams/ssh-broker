@@ -1347,20 +1347,23 @@ fn end_pty(
     if pump.join().is_err() {
         tracing::error!("the output pump panicked; the last of the output may be missing");
     }
-    warn_of_a_lost_host(session.end_host());
+    warn_of_a_lost_host(
+        session.end_host(),
+        "while its terminal was open, which ended the session",
+    );
     // The writer is joined and the pump is, so nothing reads or writes the handles `session` closes.
     drop(session);
     Ok(waited?)
 }
 
-/// Log how a session host ended (see [`PtySession::end_host`]) if it did not end with its session: the session then
-/// looks like one whose shell exited.
+/// Log how a session host ended (see [`PtySession::end_host`] and [`ExecChild::end_host`]) if it failed; `when` says at
+/// what point of its session. A terminal session then looks like one whose shell exited.
 #[cfg(windows)]
-fn warn_of_a_lost_host(ended: Option<windows::core::Result<u32>>) {
+fn warn_of_a_lost_host(ended: Option<windows::core::Result<u32>>, when: &str) {
     match ended {
         None | Some(Ok(0)) => {}
         Some(Ok(code)) => {
-            tracing::warn!("a session host ended with {code:#x} while its terminal was open, which ended the session")
+            tracing::warn!("a session host ended with {code:#x} {when}")
         }
         Some(Err(e)) => tracing::warn!("cannot tell how a session host ended: {e}"),
     }
@@ -1670,6 +1673,8 @@ fn handle_exec(
     // lose the EXIT frame.
     link.send_exit(code);
     link.end();
+    // After the exit code, which does not wait for the host.
+    warn_of_a_lost_host(child.end_host(), "after it had started a command");
     if let Some(hangup) = hangup {
         hangup.finish();
     }

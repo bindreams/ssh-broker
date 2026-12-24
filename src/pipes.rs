@@ -29,7 +29,7 @@ pub struct ExecChild {
     stderr_read: OwnedHandle,
     /// The session host that created the command, if one did: held until this drops, after the last of the output was
     /// read.
-    _host: Option<HostProcess>,
+    pub(crate) host: Option<HostProcess>,
 }
 
 /// Create an anonymous pipe (read, write) as owned handles.
@@ -110,9 +110,15 @@ impl ExecChild {
                 stdin_write: Some(stdin_write),
                 stdout_read,
                 stderr_read,
-                _host: host,
+                host,
             })
         }
+    }
+
+    /// End the session host and return its exit code; `None` for a command without one. Call it once the output was read
+    /// to its end. Any code but 0 is that of a host that failed after it had created the command.
+    pub fn end_host(&mut self) -> Option<windows::core::Result<u32>> {
+        self.host.take().map(HostProcess::end)
     }
 
     /// Raw stdout-read handle (`isize`) for the relay's reader thread.
