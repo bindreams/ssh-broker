@@ -346,29 +346,37 @@ enum SessionLogon {
     Refused(anyhow::Error),
 }
 
+impl SignedOn {
+    /// What the agent and its unelevated sessions run on, given the `batch` logon and what became of the `interactive`
+    /// one.
+    fn choose(batch: OwnedHandle, interactive: anyhow::Result<InteractiveToken>) -> SignedOn {
+        let handover = match interactive {
+            Ok(InteractiveToken::Whole(agent)) => {
+                tracing::info!("Windows does not split this account's logons: the agent runs on the interactive one");
+                return SignedOn {
+                    agent,
+                    sessions: SessionLogon::Agent,
+                };
+            }
+            Ok(InteractiveToken::Half(token)) => Handover::prepare(token),
+            Err(e) => Err(e),
+        };
+        let sessions = handover.map_or_else(
+            |e| {
+                tracing::warn!("no interactive logon for the unelevated sessions: {e:#}");
+                SessionLogon::Refused(e)
+            },
+            SessionLogon::HandOver,
+        );
+        SignedOn { agent: batch, sessions }
+    }
+}
+
 /// Sign `account` on as a batch job and then interactively. The batch logon comes first and is the one that must
 /// succeed, so a wrong password is one failed logon and not two.
 fn sign_on(account: &LocalAccount, password: &Password) -> Result<SignedOn, LogonFailure> {
     let batch = log_on(account, password, LogonType::Batch)?;
-    let half = match InteractiveToken::log_on(account, password) {
-        Ok(InteractiveToken::Whole(agent)) => {
-            tracing::info!("Windows does not split this account's logons: the agent runs on the interactive one");
-            return Ok(SignedOn {
-                agent,
-                sessions: SessionLogon::Agent,
-            });
-        }
-        Ok(InteractiveToken::Half(token)) => Handover::prepare(token),
-        Err(e) => Err(e),
-    };
-    let sessions = half.map_or_else(
-        |e| {
-            tracing::warn!("no interactive logon for the unelevated sessions: {e:#}");
-            SessionLogon::Refused(e)
-        },
-        SessionLogon::HandOver,
-    );
-    Ok(SignedOn { agent: batch, sessions })
+    Ok(SignedOn::choose(batch, InteractiveToken::log_on(account, password)))
 }
 
 /// Sign `account` on with `password` as `kind` says and start `exe agent --background` as that
