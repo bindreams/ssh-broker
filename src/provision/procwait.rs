@@ -31,6 +31,7 @@ use windows::Win32::System::Threading::{
 use windows::core::{HRESULT, PWSTR};
 
 use crate::acl::Sid;
+use crate::route::{SESSION_HOST_VERB, SESSION_SHELL_VERB};
 use crate::socket_loc::Integrity;
 use crate::winutil::{FileId, OwnedHandle};
 
@@ -275,24 +276,24 @@ pub enum Role {
     DesktopAgent,
     /// `agent --background`: started by the password prompt or by an auto-login task.
     BackgroundAgent,
+    /// `session-host` or `session-shell`: started by an agent for one of its sessions, and in a job that ends it with
+    /// the agent.
+    SessionProcess,
 }
 
 /// The role of the process whose command line is `command_line`. The first argument after the
 /// program decides: `agent` with `--background` among its flags is a background agent, `agent`
-/// without it a desktop agent; anything else is a shim, including no argument and `-c <text>`
-/// (sshd's form), whose text may itself contain the word `agent`.
+/// without it a desktop agent, and a verb that an agent starts for a session a session process. Anything
+/// else is a shim, including no argument and `-c <text>` (sshd's form), whose text may itself contain the
+/// word `agent`.
 pub fn role_of(command_line: &str) -> Role {
     let args = crate::cmdline::split_args(command_line);
     match args.get(1).map(String::as_str) {
         Some("agent") if args[2..].iter().any(|arg| arg == "--background") => Role::BackgroundAgent,
         Some("agent") => Role::DesktopAgent,
+        Some(SESSION_HOST_VERB | SESSION_SHELL_VERB) => Role::SessionProcess,
         _ => Role::Shim,
     }
-}
-
-/// The items of `roles` that are background agents.
-pub fn select_background_agents<P>(roles: impl Iterator<Item = (P, Role)>) -> impl Iterator<Item = P> {
-    roles.filter_map(|(item, role)| (role == Role::BackgroundAgent).then_some(item))
 }
 
 /// The command line `process` was started with. A process that is running the installed exe and
@@ -358,7 +359,23 @@ pub fn command_line_of(process: &Process) -> anyhow::Result<String> {
 /// it. Any other process whose image cannot be read (protected system processes, for one) cannot be
 /// the installed exe and is skipped.
 pub fn background_agents(image: &Path) -> anyhow::Result<Vec<Process>> {
-    scan_background_agents(
+    Ok(background_agents_among(processes_of(image)?))
+}
+
+/// The processes of sessions (`Role::SessionProcess`) that run `image` right now although no agent does, each held by a
+/// handle: what is left of the agents that ended. The rules of [`background_agents`] for a process that cannot be read,
+/// or is ending, are theirs too.
+///
+/// None while an agent runs `image` (one started by hand, which nothing here ends): they may be of its sessions, and it
+/// holds the exe whatever becomes of them.
+pub fn orphaned_session_processes(image: &Path) -> anyhow::Result<Vec<Process>> {
+    Ok(orphans_among(processes_of(image)?))
+}
+
+/// The processes running `image`, other than this one, with the role of each; `None` for one of the installed exe's
+/// name that is ending and whose role can no longer be read.
+fn processes_of(image: &Path) -> anyhow::Result<Vec<(Process, Option<Role>)>> {
+    scan_processes(
         &process_names()?,
         std::process::id(),
         super::EXE_NAME,
@@ -366,15 +383,35 @@ pub fn background_agents(image: &Path) -> anyhow::Result<Vec<Process>> {
     )
 }
 
-/// [`background_agents`] over the processes `names` lists, each opened by `open` (told what to make of
+fn background_agents_among<P>(processes: Vec<(P, Option<Role>)>) -> Vec<P> {
+    let is_one = |role| matches!(role, None | Some(Role::BackgroundAgent));
+    processes
+        .into_iter()
+        .filter_map(|(process, role)| is_one(role).then_some(process))
+        .collect()
+}
+
+fn orphans_among<P>(processes: Vec<(P, Option<Role>)>) -> Vec<P> {
+    let is_agent = |role: &Option<Role>| matches!(role, Some(Role::DesktopAgent | Role::BackgroundAgent));
+    if processes.iter().any(|(_, role)| is_agent(role)) {
+        return Vec::new();
+    }
+    let is_one = |role| matches!(role, None | Some(Role::SessionProcess));
+    processes
+        .into_iter()
+        .filter_map(|(process, role)| is_one(role).then_some(process))
+        .collect()
+}
+
+/// [`processes_of`] over the processes `names` lists, each opened by `open` (told what to make of
 /// a process that is ending), so a test can make up processes. `ours` is the installed exe's name.
-fn scan_background_agents<P: Inspect>(
+fn scan_processes<P: Inspect>(
     names: &[(u32, String)],
     own: u32,
     ours: &str,
     open: &dyn Fn(u32, IfEnding) -> anyhow::Result<Option<P>>,
-) -> anyhow::Result<Vec<P>> {
-    let mut agents = Vec::new();
+) -> anyhow::Result<Vec<(P, Option<Role>)>> {
+    let mut found = Vec::new();
     for (pid, name) in names {
         if *pid == own {
             continue;
@@ -392,22 +429,17 @@ fn scan_background_agents<P: Inspect>(
             Err(_) => continue,
         };
         match process.command_line() {
-            Ok(line) => {
-                if role_of(&line) == Role::BackgroundAgent {
-                    agents.push(process);
-                }
-            }
+            Ok(line) => found.push((process, Some(role_of(&line)))),
             Err(e) => match unreadable(&e, process.has_exited()) {
                 Unreadable::Exited => {}
-                // Its role cannot be read while it ends. By our name it may be an agent and holds the
-                // exe until it is gone, so it is taken for one, to be waited for.
-                Unreadable::Ending if ours_by_name => agents.push(process),
+                // By our name it may be what the caller looks for, and it holds the exe until it is gone.
+                Unreadable::Ending if ours_by_name => found.push((process, None)),
                 Unreadable::Ending => {}
                 Unreadable::Failed => return Err(e),
             },
         }
     }
-    Ok(agents)
+    Ok(found)
 }
 
 /// The process ids of the machine with the name of each one's image.
