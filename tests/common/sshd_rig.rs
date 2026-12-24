@@ -12,6 +12,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::Duration;
 
+use ssh_broker::offer::text;
 use ssh_broker::provision::handover::Handover;
 use ssh_broker::provision::registry::{self, SshdShell};
 use ssh_broker::socket_loc::{self, Integrity, SocketLocation};
@@ -709,10 +710,16 @@ impl<'a> Login<'a> {
 }
 
 impl SshSession {
-    /// Type the password at the prompt and wait for the shell.
-    pub fn log_in(&mut self, password: &str) {
-        self.read_until(PROMPT);
-        self.type_line(password);
+    /// Type the account's password on the password line, see a star for each character, and wait for the shell.
+    pub fn log_in(&mut self, account: &Account) {
+        let line = password_line(account);
+        self.read_until(&line);
+        self.type_line(&account.password);
+        let stars = account.password.chars().count();
+        self.read_until_shown(&format!("{stars} stars after {line:?}"), |text| {
+            text.find(&line)
+                .is_some_and(|at| text[at..].matches('*').count() >= stars)
+        });
         self.read_until(SHELL_PROMPT);
     }
 
@@ -839,10 +846,30 @@ pub fn rendered_at(stream: &[u8], rows: u16, cols: u16, scrollback: usize) -> Re
     Rendered { visible, history }
 }
 
+// The password line =====
+
+/// What a console's output has of the line the password of `account` is typed on. Without the blank at its end, which
+/// the console may send as a cursor move.
+pub fn password_line(account: &Account) -> String {
+    text::password_line(&account.name).trim_end().to_owned()
+}
+
+/// Fail unless the last password line of `account` that a console of 80x25 shows after `stream` ends in exactly
+/// `stars` stars.
+pub fn assert_stars(stream: &[u8], account: &Account, stars: usize) {
+    let shown = rendered_at(stream, 25, 80, 1000).history();
+    let line = shown
+        .lines()
+        .rfind(|row| row.starts_with(&password_line(account)))
+        .unwrap_or_else(|| panic!("no password line of {}; the console showed:\n{shown}", account.name));
+    let expected = format!("{}{}", text::password_line(&account.name), "*".repeat(stars));
+    assert_eq!(line, expected, "the console showed:\n{shown}");
+}
+
 // A client on a console of its own =====
 
 /// A client run on a pseudoconsole of the test's own, so that it sees a console it can be resized on.
-/// Read as text; the test never types, so nothing is sent to it.
+/// Read as text.
 pub struct ConsoleClient {
     console: ssh_broker::conpty::PtySession,
     output: Receiver<Vec<u8>>,
@@ -897,6 +924,12 @@ impl ConsoleClient {
 
     fn fail(&self, what: &str) -> ! {
         panic!("{what}; the console showed:\n{}\n{}", self.text(), (self.diagnostics)())
+    }
+
+    pub fn type_line(&self, line: &str) {
+        if !ssh_broker::conpty::write_all_handle(self.console.in_write_raw(), format!("{line}\r").as_bytes()) {
+            self.fail("could not type into the console");
+        }
     }
 
     pub fn resize(&self, cols: u16, rows: u16) {

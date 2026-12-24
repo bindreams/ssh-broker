@@ -17,7 +17,7 @@ use anyhow::Context;
 
 use crate::account::LocalAccount;
 use crate::offer::{AccountKind, text};
-use crate::password_entry::{Password, Step};
+use crate::password_entry::{Password, ReadOutcome};
 use crate::provision::layout::Layout;
 use crate::provision::session_task::{TaskState, requested_sddl, task_name, task_problem, task_xml};
 
@@ -338,11 +338,11 @@ impl AutoLoginEnv for WindowsEnv {
         let mut prompt = crate::console_prompt::ConsolePrompt::enter()?
             .ok_or_else(|| anyhow::anyhow!("ssh-broker: auto-login on needs a terminal to ask for the password."))?;
         prompt.write_text(&format!(
-            "ssh-broker: Enter the Windows password of {} to store it for auto-login. (ssh-broker hands it to Task \
-             Scheduler and does not keep it.) Press Ctrl+C to cancel.\r\n",
+            "ssh-broker: Enter the Windows password of {} to store it for auto-login.\r\n\
+             ssh-broker hands it to Task Scheduler and does not keep it. Press Ctrl+C to cancel.\r\n",
             account.name
         ));
-        ask_until_answered(&mut prompt)
+        ask_until_answered(&mut prompt, &text::password_line(&account.name))
     }
 
     fn batch_right(&self, account: &LocalAccount, password: &Password) -> BatchRight {
@@ -379,13 +379,13 @@ impl AutoLoginEnv for WindowsEnv {
 
 /// What the password prompt needs from the console.
 trait Prompt {
-    fn read_step(&mut self) -> Result<Step, windows::core::Error>;
+    fn read_password(&mut self, line: &str) -> Result<ReadOutcome, windows::core::Error>;
     fn write_text(&mut self, text: &str);
 }
 
 impl Prompt for crate::console_prompt::ConsolePrompt {
-    fn read_step(&mut self) -> Result<Step, windows::core::Error> {
-        crate::console_prompt::ConsolePrompt::read_step(self)
+    fn read_password(&mut self, line: &str) -> Result<ReadOutcome, windows::core::Error> {
+        crate::console_prompt::ConsolePrompt::read_password(self, line)
     }
 
     fn write_text(&mut self, text: &str) {
@@ -393,14 +393,13 @@ impl Prompt for crate::console_prompt::ConsolePrompt {
     }
 }
 
-/// Read until a password is submitted (`Some`) or the user cancels (`None`); an empty Enter asks again.
-fn ask_until_answered(prompt: &mut dyn Prompt) -> anyhow::Result<Option<Password>> {
+/// Ask with `line` until a password is submitted (`Some`) or the user cancels (`None`); an empty Enter asks again.
+fn ask_until_answered(prompt: &mut dyn Prompt, line: &str) -> anyhow::Result<Option<Password>> {
     loop {
-        match prompt.read_step() {
-            Ok(Step::Submit(password)) => return Ok(Some(password)),
-            Ok(Step::Empty) => prompt.write_text(EMPTY_PASSWORD_LINE),
-            Ok(Step::Cancel) => return Ok(None),
-            Ok(Step::Continue) => {}
+        match prompt.read_password(line) {
+            Ok(ReadOutcome::Submit(password)) => return Ok(Some(password)),
+            Ok(ReadOutcome::Empty) => prompt.write_text(EMPTY_PASSWORD_LINE),
+            Ok(ReadOutcome::Cancel) => return Ok(None),
             Err(e) => {
                 return Err(anyhow::Error::new(e).context("ssh-broker: the console input failed; nothing was changed"));
             }

@@ -7,6 +7,7 @@
 //! what it shows. Every test creates accounts and logs them on: run them in CI, never on a workstation.
 #![cfg(windows)]
 
+use ssh_broker::offer::text;
 use ssh_broker::protocol::ElevationPolicy;
 use ssh_broker::socket_loc;
 use ssh_broker::socket_loc::Integrity;
@@ -34,6 +35,8 @@ mod process_list;
 mod psreadline;
 #[path = "common/pty_client.rs"]
 mod pty_client;
+#[path = "common/sshd_rig.rs"]
+mod sshd_rig;
 #[path = "common/stand_in.rs"]
 mod stand_in;
 
@@ -46,11 +49,12 @@ use windows::Win32::System::Threading::{
 use account_fixture::Account;
 use agent_conn::AgentConn;
 use pty_client::PtyRun;
+use sshd_rig::{assert_stars, password_line};
 use stand_in::{Kit, RealAgent};
 
-/// What the prompt says first (the owner's sentence).
+/// The end of the first line the prompt says.
 const PROMPT: &str = "Enter your Windows password to start one.";
-/// The second sentence of the prompt.
+/// The end of the prompt's second line.
 const WAY_OUT: &str = "Press Ctrl+C for a plain shell.";
 /// The start of the line that states the cost of the plain shell.
 const COST: &str = "starting a plain shell, without DPAPI";
@@ -197,6 +201,7 @@ fn prompt_then_password_relays_into_a_background_session() {
     let account = Account::create("pp1", true);
     let mut run = start_run(&kit, &account);
     run.read_until(WAY_OUT);
+    run.read_until(&password_line(&account));
     log_in(&mut run, &account.password);
 
     // The user's real profile, not the default one a network logon shows.
@@ -325,14 +330,19 @@ fn new_account_without_profile_gets_a_profile_and_a_session() {
     assert!(profile.is_dir(), "{}", profile.display());
 }
 
-/// Elevated (CI only).
+/// Elevated (CI only). The password is longer than the line has room for: the stars stop one column before its end.
 #[test]
 fn wrong_password_gives_plain_shell_with_reason_and_no_second_prompt() {
     let _machine = machine::shared();
     let kit = kit("pp3");
     let account = Account::create("pp3", true);
     let mut run = start_run(&kit, &account);
-    log_in_expecting_plain(&mut run, "not-the-password");
+    log_in_expecting_plain(&mut run, &"not-the-password-".repeat(6));
+    // Up to the cost line: the shell after it may clear the screen.
+    let shown = run.text();
+    let until_the_shell = &shown[..shown.find(COST).expect("the cost line was waited for")];
+    let room = 80 - text::password_line(&account.name).len() - 1;
+    assert_stars(until_the_shell.as_bytes(), &account, room);
     run.read_until("Windows did not sign you in:");
     say(&mut run, "plain-shell-works");
     let transcript = run.text();
@@ -349,8 +359,8 @@ fn log_in_expecting_plain(run: &mut PtyRun, password: &str) {
     shell_up(run);
 }
 
-/// Elevated (CI only). The sentinel password is typed through the console; nothing the console
-/// shows, in any case or as UTF-16, contains it.
+/// Elevated (CI only). The sentinel password is typed through the console, which shows a star per character;
+/// nothing the console shows, in any case or as UTF-16, contains it.
 #[test]
 fn typed_password_is_never_echoed() {
     let _machine = machine::shared();
@@ -358,7 +368,11 @@ fn typed_password_is_never_echoed() {
     let secret = "Sentinel-7q2x!Aa";
     let account = Account::create_named(&format!("sb ec{:x}", std::process::id()), secret, true);
     let mut run = start_run(&kit, &account);
-    log_in(&mut run, secret);
+    run.read_until(PROMPT);
+    run.type_line(secret);
+    // Counted, not matched as one run: the console may repaint between two stars.
+    run.read_until_count("*", secret.len());
+    expect_session(&mut run);
     say(&mut run, "session-up");
     leave(&mut run);
 
@@ -535,7 +549,7 @@ fn password_with_non_bmp_characters_logs_on_through_the_prompt() {
 }
 
 /// Elevated (CI only). A space and non-ASCII letters in the account name, through the
-/// prompt text, the logon call, `--expect-user` and the socket path.
+/// prompt text and the command it names, the logon call, `--expect-user` and the socket path.
 #[test]
 fn account_with_space_and_non_ascii_name_gets_a_session_through_the_prompt() {
     let _machine = machine::shared();
@@ -544,6 +558,10 @@ fn account_with_space_and_non_ascii_name_gets_a_session_through_the_prompt() {
     let account = Account::create_named(&name, "Pw-Sp-Aa1!-9", true);
     let mut run = start_run(&kit, &account);
     run.read_until(&format!("ssh-broker: {name} has no Windows session on this PC."));
+    run.read_until(&format!(
+        r"C:\ProgramData\ssh-broker\ssh-broker.exe auto-login on '{name}'"
+    ));
+    run.read_until(&password_line(&account));
     run.type_line(&account.password);
     shell_up(&mut run);
     say(&mut run, "session-up");

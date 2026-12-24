@@ -122,7 +122,7 @@ impl Rig {
     /// agent's (DPAPI works), not a plain one the shim fell back to after a logon that failed.
     fn start_session(&self, login: &Login<'_>) -> SshSession {
         let mut session = login.start();
-        session.log_in(&self.account.password);
+        session.log_in(&self.account);
         session.check_relayed_shell();
         session
     }

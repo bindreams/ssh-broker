@@ -231,7 +231,7 @@ fn agent_args(rest: &[String]) -> Option<AgentArgs> {
 fn auto_login_args(rest: &[String]) -> Option<AutoLoginArgs> {
     let (toggle, account) = match rest {
         [toggle] => (toggle, None),
-        [toggle, account] if !account.starts_with('-') => (toggle, Some(account.clone())),
+        [toggle, account] => (toggle, Some(account.clone())),
         _ => return None,
     };
     let toggle = match toggle.as_str() {

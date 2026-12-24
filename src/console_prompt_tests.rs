@@ -423,3 +423,171 @@ fn a_console_that_cannot_be_read_or_written_is_not_asked() {
     );
     assert!(outcome.is_err());
 }
+
+// The password line -----
+
+const PASSWORD_LINE: &str = "Password for alice: ";
+
+/// Read a password on `queue`, on a console that answers each question for its cursor with the next of `cursors`, all
+/// of which are asked for. Returns how the read ended and what was written.
+fn read_on(
+    queue: &mut FakeQueue,
+    cursors: Vec<windows::core::Result<Cursor>>,
+) -> (windows::core::Result<ReadOutcome>, String) {
+    let mut cursors = cursors.into_iter();
+    let mut shown = String::new();
+    let outcome = read_password(
+        &mut Batch::new(),
+        queue,
+        &mut PasswordEntry::new(),
+        PASSWORD_LINE,
+        &mut |text| shown.push_str(text),
+        &mut || cursors.next().expect("the cursor was asked for more often than stated"),
+    );
+    assert_eq!(cursors.count(), 0, "a stated cursor was not asked for");
+    (outcome, shown)
+}
+
+/// The cursor after the password line, on a console `width` columns wide.
+fn after_the_line(width: i16) -> windows::core::Result<Cursor> {
+    Ok(Cursor {
+        width,
+        column: PASSWORD_LINE.len() as i16,
+    })
+}
+
+fn submitted(outcome: windows::core::Result<ReadOutcome>) -> String {
+    match outcome {
+        Ok(ReadOutcome::Submit(password)) => String::from_utf16(password.as_wide()).unwrap(),
+        other => panic!("expected a password, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_password_line_shows_stars_ends_at_enter_and_leaves_what_follows_queued() {
+    let mut queue = FakeQueue::with(typed("pw\rdir\r"));
+    let (outcome, shown) = read_on(&mut queue, vec![after_the_line(80)]);
+    assert_eq!(submitted(outcome), "pw");
+    assert_eq!(shown, format!("{PASSWORD_LINE}**\r\n"));
+    assert_eq!(queue.left(), "dir\r");
+}
+
+#[test]
+fn a_password_longer_than_the_room_shows_the_stars_that_fit() {
+    let mut queue = FakeQueue::with(typed("secret\r"));
+    let (outcome, shown) = read_on(&mut queue, vec![after_the_line(PASSWORD_LINE.len() as i16 + 5)]);
+    assert_eq!(submitted(outcome), "secret");
+    assert_eq!(shown, format!("{PASSWORD_LINE}****\r\n"));
+}
+
+/// A width that other stars fit in begins the line anew at the next character, narrower and wider alike.
+#[test]
+fn a_resize_begins_the_line_anew_with_the_stars_that_fit() {
+    let narrow = PASSWORD_LINE.len() as i16 + 3;
+    let mut records = typed("abc");
+    records.push(size_record());
+    records.extend(typed("d"));
+    records.push(size_record());
+    records.extend(typed("e\r"));
+    let mut queue = FakeQueue::with(records);
+    // The first line, then for each resize the look at the width and the new line.
+    let cursors = vec![
+        after_the_line(80),
+        after_the_line(narrow),
+        after_the_line(narrow),
+        after_the_line(100),
+        after_the_line(100),
+    ];
+    let (outcome, shown) = read_on(&mut queue, cursors);
+    assert_eq!(submitted(outcome), "abcde");
+    assert_eq!(
+        shown,
+        format!("{PASSWORD_LINE}***\r\n{PASSWORD_LINE}**\r\n{PASSWORD_LINE}*****\r\n")
+    );
+}
+
+/// The widths on the way of a dragged window edge print nothing, and neither does the last while the stars fit in it;
+/// it is the one that counts from then on.
+#[test]
+fn a_window_dragged_to_another_width_repaints_nothing_while_the_stars_fit() {
+    let mut records = typed("ab");
+    records.extend((0..30).map(|_| size_record()));
+    records.extend(typed("cde\r"));
+    let mut queue = FakeQueue::with(records);
+    let last = PASSWORD_LINE.len() as i16 + 5;
+    let (outcome, shown) = read_on(&mut queue, vec![after_the_line(80), after_the_line(last)]);
+    assert_eq!(submitted(outcome), "abcde");
+    assert_eq!(shown, format!("{PASSWORD_LINE}****\r\n"), "four fit in the last width");
+}
+
+/// A console reflows a wrapped line under a new width, so the stars after it move to another column.
+#[test]
+fn a_resize_begins_a_line_that_had_wrapped_anew_also_when_the_stars_fit() {
+    let mut records = typed("ab");
+    records.push(size_record());
+    records.extend(typed("c\r"));
+    let mut queue = FakeQueue::with(records);
+    let wrapped = Ok(Cursor { width: 15, column: 5 });
+    let cursors = vec![wrapped, after_the_line(30), after_the_line(30)];
+    let (outcome, shown) = read_on(&mut queue, cursors);
+    assert_eq!(submitted(outcome), "abc");
+    assert_eq!(shown, format!("{PASSWORD_LINE}**\r\n{PASSWORD_LINE}***\r\n"));
+}
+
+/// The character erased after a resize was still on the line, so it counts for whether the line fits.
+#[test]
+fn a_star_that_no_longer_fits_and_is_erased_begins_the_line_anew() {
+    let narrow = PASSWORD_LINE.len() as i16 + 3;
+    let mut records = typed("abc");
+    records.push(size_record());
+    records.push(key(0x08, 0x08));
+    records.extend(typed("\r"));
+    let mut queue = FakeQueue::with(records);
+    let cursors = vec![after_the_line(80), after_the_line(narrow), after_the_line(narrow)];
+    let (outcome, shown) = read_on(&mut queue, cursors);
+    assert_eq!(submitted(outcome), "ab");
+    assert_eq!(shown, format!("{PASSWORD_LINE}***\r\n{PASSWORD_LINE}**\r\n"));
+}
+
+#[test]
+fn a_size_record_that_leaves_the_width_as_it_was_repaints_nothing() {
+    let mut records = typed("ab");
+    records.push(size_record());
+    records.extend(typed("c\r"));
+    let mut queue = FakeQueue::with(records);
+    let (outcome, shown) = read_on(&mut queue, vec![after_the_line(80), after_the_line(80)]);
+    assert_eq!(submitted(outcome), "abc");
+    assert_eq!(shown, format!("{PASSWORD_LINE}***\r\n"));
+}
+
+/// The person is told why no stars show, on the console and before the line they type on, once: a size record while the
+/// width is still unknown says nothing new. The password is read all the same.
+#[test]
+fn a_console_that_does_not_say_its_width_is_named_and_the_password_is_read() {
+    let mut records = typed("p");
+    records.push(size_record());
+    records.extend(typed("w\r"));
+    let mut queue = FakeQueue::with(records);
+    let failure = fake_queue::failure;
+    let (outcome, shown) = read_on(&mut queue, vec![Err(failure()), Err(failure())]);
+    assert_eq!(submitted(outcome), "pw");
+    assert_eq!(
+        shown,
+        format!(
+            "{PASSWORD_LINE}\r\nssh-broker: the characters you type will not show as stars: {}\r\n{PASSWORD_LINE}\r\n",
+            failure()
+        )
+    );
+}
+
+/// What is printed after a console input that failed does not land on the password line.
+#[test]
+fn a_failed_read_ends_the_password_line() {
+    let mut queue = FakeQueue {
+        fail_read: true,
+        ..FakeQueue::default()
+    };
+    let (outcome, shown) = read_on(&mut queue, vec![after_the_line(80)]);
+    assert!(outcome.is_err());
+    assert_eq!(shown, format!("{PASSWORD_LINE}\r\n"));
+}

@@ -150,7 +150,7 @@ fn logout_ends_the_session_from_the_default_session(account: &Account, kit: &Kit
     set_default_shell_under(OPENSSH_KEY, &kit.exe.to_string_lossy(), &no_shell_to_carry())
         .expect("set the shim as DefaultShell");
     let mut first = login.start();
-    first.log_in(&account.password);
+    first.log_in(account);
 
     let agents =
         procwait::user_agents(&prompt_agent_exe(), &account.sid, level).expect("list the agents of the account");
