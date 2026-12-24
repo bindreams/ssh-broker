@@ -713,7 +713,7 @@ fn every_line_that_was_on_stderr_is_still_said_there() {
         [
             err("could not tell whether session 3 has a user, so no agent was started there: access denied"),
             err(
-                "no agent was started in session 2: its old agent (process 5, 6) was stopped but has not been seen to \
+                "no agent was started in session 2: what is left of its old agent (process 5, 6) was stopped but has not been seen to \
                  exit; run install again once it has exited"
             ),
             out(STARTING),

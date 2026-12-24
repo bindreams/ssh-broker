@@ -797,9 +797,10 @@ pub struct Survivor {
     pub unconfirmed: Option<String>,
 }
 
-/// Agent processes still alive when the bound ran out, or that could not be confirmed gone. The
-/// old agent of each holds its session's slot, so an agent started in that session meanwhile would
-/// find the slot taken, exit, and leave the session with none once the old one dies.
+/// Processes of agents, or of their sessions, still alive when the bound ran out, or that could not be confirmed gone.
+/// Each is taken for an old agent that holds its session's slot (one that is ending may not say what it is), so an
+/// agent started in that session meanwhile would find the slot taken, exit, and leave the session with none once the
+/// old one dies.
 #[derive(Debug)]
 pub struct StillRunning {
     pub survivors: Vec<Survivor>,
@@ -852,12 +853,6 @@ impl std::error::Error for StillRunning {}
 /// is not confirmed, and is carried the same way, with the error.
 pub fn wait_all_exited(processes: &[Process], bound: Duration) -> anyhow::Result<()> {
     wait_all_exited_by(processes, bound, &wait_on)
-}
-
-/// [`wait_all_exited`] for the processes of ended agents' sessions. The error is not [`StillRunning`], whose survivors
-/// are agents: these hold no session's slot, so an agent may start beside them.
-pub fn wait_session_processes_exited(processes: &[Process], bound: Duration) -> anyhow::Result<()> {
-    wait_all_exited(processes, bound).map_err(|e| anyhow::anyhow!("{e:#}"))
 }
 
 /// Wait up to `millis` for `process` to exit: `true` if it did, `false` if the time ran out. What the expiry

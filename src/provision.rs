@@ -422,7 +422,7 @@ mod imp {
         flow::end_until_none(
             || procwait::orphaned_session_processes(image),
             |process| process.terminate(),
-            |processes| procwait::wait_session_processes_exited(&processes, procwait::EXIT_BOUND),
+            |processes| procwait::wait_all_exited(&processes, procwait::EXIT_BOUND),
         )
         .context("end the processes of the stopped agents' sessions")
     }

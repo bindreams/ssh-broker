@@ -354,22 +354,6 @@ fn a_wait_that_fails_leaves_the_process_a_survivor_with_the_error_and_the_rest_a
 }
 
 #[test]
-fn a_session_process_that_outlives_the_bound_is_named_and_is_no_surviving_agent() {
-    let mut stays = child_until_stdin_closes();
-    let process = open_if_image(stays.id(), &cmd_exe()).unwrap().unwrap();
-
-    let err = wait_session_processes_exited(std::slice::from_ref(&process), Duration::from_millis(50)).unwrap_err();
-    let text = format!("{err:#}");
-    assert!(text.contains(&stays.id().to_string()), "names the process: {text}");
-    // `install` starts no agent in the session of a survivor.
-    assert!(err.downcast_ref::<StillRunning>().is_none(), "{text}");
-
-    drop(stays.stdin.take());
-    wait_session_processes_exited(std::slice::from_ref(&process), Duration::from_secs(60)).unwrap();
-    stays.wait().unwrap();
-}
-
-#[test]
 fn processes_that_outlive_the_bound_are_all_named_with_their_sessions() {
     let mut exits = child_until_stdin_closes();
     let mut stays_a = child_until_stdin_closes();
