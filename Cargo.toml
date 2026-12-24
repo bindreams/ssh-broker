@@ -2,6 +2,7 @@
 name = "ssh-broker"
 version = "0.2.1"
 edition = "2024"
+publish = false
 
 # Cross-platform dependencies (compile + unit-test on the macOS host).
 # Versions are pinned and cited per project rule; exact resolved versions live in

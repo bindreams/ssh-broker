@@ -1,6 +1,6 @@
 name: Release Asset
 
-# Builds the Windows release assets, one exe per target triple in `.github/scripts/asset-name.sh`, attests them, and
+# Builds the release assets `.github/scripts/asset-name.sh` names, attests them, and
 # runs each on a runner of its architecture. Called by draft-release.yaml; also runs on pull requests that touch what makes the assets, so the packaging is
 # exercised before any release.
 on:
@@ -19,6 +19,8 @@ on:
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
+      - about.toml
+      - about.hbs
 
 env:
   CARGO_TERM_COLOR: always
@@ -107,13 +109,29 @@ jobs:
           bash .github/scripts/sums-lines.sh dist "${exes[@]}" >"dist/${sums}"
           cat "dist/${sums}"
 
+      - name: Install cargo-about
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-about@0.9.3
+
+      - name: Write the page of third-party licenses
+        id: licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+          page="$(bash .github/scripts/asset-name.sh --licenses)"
+          bash .github/scripts/third-party-licenses.sh >"dist/${page}"
+          echo "page=${page}" >>"$GITHUB_OUTPUT"
+
       # A pull request from a fork gets a read-only token with no OIDC, so it cannot attest. It
       # still builds, runs the import gate and stages; only the attestation is skipped.
       - name: Attest build provenance
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
-          subject-path: dist/ssh-broker-*.exe
+          subject-path: |
+            dist/ssh-broker-*.exe
+            dist/${{ steps.licenses.outputs.page }}
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

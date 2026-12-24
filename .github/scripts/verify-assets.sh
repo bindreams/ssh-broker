@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Verify a directory of release assets as a consumer holds them: exactly the files `asset-name.sh --assets` names,
-# a sums file of the executables' own hashes, and each executable attested by release-asset.yaml of this repository
-# from commit DIGEST (and ref SOURCE_REF, when given).
+# a sums file of the executables' own hashes, and each executable and the page of the licenses
+# attested by release-asset.yaml of this repository from commit DIGEST (and ref SOURCE_REF, when given).
 #
 #   verify-assets.sh DIR DIGEST [SOURCE_REF]
 #   verify-assets.sh DIR --unattested     no attestations to check: a pull request from a fork cannot attest
@@ -40,8 +40,9 @@ ref_args=()
 if [[ -n "$source_ref" ]]; then
     ref_args=(--source-ref "$source_ref")
 fi
-for exe in "${exes[@]}"; do
-    gh attestation verify "${dir}/${exe}" \
+licenses="$(bash "$scripts/asset-name.sh" --licenses)"
+for asset in "${exes[@]}" "$licenses"; do
+    gh attestation verify "${dir}/${asset}" \
         -R "$repo" \
         --signer-workflow "${repo}/.github/workflows/release-asset.yaml" \
         --source-digest "$digest" \
