@@ -46,14 +46,14 @@ impl BackgroundAgent {
     /// Start it from `kit`'s copy of the real exe and wait until it is listening. Panics with what
     /// the agent left (exit code, `agent.log`) if it ends first.
     pub fn start(kit: &Kit, account: &Account) -> BackgroundAgent {
-        BackgroundAgent::start_by(kit, account, logon::LogonKind::Interactive)
-    }
-
-    /// [`BackgroundAgent::start`] with the logon `kind`, which for an administrator is `Batch`.
-    pub fn start_by(kit: &Kit, account: &Account, kind: logon::LogonKind) -> BackgroundAgent {
         let password = crate::password::password(&account.password);
-        let started = logon::start_background_agent(&local_account(account), &password, &kit.exe, kind)
-            .unwrap_or_else(|e| panic!("the logon for {} failed: {e:?}", account.name));
+        let started = logon::start_background_agent(
+            &local_account(account),
+            &password,
+            &kit.exe,
+            logon::LogonKind::Interactive,
+        )
+        .unwrap_or_else(|e| panic!("the logon for {} failed: {e:?}", account.name));
         let location = account.socket_location();
         let agent = BackgroundAgent {
             process: started.process,

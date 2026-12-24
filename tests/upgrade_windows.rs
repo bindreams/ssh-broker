@@ -13,12 +13,12 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use ssh_broker::autologin::{self, PasswordSource, WindowsEnv};
-use ssh_broker::logon::LogonKind;
 use ssh_broker::provision::session_task::{task_name, task_problem};
 use ssh_broker::provision::{self, taskscheduler};
-use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{
-    CREATE_PROCESS_LOGON_FLAGS, GetExitCodeProcess, GetProcessId, TerminateProcess, WaitForSingleObject,
+    CREATE_PROCESS_LOGON_FLAGS, GetExitCodeProcess, GetProcessId, LOGON_WITH_PROFILE, TerminateProcess,
+    WaitForSingleObject,
 };
 
 #[path = "common/account.rs"]
@@ -43,6 +43,8 @@ mod password;
 mod process_list;
 #[path = "common/psreadline.rs"]
 mod psreadline;
+#[path = "common/pty_client.rs"]
+mod pty_client;
 #[path = "common/session_end.rs"]
 mod session_end;
 #[path = "common/sshd_rig.rs"]
@@ -51,8 +53,9 @@ mod sshd_rig;
 mod stand_in;
 
 use account_fixture::{Account, ServiceLogon};
-use agent_conn::{AgentConn, BackgroundAgent, local_account};
+use agent_conn::{BackgroundAgent, local_account};
 use install::{Install, OPENSSH_KEY, reg};
+use pty_client::PtyRun;
 use sshd_rig::{ConsoleClient, assert_stars, password_line};
 use stand_in::Kit;
 
@@ -337,39 +340,37 @@ fn install_upgrade_with_an_administrators_session_open_succeeds_after_its_host_i
     let scene = scene();
     let account = Account::create("up4", true);
     account.make_administrator();
-    let mut installed_kit = Kit::copy_of_broker("up4");
-    installed_kit.exe = scene.installed.clone();
-    let agent = BackgroundAgent::start_by(&installed_kit, &account, LogonKind::Batch);
-    let mut session = AgentConn::connect(&agent.location, &account.sid);
-    session.start_pty("cmd.exe");
-    session.type_line("echo shell-is-^up");
-    session.read_until_pty_shows("shell-is-up");
-    // SAFETY: a valid process handle.
-    let agent_pid = unsafe { GetProcessId(agent.process.0) };
-    let found = process_list::descendants(agent.process.0, agent_pid);
-    assert!(found.unopened.is_empty(), "{:?}", found.unopened);
-    let hosts: Vec<_> = found
-        .members
-        .iter()
+    // The shim is a copy; the agent it starts runs the installed exe.
+    let kit = Kit::broker_with_helper("up4");
+    let location = account.try_socket_location();
+    let mut run = PtyRun::start(&kit, &account, &kit.exe, LOGON_WITH_PROFILE, &[])
+        .with_context(move || location.as_ref().map(stand_in::read_logs).unwrap_or_default());
+    run.read_until("Enter your Windows password to start one.");
+    run.type_line(&account.password);
+    run.type_line("whoami");
+    run.read_until(&format!("\\{}", account.name));
+    let brokers: Vec<_> = run
+        .descendants()
+        .into_iter()
         .filter(|member| member.exe.eq_ignore_ascii_case("ssh-broker.exe"))
         .collect();
-    assert_eq!(
-        hosts.len(),
-        1,
-        "the open session has one host:\n{}",
-        stand_in::read_logs(&agent.location)
-    );
+    let agent = |pid| brokers.iter().any(|member| member.pid == pid);
+    let hosts: Vec<_> = brokers.iter().filter(|member| agent(member.parent)).collect();
+    assert!(!hosts.is_empty(), "the open session has no host:\n{}", run.text());
 
     let output = run_install(scene.broker);
-    // SAFETY: a valid process handle.
-    let host_state = unsafe { WaitForSingleObject(hosts[0].handle(), 0) }; // sleep-ok: zero-timeout state check of a process handle, not a wait
+    let left: Vec<u32> = hosts
+        .iter()
+        .filter(|host| !process_list::has_exited(host.handle()))
+        .map(|host| host.pid)
+        .collect();
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(output.status.success(), "the upgrade failed:\n{text}");
-    assert_eq!(host_state, WAIT_OBJECT_0, "the host outlived the upgrade:\n{text}");
+    assert_eq!(left, [0; 0], "these outlived the upgrade:\n{text}");
     assert_eq!(
         std::fs::read(&scene.installed).unwrap(),
         std::fs::read(scene.broker).unwrap(),
