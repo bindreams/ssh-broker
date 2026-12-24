@@ -19,7 +19,7 @@ use crate::shell::StartError;
 use anyhow::Context;
 use std::ffi::OsString;
 use std::mem::offset_of;
-use windows::Win32::Foundation::{CloseHandle, ERROR_BAD_LENGTH, ERROR_INSUFFICIENT_BUFFER, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_BAD_LENGTH, ERROR_INSUFFICIENT_BUFFER, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Security::{
     GetTokenInformation, PSID, SID, SID_AND_ATTRIBUTES, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TokenGroups,
 };
@@ -472,7 +472,9 @@ pub(crate) fn wait_for_exit(process: &OwnedHandle) -> windows::core::Result<u32>
     let mut code = 0u32;
     // SAFETY: an open process handle and a valid out-pointer.
     unsafe {
-        WaitForSingleObject(process.0, INFINITE);
+        if WaitForSingleObject(process.0, INFINITE) != WAIT_OBJECT_0 {
+            return Err(windows::core::Error::from_thread());
+        }
         GetExitCodeProcess(process.0, &mut code)?;
     }
     Ok(code)

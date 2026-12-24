@@ -985,3 +985,14 @@ fn a_child_whose_stdout_and_stderr_are_one_handle_starts() {
     starts(ChildConsole::NoWindow, [null, h, h], &[h, h]).expect("one handle for stdout and stderr");
     starts(ChildConsole::Parent, [null, h, h], &[h, h]).expect("the same on the parent's console");
 }
+
+/// A running process whose exit cannot be waited for has no exit code yet: Windows would give 259 for one.
+#[test]
+fn a_wait_for_an_exit_that_is_refused_is_an_error_and_not_the_code_of_a_running_process() {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: a plain open by id, without the right to wait; the handle is closed by `OwnedHandle`.
+    let this_process =
+        OwnedHandle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, std::process::id()) }.unwrap());
+    let error = wait_for_exit(&this_process).unwrap_err();
+    assert_eq!(win32_code(error.code()), Some(ERROR_ACCESS_DENIED.0));
+}
