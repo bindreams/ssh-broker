@@ -9,6 +9,7 @@ if [[ ! -f "$std_page" ]]; then
     exit 1
 fi
 
+commit="$(git rev-parse HEAD)"
 crates="$(cargo about generate --locked --fail about.hbs)"
 # For a crate whose license file it does not find, `cargo about` prints the license's template and says nothing.
 if grep -qiE '&lt;(owner|copyright holders?)&gt;' <<<"$crates"; then
@@ -18,4 +19,4 @@ fi
 printf '%s\n' "$crates"
 sed '1,/<body>/d' "$std_page"
 # Every build's page is its own, so that verifying its attestation does not look through those of all earlier builds.
-printf '\n<!-- ssh-broker commit %s -->\n' "$(git rev-parse HEAD)"
+printf '\n<!-- ssh-broker commit %s -->\n' "$commit"
