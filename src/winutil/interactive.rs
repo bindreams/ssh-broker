@@ -70,8 +70,9 @@ pub enum Unelevated {
 }
 
 impl Unelevated {
-    /// What a login that `asked` for a level (`None`: set nothing) runs its session with in an agent that has the
-    /// interactive logon `logon`, if any: the agent's maker of [`crate::account::step_down`].
+    /// What a login that `asked` for a level (`None`: set nothing) runs its session with:
+    /// [`crate::account::step_down`], on the interactive logon `logon` if the agent has one, else on a token cut from
+    /// its own.
     pub fn for_policy(
         asked: Option<ElevationPolicy>,
         logon: Option<&Arc<InteractiveLogon>>,

@@ -78,8 +78,7 @@ pub enum LogonKind {
 pub struct StartedAgent {
     pub process: OwnedHandle,
     pub survival: Survival,
-    /// Why the agent of a [`LogonKind::Batch`] has no interactive logon for its unelevated sessions, for the
-    /// user, when it has none.
+    /// Why the agent of a [`LogonKind::Batch`] has no interactive logon for its unelevated sessions, for the user.
     pub no_interactive_logon: Option<String>,
 }
 

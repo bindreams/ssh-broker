@@ -149,8 +149,8 @@ marker) name it by path, and the by-path contract rests on the hold above: the a
 `SocketDir` for its whole run, so while any of these runs nobody can rename, replace or remove the
 folder, or `Local` or `AppData` above it, and the path names the folder held. That matters most for an
 elevated agent, whose writes a redirection would otherwise pay. An administrator's agent is elevated,
-started by the logon task (`HighestAvailable`), by the password prompt (a batch logon, pinned by
-`an_administrators_shim_sees_the_elevated_agent_it_starts`, or the interactive one where Windows does not split it) or by the `auto-login` task, and it refuses
+started by the logon task (`HighestAvailable`), by the password prompt (a batch logon, or the interactive one where
+Windows does not split it; pinned by `an_administrators_shim_sees_the_elevated_agent_it_starts`) or by the `auto-login` task, and it refuses
 to run with a filtered token (exit code 68). Inside its folder the label keeps a process of the account
 below High from creating or changing anything; the hold keeps it from moving the folder itself.
 The elevated shim looks at `agent.lock` through the
