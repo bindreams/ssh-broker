@@ -7,6 +7,7 @@ use std::path::Path;
 use super::start;
 use crate::cmdline::split_args;
 use crate::conpty::Program;
+use crate::handle_value::HandleValue;
 use crate::handoff::SessionRequest;
 use crate::route::{Route, route};
 use crate::shell::StartError;
@@ -15,7 +16,7 @@ use crate::winutil::OwnedHandle;
 const EXE: &str = r"C:\Program Files\ssh-broker\ssh-broker.exe";
 
 /// The handle and the line maker of the verb's program.
-fn parts(program: Program<'_>) -> (&OwnedHandle, &dyn Fn(usize) -> String) {
+fn parts(program: Program<'_>) -> (&OwnedHandle, &dyn Fn(HandleValue) -> String) {
     match program {
         Program::WithHandle { handle, line } => (handle, line),
         Program::Line(line) => panic!("the verb was given no handle: {line}"),
@@ -28,7 +29,7 @@ fn given(request: &SessionRequest) -> (Route, SessionRequest) {
     start(Path::new(EXE), request, |program| {
         let (read, line_for) = parts(program);
         // A parent in which the handle has another value, as a session host's.
-        let verb_line = line_for(4711);
+        let verb_line = line_for(HandleValue::try_from(4711).unwrap());
         let args = split_args(&verb_line);
         assert_eq!(args[0], EXE, "{verb_line}");
         let routed = route(&args[1..], &verb_line);
@@ -66,7 +67,11 @@ fn the_verb_names_its_parents_value_of_the_handle_and_reads_the_session_from_it(
         let Route::SessionShell { handle, login } = routed else {
             panic!("{routed:?}")
         };
-        assert_eq!(handle, 4711, "the line names another value than its parent has");
+        assert_eq!(
+            u32::from(handle),
+            4711,
+            "the line names another value than its parent has"
+        );
         assert_eq!(login, command.is_none());
         assert_eq!(got, request);
     }

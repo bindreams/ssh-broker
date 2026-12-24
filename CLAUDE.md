@@ -37,7 +37,7 @@ Levels and `ssh-broker elevate` are described in README.md#elevated-sessions; `a
 | `conpty` | pseudoconsole host for the PTY path |
 | `pipes` | redirected-pipe child for the EXEC path |
 | `session_host` | the hidden `session-host` verb, which creates an administrator's unelevated session's program on the interactive logon and hands it to the agent, and the agent's side of that exchange |
-| `handle_value` | the value of a handle that two processes tell each other: checked, with the way from a handle and back |
+| `handle_value` | the value of a handle that two processes tell each other, in a message or on a command line: checked, with the way from a handle and back |
 | `protocol` | frame codec, handshake, `FrameReader` |
 | `relay` | transport-agnostic pumping; `PumpError` names which side failed |
 | `winutil` | Windows RAII (`OwnedHandle`, `AttrList`), job containment, cosca→Win32 errors, the process token and its checked information (`own_token`, `token_information`); the unelevated token cut from this process's (`winutil/unelevated`) and the interactive logon (`winutil/interactive`), either of which is an `Unelevated` |

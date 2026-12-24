@@ -4,6 +4,7 @@ use std::path::Path;
 
 use crate::cmdline::join_args;
 use crate::conpty::Program;
+use crate::handle_value::HandleValue;
 use crate::handoff::SessionRequest;
 use crate::shell::StartError;
 use crate::winutil::Handoff;
@@ -26,7 +27,7 @@ pub(super) fn start<T>(
         .map_err(|_| StartError::Other(anyhow::anyhow!("the verb's hand-off is larger than 4 GiB")))?;
     let pipe = Handoff::new(capacity)?;
     let exe = exe.to_string_lossy();
-    let verb_line = |handle: usize| {
+    let verb_line = |handle: HandleValue| {
         let value = handle.to_string();
         let mut args: Vec<&str> = vec![&exe, crate::route::SESSION_SHELL_VERB];
         if request.command.is_none() {

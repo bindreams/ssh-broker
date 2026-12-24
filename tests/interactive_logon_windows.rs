@@ -13,6 +13,7 @@ use std::thread::JoinHandle;
 use ssh_broker::account::{AccountKind, Elevation, LocalAccount, elevation};
 use ssh_broker::cmdline::join_args;
 use ssh_broker::conpty::{Program, PtySession, read_handle, write_all_handle};
+use ssh_broker::handle_value::HandleValue;
 use ssh_broker::handoff::SessionRequest;
 use ssh_broker::logon::{LogonType, log_on};
 use ssh_broker::pipes::ExecChild;
@@ -445,7 +446,7 @@ fn hand_off(agent: &Agent) {
     std::fs::write(xdg.join("ssh-broker").join("config.yaml"), "shell: cmd.exe\n").unwrap();
     let pipe = Handoff::new(message.len() as u32).unwrap();
     let broker = agent.dir.join(BROKER);
-    let line = |handle: usize| join_args(&[&broker.to_string_lossy(), "session-shell", &handle.to_string()]);
+    let line = |handle: HandleValue| join_args(&[&broker.to_string_lossy(), "session-shell", &handle.to_string()]);
     let verb = Program::WithHandle {
         handle: pipe.read(),
         line: &line,

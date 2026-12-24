@@ -8,6 +8,7 @@
 //! the shim.
 
 use crate::cmdline::{self, RawExec};
+use crate::handle_value::HandleValue;
 use crate::provision::sshd_task::step_file::Generation;
 
 /// The hidden verb of the task `install` hands the sshd step to. The route, the task's `<Arguments>`
@@ -62,7 +63,7 @@ pub enum Route {
     /// the notices on its console, runs the session there and exits with its code. `login`: the session has no
     /// command, for a verb that cannot read the pipe.
     SessionShell {
-        handle: usize,
+        handle: HandleValue,
         login: bool,
     },
     /// Hidden: the agent's helper on the interactive logon, which creates a session's program there (see
@@ -183,21 +184,18 @@ fn probe_link(rest: &[String]) -> Option<ProbeLink> {
 }
 
 /// `[--login] <handle>`: the value of the inherited pipe handle, and whether the session is a login.
-fn session_shell_args(rest: &[String]) -> Option<(usize, bool)> {
+fn session_shell_args(rest: &[String]) -> Option<(HandleValue, bool)> {
     let (login, handle) = match rest {
         [handle] => (false, handle),
         [flag, handle] if flag == "--login" => (true, handle),
         _ => return None,
     };
-    // Digits only (`parse` also takes a leading `+`), and not zero: a NULL handle is never valid.
+    // Digits only: `parse` also takes a leading `+`.
     if !handle.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    handle
-        .parse()
-        .ok()
-        .filter(|&handle| handle != 0)
-        .map(|handle| (handle, login))
+    let handle = HandleValue::try_from(handle.parse::<u32>().ok()?).ok()?;
+    Some((handle, login))
 }
 
 /// What follows `elevate`: `--terminal` counts only as the first argument, and a command must follow it. argv

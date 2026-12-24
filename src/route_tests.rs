@@ -401,18 +401,19 @@ fn doctor_probe_takes_the_directory_to_make_a_junction_in_or_to_follow() {
 /// error, never the shim.
 #[test]
 fn session_shell_takes_the_value_of_its_handle() {
+    use crate::handle_value::HandleValue;
     let args = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
     assert_eq!(
         route(&args(&["session-shell", "1234"]), "ignored"),
         Route::SessionShell {
-            handle: 1234,
+            handle: HandleValue::try_from(1234).unwrap(),
             login: false
         }
     );
     assert_eq!(
         route(&args(&["session-shell", "--login", "88"]), "ignored"),
         Route::SessionShell {
-            handle: 88,
+            handle: HandleValue::try_from(88).unwrap(),
             login: true
         }
     );
@@ -421,13 +422,16 @@ fn session_shell_takes_the_value_of_its_handle() {
         vec!["session-shell", "a notice", "cmd.exe"],
         vec!["session-shell", "C:/a b/file"],
         vec!["session-shell", "-1"],
-        // A NULL handle is never valid; a sign is not part of a handle's value; a value that does not
-        // fit is not one.
+        // What no handle has, and a sign, which is not part of a value.
         vec!["session-shell", "0"],
         vec!["session-shell", "00"],
         vec!["session-shell", "+5"],
         vec!["session-shell", "-0"],
         vec!["session-shell", "18446744073709551616"],
+        // The pseudo-handles are negative: they name whatever process asks.
+        vec!["session-shell", "18446744073709551615"],
+        vec!["session-shell", "4294967295"],
+        vec!["session-shell", "2147483648"],
         vec!["session-shell", "99999999999999999999999999"],
         vec!["session-shell", "--login", "0"],
         vec!["session-shell", "--login", "+5"],

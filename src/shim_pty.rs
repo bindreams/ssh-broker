@@ -19,6 +19,7 @@
 use crate::cmdline::{Encoding, Login, RawExec, resolve_exec};
 use crate::console_modes::ConsoleModes;
 use crate::console_prompt::{ConsoleInput, InputQueue, ask_consent, write_console};
+use crate::handle_value::HandleValue;
 use crate::handoff::SessionRequest;
 use crate::offer::text;
 use crate::protocol::{
@@ -637,7 +638,7 @@ extern "system" fn ctrl_handler(event: u32) -> windows::core::BOOL {
 ///
 /// When the pipe cannot be read, the error is printed on the console. A login (`login`) still gets its shell, because
 /// a broken hand-off must not become a lockout; a command exits 255.
-pub fn session_shell(handle: usize, login: bool) -> i32 {
+pub fn session_shell(handle: HandleValue, login: bool) -> i32 {
     // First, so that no Ctrl+C ends this process, and with it the session's job, while the hand-off
     // is read.
     ignore_ctrl_c();
@@ -671,13 +672,13 @@ pub fn session_shell(handle: usize, login: bool) -> i32 {
 
 /// What the agent wrote into the pipe `handle`, read to its end. The handle is closed, so the shell started next does
 /// not inherit it.
-fn read_handoff(handle: usize) -> anyhow::Result<SessionRequest> {
+fn read_handoff(handle: HandleValue) -> anyhow::Result<SessionRequest> {
     use anyhow::Context;
     use std::io::Read;
-    use std::os::windows::io::{FromRawHandle, RawHandle};
+    use std::os::windows::io::FromRawHandle;
     // SAFETY: the agent started this process with exactly this handle inherited and named it; nothing
     // else here owns it.
-    let mut pipe = unsafe { std::fs::File::from_raw_handle(handle as RawHandle) };
+    let mut pipe = unsafe { std::fs::File::from_raw_handle(handle.to_handle().0) };
     let mut bytes = Vec::new();
     pipe.read_to_end(&mut bytes).context("read the pipe")?;
     drop(pipe);

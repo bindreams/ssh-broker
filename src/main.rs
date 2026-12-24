@@ -3,6 +3,7 @@
 //! Everything of substance lives in the library crate; this binary only decides which
 //! entry point argv selects. See `lib.rs` for the architecture.
 
+use ssh_broker::handle_value::HandleValue;
 use ssh_broker::route::Verb;
 use ssh_broker::{Route, agent, cmdline, provision, route, shim};
 
@@ -58,12 +59,12 @@ fn usage(verb: Verb) -> &'static str {
 
 /// `session-shell`: exit with the code of `shim_pty::session_shell`.
 #[cfg(windows)]
-fn session_shell_command(handle: usize, login: bool) -> anyhow::Result<()> {
+fn session_shell_command(handle: HandleValue, login: bool) -> anyhow::Result<()> {
     std::process::exit(ssh_broker::shim_pty::session_shell(handle, login))
 }
 
 #[cfg(not(windows))]
-fn session_shell_command(_handle: usize, _login: bool) -> anyhow::Result<()> {
+fn session_shell_command(_handle: HandleValue, _login: bool) -> anyhow::Result<()> {
     anyhow::bail!("session-shell runs a session for the agent and runs only on Windows")
 }
 

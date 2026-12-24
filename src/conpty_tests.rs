@@ -185,7 +185,9 @@ fn a_child_reads_the_handed_pipe_and_inherits_no_other_handle_of_its_parent() {
     let other = crate::winutil::Handoff::new(0).unwrap();
     let probe = crate::command_line_probe::example("handle_probe");
     let other_value = (other.read().0.0 as usize).to_string();
-    let line = |handle: usize| crate::cmdline::join_args(&[probe.to_str().unwrap(), &handle.to_string(), &other_value]);
+    let line = |handle: crate::handle_value::HandleValue| {
+        crate::cmdline::join_args(&[probe.to_str().unwrap(), &handle.to_string(), &other_value])
+    };
     let program = Program::WithHandle {
         handle: pipe.read(),
         line: &line,

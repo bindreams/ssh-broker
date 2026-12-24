@@ -79,7 +79,7 @@ pub(crate) fn terminal(
         Program::Line(line) => (line.to_owned(), None),
         Program::WithHandle { handle, line } => {
             let value = host.give(handle, true)?;
-            (line(u32::from(value) as usize), Some(value))
+            (line(value), Some(value))
         }
     };
     let ends = Ends::Terminal {

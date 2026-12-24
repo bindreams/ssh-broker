@@ -583,7 +583,7 @@ fn session_shell_stays_through_a_ctrl_c_that_the_shell_answers() {
     let xdg = home.xdg().to_string_lossy().into_owned();
     let env = [("XDG_CONFIG_HOME", xdg.as_str())];
     let pipe = ssh_broker::winutil::Handoff::new(0).expect("make the hand-off pipe");
-    let verb_line = |handle: usize| {
+    let verb_line = |handle: ssh_broker::handle_value::HandleValue| {
         join_args(&[
             env!("CARGO_BIN_EXE_ssh-broker"),
             "session-shell",

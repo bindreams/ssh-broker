@@ -33,6 +33,7 @@ use std::path::Path;
 
 use anyhow::Context;
 
+use crate::handle_value::HandleValue;
 use crate::session_host;
 use crate::session_host::start::HostProcess;
 use crate::session_host::wire::{Request, write_message};
@@ -210,7 +211,7 @@ pub enum Program<'a> {
     /// value is the one the program's parent has, and on an interactive logon the parent is a session host.
     WithHandle {
         handle: &'a OwnedHandle,
-        line: &'a dyn Fn(usize) -> String,
+        line: &'a dyn Fn(HandleValue) -> String,
     },
 }
 
@@ -240,7 +241,7 @@ fn start_here(
     let (process, thread) = match program {
         Program::Line(line) => create_suspended(line, &console, cwd, None, as_user, extra_env),
         Program::WithHandle { handle, line } => {
-            let line = line(handle.0.0 as usize);
+            let line = line(HandleValue::of(handle.0).map_err(|e| StartError::Other(e.into()))?);
             create_suspended(&line, &console, cwd, Some(handle), as_user, extra_env)
         }
     }?;

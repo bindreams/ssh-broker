@@ -19,6 +19,13 @@ impl TryFrom<u32> for HandleValue {
     }
 }
 
+/// The value in decimal, as `FromStr` reads it.
+impl std::fmt::Display for HandleValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 impl From<HandleValue> for u32 {
     fn from(value: HandleValue) -> u32 {
         value.0
