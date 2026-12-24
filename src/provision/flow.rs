@@ -266,7 +266,7 @@ pub fn start_agents(
         say(
             Stream::Err,
             &format!(
-                "no agent was started in session {id}: what is left of its old agent (process {}) was stopped but has not been seen to exit; run install again once it has exited",
+                "no agent was started in session {id}: its old agent (process {}) was stopped but has not been seen to exit; run install again once it has exited",
                 pids.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
             ),
         );

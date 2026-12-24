@@ -368,8 +368,22 @@ pub fn background_agents(image: &Path) -> anyhow::Result<Vec<Process>> {
 ///
 /// None while an agent runs `image` (one started by hand, which nothing here ends): they may be of its sessions, and it
 /// holds the exe whatever becomes of them.
-pub fn orphaned_session_processes(image: &Path) -> anyhow::Result<Vec<Process>> {
+pub fn orphaned_session_processes(image: &Path) -> anyhow::Result<Vec<Orphan>> {
     Ok(orphans_among(processes_of(image)?))
+}
+
+/// A process [`orphaned_session_processes`] found, with its role: `None` for one that is ending and cannot be read, which
+/// may be an agent.
+pub type Orphan = (Process, Option<Role>);
+
+/// Wait until every one of `orphans` has exited, each kind up to `bound`. One of unknown role that has not is a
+/// [`StillRunning`], since it may hold its session's slot. One known to be a session's holds none, so an agent may
+/// start beside it: its error is another.
+pub fn wait_orphans_exited(orphans: Vec<Orphan>, bound: Duration) -> anyhow::Result<()> {
+    let (unknown, of_sessions): (Vec<_>, Vec<_>) = orphans.into_iter().partition(|(_, role)| role.is_none());
+    let processes = |orphans: Vec<Orphan>| orphans.into_iter().map(|(process, _)| process).collect::<Vec<_>>();
+    wait_all_exited(&processes(unknown), bound)?;
+    wait_all_exited(&processes(of_sessions), bound).map_err(|e| anyhow::anyhow!("{e:#}"))
 }
 
 /// The processes running `image`, other than this one, with the role of each; `None` for one of the installed exe's
@@ -391,16 +405,13 @@ fn background_agents_among<P>(processes: Vec<(P, Option<Role>)>) -> Vec<P> {
         .collect()
 }
 
-fn orphans_among<P>(processes: Vec<(P, Option<Role>)>) -> Vec<P> {
+fn orphans_among<P>(mut processes: Vec<(P, Option<Role>)>) -> Vec<(P, Option<Role>)> {
     let is_agent = |role: &Option<Role>| matches!(role, Some(Role::DesktopAgent | Role::BackgroundAgent));
     if processes.iter().any(|(_, role)| is_agent(role)) {
         return Vec::new();
     }
-    let is_one = |role| matches!(role, None | Some(Role::SessionProcess));
+    processes.retain(|(_, role)| matches!(role, None | Some(Role::SessionProcess)));
     processes
-        .into_iter()
-        .filter_map(|(process, role)| is_one(role).then_some(process))
-        .collect()
 }
 
 /// [`processes_of`] over the processes `names` lists, each opened by `open` (told what to make of
@@ -797,10 +808,9 @@ pub struct Survivor {
     pub unconfirmed: Option<String>,
 }
 
-/// Processes of agents, or of their sessions, still alive when the bound ran out, or that could not be confirmed gone.
-/// Each is taken for an old agent that holds its session's slot (one that is ending may not say what it is), so an
-/// agent started in that session meanwhile would find the slot taken, exit, and leave the session with none once the
-/// old one dies.
+/// Agent processes, or ones that may be, still alive when the bound ran out, or that could not be confirmed gone. The
+/// old agent of each holds its session's slot, so an agent started in that session meanwhile would
+/// find the slot taken, exit, and leave the session with none once the old one dies.
 #[derive(Debug)]
 pub struct StillRunning {
     pub survivors: Vec<Survivor>,

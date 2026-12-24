@@ -421,8 +421,8 @@ mod imp {
     fn end_orphaned_session_processes(image: &Path) -> anyhow::Result<()> {
         flow::end_until_none(
             || procwait::orphaned_session_processes(image),
-            |process| process.terminate(),
-            |processes| procwait::wait_all_exited(&processes, procwait::EXIT_BOUND),
+            |(process, _)| process.terminate(),
+            |orphans| procwait::wait_orphans_exited(orphans, procwait::EXIT_BOUND),
         )
         .context("end the processes of the stopped agents' sessions")
     }
