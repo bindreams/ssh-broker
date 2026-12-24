@@ -6,7 +6,7 @@
 </head>
 <body>
 <h1>Third-party licenses of ssh-broker</h1>
-<p>The Windows executables of ssh-broker contain the libraries below and <a href="#rust-standard-library">the Rust standard library</a>. ssh-broker itself is licensed under the GPL-3.0.</p>
+<p>The Windows executables of ssh-broker are built from the libraries below, some of which run only in the compiler, and contain <a href="#rust-standard-library">the Rust standard library</a>. ssh-broker itself is licensed under the GPL-3.0.</p>
 {{#each licenses}}
 <h2>{{name}}</h2>
 <ul>
@@ -15,8 +15,11 @@
 {{/each}}
 </ul>
 <pre>{{text}}</pre>
+{{#unless source_path}}
+<!-- NO LICENSE FILE: {{id}} of{{#each used_by}} {{crate.name}}{{/each}} -->
+{{/unless}}
 {{/each}}
-{{! Notices of code inside a crate that are not in the license file of the crate. }}
+{{! Notices for code inside a crate that its license file omits. }}
 <h2>MIT License: libyaml, which libyaml-rs is translated from</h2>
 <pre>Copyright (c) 2017-2020 Ingy döt Net
 Copyright (c) 2006-2016 Kirill Simonov
