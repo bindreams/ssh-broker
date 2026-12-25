@@ -53,6 +53,8 @@ mod console;
 #[cfg(windows)]
 mod elevation;
 #[cfg(windows)]
+mod interactive;
+#[cfg(windows)]
 mod launch;
 #[cfg(windows)]
 mod link;
@@ -65,6 +67,8 @@ mod session;
 #[cfg(all(windows, test))]
 mod test_wire;
 #[cfg(windows)]
+mod token;
+#[cfg(windows)]
 mod verb;
 
 #[cfg(windows)]
@@ -74,11 +78,9 @@ use crate::agent_background::{Refusal, check_start, mark_listening};
 #[cfg(windows)]
 use crate::agent_lock::{SessionSlot, UserLock};
 #[cfg(windows)]
-use crate::conpty::{self, PtySession};
+use crate::conpty::{self, Program, Pseudoconsole, PtySession};
 #[cfg(windows)]
 use crate::hangup::{HangupWatcher, Waker};
-#[cfg(windows)]
-use crate::offer::text;
 #[cfg(windows)]
 use crate::pipes::ExecChild;
 #[cfg(windows)]
@@ -97,13 +99,15 @@ use crate::socket_loc::{Integrity, REQUEST_SOCKET_FILE_NAME, SOCKET_FILE_NAME, S
 #[cfg(windows)]
 use crate::userdir::SocketDir;
 #[cfg(windows)]
-use crate::winutil::{OwnedHandle, UnelevatedToken};
+use crate::winutil::{OwnedHandle, SessionToken, Unelevated};
 #[cfg(all(windows, test))]
 use connections::HeldListener;
 #[cfg(windows)]
 use connections::{Connections, Drained, Live, WakeConnect};
 #[cfg(windows)]
 use elevation::{HostedSession, Starts};
+#[cfg(windows)]
+use interactive::{SessionsLogon, SharedLogon};
 #[cfg(windows)]
 use link::{Carrier, InputTarget, Link};
 #[cfg(windows)]
@@ -114,6 +118,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::TrySendError;
 #[cfg(windows)]
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+#[cfg(windows)]
+use token::NotStarted;
 
 /// Everything between "the task started us" and "serve": check where we are, make the user's
 /// private folder, and become the one agent that serves this user.
@@ -124,13 +130,14 @@ fn start(args: AgentArgs) -> anyhow::Result<()> {
     let console = console::detach_if_alone();
     let current_sid = crate::acl::Sid::current_user()?.to_sddl()?;
     let background = args.background.is_some();
+    let unelevated_logon = args.background.as_ref().is_some_and(|args| args.unelevated_logon);
     start_with(
         args.background.as_ref(),
         crate::provision::probe::current_session_id(),
         &current_sid,
         crate::account::elevation,
         &mut std::io::stderr(),
-        reset_inherited_start_state,
+        crate::winutil::reset_inherited_start_state,
         crate::userdir::current_socket_location,
         |logs| crate::filelog::init_in(logs, "agent.log"),
         |location, session| {
@@ -149,19 +156,15 @@ fn start(args: AgentArgs) -> anyhow::Result<()> {
                 }
                 Err(e) => tracing::warn!("could not detach from the console: {e}"),
             }
-            serve(location, session, background)
+            // Before serving: no session may start without the logon that is on its way.
+            let logon = if unelevated_logon {
+                interactive::receive()
+            } else {
+                SessionsLogon::Unpromised
+            };
+            serve(location, session, background, logon)
         },
     )
-}
-
-/// Clear the "ignore Ctrl+C" setting that the secondary-logon call of the prompt path sets on its child;
-/// every shell and command in every session would inherit it. The same on every start route. Best
-/// effort: a failure is reported by [`start_with`].
-#[cfg(windows)]
-fn reset_inherited_start_state() -> windows::core::Result<()> {
-    use windows::Win32::System::Console::SetConsoleCtrlHandler;
-    // SAFETY: no pointers; this process's own setting.
-    unsafe { SetConsoleCtrlHandler(None, false) }
 }
 
 /// [`start`] with its inputs as parameters, so a test can pick the session and see what runs.
@@ -225,8 +228,8 @@ fn start_with(
 
 /// Become the one agent that serves this user, then serve.
 #[cfg(windows)]
-fn serve(folder: &Arc<SocketDir>, session: u32, background: bool) -> anyhow::Result<()> {
-    serve_in(folder, session, |folder| run_on(folder, background))
+fn serve(folder: &Arc<SocketDir>, session: u32, background: bool, logon: SessionsLogon) -> anyhow::Result<()> {
+    serve_in(folder, session, |folder| run_on(folder, background, logon))
 }
 
 /// [`serve`] with the serving as a parameter, so a test can see that what the agent holds goes to
@@ -285,9 +288,9 @@ fn serve_with(
 ///
 /// An agent at High also keeps `request.sock` in the plain folder, which the processes of its account below High
 /// can reach (see [`requests`]). Without it the agent serves its sessions all the same, and `logout` from an
-/// unelevated process reports which case it is (see [`crate::logout`]).
+/// unelevated process reports which case it is (see [`crate::logout`]). `logon` is what its unelevated sessions run on.
 #[cfg(windows)]
-fn run_on(folder: &Arc<SocketDir>, background: bool) -> anyhow::Result<()> {
+fn run_on(folder: &Arc<SocketDir>, background: bool, logon: SessionsLogon) -> anyhow::Result<()> {
     let connections = Connections::new();
     let integrity = folder.location().integrity();
     // Held to the end of the function so the plain folder cannot be renamed or removed.
@@ -308,6 +311,7 @@ fn run_on(folder: &Arc<SocketDir>, background: bool) -> anyhow::Result<()> {
                 Arc::new(move || agent_folder.connect().map(drop)),
                 &connections,
                 &control,
+                logon,
             )
         },
     )
@@ -478,6 +482,7 @@ fn serve_until_drained(
     wake: WakeConnect,
     connections: &Arc<Connections>,
     control: &Arc<Control>,
+    logon: SessionsLogon,
 ) -> anyhow::Error {
     serve_until_drained_in(
         listener,
@@ -490,7 +495,13 @@ fn serve_until_drained(
                 connections,
                 control,
                 || connections.is_closing(),
-                |conn, control| serve_connection(conn, Hooks::production(), control),
+                move |conn, control| {
+                    let hooks = Hooks {
+                        logon: logon.clone(),
+                        ..Hooks::production()
+                    };
+                    serve_connection(conn, hooks, control)
+                },
             )
         },
     )
@@ -834,15 +845,14 @@ fn handle_connection_with(conn: socket2::Socket, hooks: Hooks) -> anyhow::Result
     handle_connection_in(Conn::new(conn)?, hooks, &Control::standalone())
 }
 
-/// What a session runs with: the hooks a test can replace, the agent's shared control, the token its
-/// shell runs with in place of the agent's, if the login did not ask for an elevated session and the agent is
-/// elevated, the id its environment carries, and what its login asked of elevation (which `ssh-broker elevate` in it
-/// is judged by).
+/// What a session runs with: the hooks a test can replace, the agent's shared control, the token its shell runs with,
+/// the id its environment carries, and what its login asked of elevation (which `ssh-broker elevate` in it is judged
+/// by).
 #[cfg(windows)]
 struct Env<'a> {
     hooks: Hooks,
     control: &'a Control,
-    unelevated: Option<UnelevatedToken>,
+    token: token::LoginToken,
     reservation: Reservation<'a>,
     policy: ElevationPolicy,
 }
@@ -852,36 +862,30 @@ struct Env<'a> {
 #[cfg(windows)]
 type WatchFactory = fn(Conn) -> std::io::Result<(HangupWatcher, Waker)>;
 
-/// How a session starts its shell in a pseudoconsole (`command`, `cols`, `rows`, `cwd`, and the one
-/// handle besides the pseudoconsole's that the shell inherits, if any, the token the shell runs
-/// with in place of the agent's, if any, and the variables put over its environment); a parameter so a
-/// test can force a failure without starting a process.
+/// How a session starts its shell in a pseudoconsole (the program, `cols`, `rows`, `cwd`, the token it runs with, and
+/// the variables put over its environment); a parameter so a test can force a failure without starting a process.
 #[cfg(windows)]
-type PtyStarter = fn(
-    &str,
-    u16,
-    u16,
-    Option<&Path>,
-    Option<&OwnedHandle>,
-    Option<&UnelevatedToken>,
-    &[(&str, &str)],
-) -> Result<PtySession, StartError>;
+type PtyStarter =
+    fn(Program<'_>, u16, u16, Option<&Path>, SessionToken<'_>, &[(&str, &str)]) -> Result<PtySession, StartError>;
 
-/// How a session starts its command on pipes (`command`, `cwd`, the token it runs with in place of
-/// the agent's, if any, and the variables put over its environment); a parameter like [`PtyStarter`].
+/// How a session starts its command on pipes (`command`, `cwd`, the token it runs with, and the variables put over its
+/// environment); a parameter like [`PtyStarter`].
 #[cfg(windows)]
-type ExecStarter = fn(&str, Option<&Path>, Option<&UnelevatedToken>, &[(&str, &str)]) -> Result<ExecChild, StartError>;
+type ExecStarter = fn(&str, Option<&Path>, SessionToken<'_>, &[(&str, &str)]) -> Result<ExecChild, StartError>;
 
-/// How a session gets what its shell runs with, given what the login asked of elevation: the stepped-down token,
-/// the agent's own, or a refusal (see [`crate::account::step_down`]); a parameter so a test can force a failure.
+/// How a session gets what its shell runs with, given what the login asked of elevation and the interactive logon, if
+/// there is one: the stepped-down token, the agent's own, or a refusal (see [`crate::account::step_down`]); a
+/// parameter so a test can force a failure.
 #[cfg(windows)]
-type UnelevatedMaker = fn(Option<ElevationPolicy>) -> anyhow::Result<StepDown<UnelevatedToken>>;
+type UnelevatedMaker = fn(Option<ElevationPolicy>, Option<&SharedLogon>) -> anyhow::Result<StepDown<Unelevated>>;
 
 /// What a test can replace or observe in a session; production uses [`Hooks::production`].
 #[cfg(windows)]
 struct Hooks {
     make_watcher: WatchFactory,
     make_unelevated: UnelevatedMaker,
+    /// What the agent has of an interactive logon.
+    logon: SessionsLogon,
     start_pty: PtyStarter,
     start_exec: ExecStarter,
     /// What the shell configuration is resolved against: the machine, in production.
@@ -914,7 +918,8 @@ impl Hooks {
     fn production() -> Self {
         Self {
             make_watcher: HangupWatcher::new,
-            make_unelevated: UnelevatedToken::for_policy,
+            make_unelevated: Unelevated::for_policy,
+            logon: SessionsLogon::Unpromised,
             start_pty: PtySession::spawn,
             start_exec: ExecChild::spawn,
             shell_host: Box::new(crate::shell::WindowsHost),
@@ -961,34 +966,9 @@ fn handle_connection_in(conn: Conn, hooks: Hooks, control: &Control) -> anyhow::
     }
     // Decided before the shell's configuration is read: a handed-back login's shell is the shim's to plan
     // (see `crate::account::step_down`).
-    let unelevated = match (hooks.make_unelevated)(hs.elevation) {
-        Ok(StepDown::Token(token)) => Some(token),
-        Ok(StepDown::Own) => None,
-        // The agent hosts no session it could not step down: the shim runs it, in either mode.
-        Ok(StepDown::Fallback(cause)) => {
-            tracing::warn!("the agent could not prepare an unelevated session, so it hands the session back: {cause}");
-            return logout::hand_back(&mut rx, &mut tx, control, &cause);
-        }
-        Ok(StepDown::Refused) => {
-            return Err(logout::fail_connection(
-                &mut rx,
-                &mut tx,
-                control,
-                text::ALWAYS_BELOW_HIGH_WHAT,
-                anyhow::anyhow!(text::ALWAYS_BELOW_HIGH_CAUSE),
-                logout::FAILED_EXIT_CODE,
-            ));
-        }
-        Err(cause) => {
-            return Err(logout::fail_connection(
-                &mut rx,
-                &mut tx,
-                control,
-                text::unelevated_unavailable_what(hs.elevation),
-                cause,
-                logout::FAILED_EXIT_CODE,
-            ));
-        }
+    let token = match token::LoginToken::prepare(hooks.make_unelevated, hs.elevation, &hooks.logon) {
+        Ok(token) => token,
+        Err(refusal) => return refusal.answer(&mut rx, &mut tx, control),
     };
     let launched = match launch::launch_line(&hs, &*hooks.shell_host) {
         Ok(launched) => launched,
@@ -1035,7 +1015,7 @@ fn handle_connection_in(conn: Conn, hooks: Hooks, control: &Control) -> anyhow::
     let env = Env {
         hooks,
         control,
-        unelevated,
+        token,
         reservation,
         policy: hs.elevation.unwrap_or(ElevationPolicy::DEFAULT),
     };
@@ -1096,14 +1076,13 @@ fn read_opening<T>(
     }
 }
 
-/// Show the warning for a shell that could not be used: the first data of the session, on the
-/// terminal for a PTY and on stderr for a command. `launch::start` has logged it.
+/// Show `text` ahead of the session's program: on the terminal for a PTY and on stderr for a command.
 #[cfg(windows)]
 fn show_notice(tx: &mut ConnTx, mode: Mode, text: &str) {
     let (stream, bytes) = launch::notice_frame(mode, text);
     // A client that has gone is found by the relay, which owns that case.
     if let Err(e) = write_data(tx, stream, &bytes) {
-        tracing::debug!("could not show the shell warning: {e:#}");
+        tracing::debug!("could not show {text:?}: {e:#}");
     }
 }
 
@@ -1121,7 +1100,7 @@ fn answer_serving(tx: &mut ConnTx) -> anyhow::Result<()> {
     })
 }
 
-/// Show the warnings of a start, in order, as the first data of a session that was started or ahead of the
+/// Show what a start left to say, in order, as the first data of a session that was started or ahead of the
 /// failure reply of one that was not.
 #[cfg(windows)]
 fn show_notices(tx: &mut ConnTx, mode: Mode, texts: &[String]) {
@@ -1193,16 +1172,18 @@ mod agent_reply_tests;
 
 // ── PTY relay ────────────────────────────────────────────────────────────────────────
 
-/// This program's path, looked up once for all the agent's sessions: the hidden `console-fallback`
-/// verb is started from it. `None` (with one warning) when it cannot be found, and then the warning of
-/// a terminal session goes out ahead of the shell.
+/// This program's path, looked up once for all the agent's sessions: the hidden `session-shell`
+/// verb is started from it. `None` (with one warning) when it cannot be found, and then what a terminal session has
+/// to say goes out ahead of the shell.
 #[cfg(windows)]
 fn broker_exe() -> Option<&'static Path> {
     static EXE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     EXE.get_or_init(|| {
         std::env::current_exe()
             .inspect_err(|e| {
-                tracing::warn!("cannot find this program, so a shell warning goes out ahead of the terminal: {e}")
+                tracing::warn!(
+                    "cannot find this program, so what a session has to say goes out ahead of its terminal: {e}"
+                )
             })
             .ok()
     })
@@ -1224,46 +1205,37 @@ fn handle_pty(
     let Env {
         hooks,
         control,
-        unelevated,
+        token,
         reservation,
         policy,
     } = env;
     let id = reservation.id().to_string();
     let session_env = [(SESSION_VARIABLE, id.as_str())];
-    // The warning for a shell that could not be used is printed by `console-fallback` inside the
-    // pseudoconsole, which clears the screen after anything written ahead of it. Without this
-    // program's path it goes out here, before the output threads exist: after `Serving`.
+    // `notices` gets what `session-shell` could not take (see `launch::start`); it goes out after `Serving`, before the
+    // output threads exist.
     let mut notices = Vec::new();
-    let started = launch::start(
-        &*hooks.shell_host,
-        launched,
-        broker_exe(),
-        |spawn| match spawn {
-            launch::Spawn::Line(line) => {
-                (hooks.start_pty)(line, cols, rows, cwd, None, unelevated.as_ref(), &session_env)
-            }
-            launch::Spawn::Verb {
-                exe,
-                notice,
-                line,
-                login,
-            } => verb::start(exe, notice, line, login, |verb_line, read| {
-                (hooks.start_pty)(
-                    verb_line,
-                    cols,
-                    rows,
-                    cwd,
-                    Some(read),
-                    unelevated.as_ref(),
-                    &session_env,
-                )
-            }),
-        },
-        |text| notices.push(text.to_owned()),
-    );
+    let started = token.start(launched.login_notices, |token, texts| {
+        notices.clear();
+        launch::start(
+            &*hooks.shell_host,
+            launched,
+            texts,
+            broker_exe(),
+            |spawn| match spawn {
+                launch::Spawn::Line(line) => {
+                    (hooks.start_pty)(Program::Line(line), cols, rows, cwd, token, &session_env)
+                }
+                launch::Spawn::Verb { exe, request } => verb::start(exe, request, |program| {
+                    (hooks.start_pty)(program, cols, rows, cwd, token, &session_env)
+                }),
+            },
+            |text| notices.push(text.to_owned()),
+        )
+    });
     let (mut session, configured) = match started {
         Ok(started) => started,
-        Err(cause) => {
+        Err(NotStarted::Refused(refusal)) => return refusal.answer(&mut rx, &mut tx, control),
+        Err(NotStarted::Failed(cause)) => {
             show_notices(&mut tx, Mode::Pty, &notices);
             return Err(logout::fail_connection(
                 &mut rx,
@@ -1363,7 +1335,7 @@ fn handle_pty(
 /// elevated command that holds its screen (`Link::end_hosting`).
 #[cfg(windows)]
 fn end_pty(
-    session: PtySession,
+    mut session: PtySession,
     target: &PtyTarget,
     pump: std::thread::JoinHandle<()>,
     after_reap: impl FnOnce(),
@@ -1377,9 +1349,26 @@ fn end_pty(
     if pump.join().is_err() {
         tracing::error!("the output pump panicked; the last of the output may be missing");
     }
+    warn_of_a_lost_host(
+        session.end_host(),
+        "while its terminal was open, which ended the session",
+    );
     // The writer is joined and the pump is, so nothing reads or writes the handles `session` closes.
     drop(session);
     Ok(waited?)
+}
+
+/// Log how a session host ended (see [`PtySession::end_host`] and [`ExecChild::end_host`]) if it failed; `when` says at
+/// what point of its session. A terminal session then looks like one whose shell exited.
+#[cfg(windows)]
+fn warn_of_a_lost_host(ended: Option<windows::core::Result<u32>>, when: &str) {
+    match ended {
+        None | Some(Ok(0)) => {}
+        Some(Ok(code)) => {
+            tracing::warn!("a session host ended with {code:#x} {when}")
+        }
+        Some(Err(e)) => tracing::warn!("cannot tell how a session host ended: {e}"),
+    }
 }
 
 /// The write half of a connection, which can be closed on its own.
@@ -1427,7 +1416,7 @@ fn send_exit(tx: &mut impl HalfClose, code: i32) {
 #[cfg(windows)]
 fn close_unserved_pty(mut session: PtySession, observe: &(dyn Fn(Observed) + Send + Sync)) {
     let out_raw = session.out_read_raw();
-    let hpc = session.take_hpc_raw();
+    let mut console = session.take_console();
     let mut buf = [0u8; 32 * 1024];
     let mut bytes = 0usize;
     let drained = close_while_draining(
@@ -1436,11 +1425,12 @@ fn close_unserved_pty(mut session: PtySession, observe: &(dyn Fn(Observed) + Sen
             bytes += n;
             n
         },
-        || conpty::close_pty_raw(hpc),
+        || drop(console.take()),
     );
     if let Err(e) = drained {
         // Closing without a reader could block for ever; the pseudoconsole is left to the process's end.
         tracing::warn!("could not read the output of an unserved shell; its pseudoconsole stays open: {e}");
+        std::mem::forget(console);
     }
     observe(Observed::UnservedConsoleClosed { bytes });
     drop(session); // the pipe ends go after the reader has finished with them
@@ -1478,9 +1468,9 @@ fn register_session<'a>(reservation: Reservation<'a>, job: &Arc<cosca::Job>) -> 
 struct PtyTarget {
     /// `None` once [`PtyTarget::close`] has joined the writer.
     writer: Mutex<Option<HandleWriter>>,
-    /// The pseudoconsole, shared behind a mutex: a resize holds the lock across its OS call and teardown takes the
-    /// handle (`None`) and closes it under the lock, so a resize can never touch a closed one.
-    hpc: Mutex<Option<isize>>,
+    /// The pseudoconsole, shared behind a mutex: a resize holds the lock across its call, and teardown takes it
+    /// (`None`) and closes it under the lock, so a resize can never touch a closed one.
+    console: Mutex<Option<Pseudoconsole>>,
 }
 
 #[cfg(windows)]
@@ -1490,7 +1480,7 @@ impl PtyTarget {
     fn new(session: &mut PtySession) -> Self {
         PtyTarget {
             writer: Mutex::new(Some(HandleWriter::unbounded(session.in_write_raw()))),
-            hpc: Mutex::new(Some(session.take_hpc_raw())),
+            console: Mutex::new(session.take_console()),
         }
     }
 
@@ -1502,10 +1492,10 @@ impl PtyTarget {
     /// that is still being answered holds one.
     fn close(&self) {
         {
-            // Under the lock, so that a concurrent resize cannot copy the handle out and then race this close.
-            let mut hpc = self.hpc.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(raw) = hpc.take() {
-                conpty::close_pty_raw(raw);
+            // Closed under the lock: a concurrent resize is over before the close or finds `None`.
+            let mut console = self.console.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(console) = console.take() {
+                console.close();
             }
         }
         let writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner).take();
@@ -1524,11 +1514,13 @@ impl InputTarget for PtyTarget {
     }
 
     fn resize(&self, cols: u16, rows: u16) {
-        // Hold the lock across the OS call (bound guard, not a temporary) so teardown
-        // cannot close the HPCON mid-resize.
-        let hpc = self.hpc.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(raw) = *hpc {
-            let _ = conpty::resize_pty(raw, cols, rows);
+        // Hold the lock across the call (bound guard, not a temporary) so teardown cannot close the pseudoconsole
+        // mid-resize.
+        let console = self.console.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(console) = &*console
+            && let Err(e) = console.resize(cols, rows)
+        {
+            tracing::debug!("could not resize a terminal to {cols}x{rows}: {e:#}");
         }
     }
 }
@@ -1570,29 +1562,31 @@ fn handle_exec(
     let Env {
         hooks,
         control,
-        unelevated,
+        token,
         reservation,
         policy,
     } = env;
     let id = reservation.id().to_string();
     let session_env = [(SESSION_VARIABLE, id.as_str())];
-    // The warning for a shell that could not be used goes out after `Serving`.
     let mut notices = Vec::new();
-    let started = launch::start(
-        &*hooks.shell_host,
-        launched,
-        None,
-        |spawn| match spawn {
-            launch::Spawn::Line(line) => (hooks.start_exec)(line, cwd, unelevated.as_ref(), &session_env),
-            launch::Spawn::Verb { .. } => Err(StartError::Other(anyhow::anyhow!(
-                "a session without a pseudoconsole is given no verb"
-            ))),
-        },
-        |text| notices.push(text.to_owned()),
-    );
+    let started = token.start(launched.login_notices, |token, texts| {
+        notices.clear();
+        launch::start(
+            &*hooks.shell_host,
+            launched,
+            texts,
+            None,
+            |spawn| match spawn {
+                launch::Spawn::Line(line) => (hooks.start_exec)(line, cwd, token, &session_env),
+                launch::Spawn::Verb { .. } => unreachable!("a session without a pseudoconsole is given no verb"),
+            },
+            |text| notices.push(text.to_owned()),
+        )
+    });
     let (mut child, configured) = match started {
         Ok(started) => started,
-        Err(cause) => {
+        Err(NotStarted::Refused(refusal)) => return refusal.answer(&mut rx, &mut tx, control),
+        Err(NotStarted::Failed(cause)) => {
             show_notices(&mut tx, Mode::Exec, &notices);
             return Err(logout::fail_connection(
                 &mut rx,
@@ -1681,6 +1675,8 @@ fn handle_exec(
     // lose the EXIT frame.
     link.send_exit(code);
     link.end();
+    // After the exit code, which does not wait for the host.
+    warn_of_a_lost_host(child.end_host(), "after it had started a command");
     if let Some(hangup) = hangup {
         hangup.finish();
     }

@@ -579,7 +579,11 @@ fn a_rescue_that_connects_gets_the_session_relayed_through_its_connection() {
         9,
     );
     let socket = crate::afunix::connect(at.path()).unwrap();
-    let mut rescue = Scripted::answering(Rescued::Connected { socket, modes: None });
+    let mut rescue = Scripted::answering(Rescued::Connected {
+        socket,
+        modes: None,
+        started: None,
+    });
 
     let relayed = super::try_relay_at(
         &folder_of(Ok(nowhere)),
@@ -746,7 +750,7 @@ fn an_interactive_session_whose_connection_ends_before_the_agent_answers_takes_t
         None,
         std::io::empty(),
         &mut rescue,
-        &mut |_conn, _modes, _login| {
+        &mut |_conn, _modes, _login, _notices| {
             attempts += 1;
             // The pump ends when the agent closes the connection, which it does after its listener.
             let agent = agent.take().expect("one attempt");
@@ -791,7 +795,7 @@ fn an_interactive_session_goes_round_again_to_an_agent_that_answers_the_second_t
         None,
         std::io::empty(),
         &mut Never,
-        &mut |_conn, _modes, _login| {
+        &mut |_conn, _modes, _login, _notices| {
             attempts += 1;
             Ok(Interactive::Pumped(if attempts == 1 {
                 Pumped::closed(anyhow::Error::new(std::io::Error::from(
@@ -848,7 +852,7 @@ fn a_second_connection_that_ends_without_a_byte_is_a_protocol_violation_not_a_re
         None,
         std::io::empty(),
         &mut Never,
-        &mut |_conn, _modes, _login| {
+        &mut |_conn, _modes, _login, _notices| {
             attempts += 1;
             // Not a loop limit of the shim: the test fails instead of hanging if the shim never stops.
             assert!(
@@ -902,7 +906,7 @@ fn a_folder_that_was_missing_at_the_first_act_is_connected_through_when_it_appea
         None,
         std::io::empty(),
         &mut Never,
-        &mut |_conn, _modes, _login| {
+        &mut |_conn, _modes, _login, _notices| {
             attempts += 1;
             assert!(
                 attempts <= 2,
@@ -943,7 +947,17 @@ fn a_no_byte_close_before_and_after_a_connect_that_failed_are_not_consecutive() 
         at.path(),
     );
     let socket = crate::afunix::connect(at.path()).unwrap();
-    let mut rescue = Answers([Rescued::Connected { socket, modes: None }, Rescued::Plain].into());
+    let mut rescue = Answers(
+        [
+            Rescued::Connected {
+                socket,
+                modes: None,
+                started: None,
+            },
+            Rescued::Plain,
+        ]
+        .into(),
+    );
     let mut attempts = 0;
 
     let relayed = super::try_relay_with(
@@ -956,7 +970,7 @@ fn a_no_byte_close_before_and_after_a_connect_that_failed_are_not_consecutive() 
         None,
         std::io::empty(),
         &mut rescue,
-        &mut |_conn, _modes, _login| {
+        &mut |_conn, _modes, _login, _notices| {
             attempts += 1;
             // The pump of the first connection ends when the agent closes it, after its listener.
             if let Some(first) = first.take() {
@@ -972,6 +986,197 @@ fn a_no_byte_close_before_and_after_a_connect_that_failed_are_not_consecutive() 
     assert_eq!(attempts, 2);
     assert_eq!(relayed, None, "the last rescue gave up: the shim fails open");
     assert!(rescue.0.is_empty(), "the rescue was asked after each failed connect");
+}
+
+// What the user is told of the agent a rescue started -----
+
+/// This process as the agent a rescue started, with the limit of `survival`: the stand-in agents of these tests
+/// listen in it.
+fn started_here(survival: crate::logon::Survival) -> Option<crate::logon::StartedAgent> {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: a plain open by id; the handle is closed by `OwnedHandle`.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, std::process::id()) }.unwrap();
+    Some(crate::logon::StartedAgent {
+        process: crate::winutil::OwnedHandle(process),
+        survival,
+        no_interactive_logon: None,
+    })
+}
+
+/// A stand-in agent that holds every connection open and says nothing.
+fn agent_that_is_silent(listener: crate::afunix::Listener, socket: &std::path::Path) -> CountingAgent {
+    let mut held = Vec::new();
+    CountingAgent::start(listener, socket, move |_, rx, tx| {
+        held.push((rx, tx));
+        After::Keep
+    })
+}
+
+/// The notices of each handshake of a login that finds an agent, which ends; is rescued by one that this process is;
+/// and then finds the one that `next` makes listen at the path it is given. Every connection ends without a byte.
+fn told_before_and_after_a_rescue<T>(
+    tag: &str,
+    next: impl FnOnce(&std::path::Path) -> T,
+) -> (crate::test_support::TempProfile, Vec<Vec<String>>, T) {
+    let (profile, location, listener) = location_with_listener(tag);
+    let at = location.path().to_path_buf();
+    let mut first = Some(agent_that_hangs_up(listener, &at, 0));
+    let (_rescued, rescued_at, rescued_listener) = location_with_listener(&format!("{tag}-r"));
+    let rescued = agent_that_is_silent(rescued_listener, rescued_at.path());
+    let mut rescue = Answers(
+        [Rescued::Connected {
+            socket: crate::afunix::connect(rescued_at.path()).unwrap(),
+            modes: None,
+            started: started_here(crate::logon::Survival::EndsWithConnection),
+        }]
+        .into(),
+    );
+    let mut next = Some(next);
+    let mut found = None;
+    let mut told = Vec::new();
+
+    let relayed = super::try_relay_with(
+        &folder_of(Ok(location)),
+        &Login {
+            exec: None,
+            elevation: None,
+        },
+        &mut Vec::new(),
+        None,
+        std::io::empty(),
+        &mut rescue,
+        &mut |_conn, _modes, _login, notices| {
+            told.push(notices.to_vec());
+            match told.len() {
+                // The agent that was there ends, so the next connect finds none.
+                1 => {
+                    let first = first.take().expect("one agent was there");
+                    first.wait_retired();
+                    assert_eq!(first.finish(), 1);
+                }
+                2 => {
+                    let _ = std::fs::remove_file(&at);
+                    found = Some(next.take().expect("asked once")(&at));
+                }
+                _ => {}
+            }
+            Ok(hung_up())
+        },
+    )
+    .unwrap();
+    rescued.finish();
+
+    assert_eq!(relayed, Some(254), "two connections in a row ended without a byte");
+    (profile, told, found.expect("the relay went on after the rescue"))
+}
+
+/// A rescue's notices go with every handshake to its agent, since a connection that ends without a byte showed none.
+#[test]
+fn the_notices_of_a_rescue_go_with_each_connection_to_its_agent() {
+    use crate::socket_loc::Integrity::Medium;
+    let (_profile, told, again) = told_before_and_after_a_rescue("told-same", |at| {
+        agent_that_is_silent(crate::afunix::Listener::bind(at, Medium).unwrap(), at)
+    });
+    again.finish();
+    let limit = vec![crate::offer::text::SESSION_ENDS_WITH_CONNECTION_LINE.to_owned()];
+    assert_eq!(told, [vec![], limit.clone(), limit]);
+}
+
+/// Another agent, found after the rescue's, gets none of them: they are not true of it.
+#[test]
+fn the_notices_of_a_rescue_do_not_go_to_an_agent_that_it_did_not_start() {
+    let (_profile, told, mut other) = told_before_and_after_a_rescue("told-other", |at| {
+        let mut other = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "shim_pty::shim_pty_tests::child_listens_until_its_input_ends",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(LISTEN_AT, at)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Until it listens, or ends.
+        let output = std::io::BufReader::new(other.stdout.take().unwrap());
+        let listens = std::io::BufRead::lines(output).any(|line| line.unwrap().contains(LISTENS));
+        assert!(listens, "the other agent ended before it listened");
+        other
+    });
+    drop(other.stdin.take());
+    let _ = other.wait().unwrap();
+    let limit = vec![crate::offer::text::SESSION_ENDS_WITH_CONNECTION_LINE.to_owned()];
+    assert_eq!(told, [vec![], limit, vec![]]);
+}
+
+/// Where the child half listens. Set by its parent.
+const LISTEN_AT: &str = "SSH_BROKER_TEST_LISTEN_AT";
+const LISTENS: &str = "the other agent listens";
+
+#[test]
+#[ignore = "child half of the_notices_of_a_rescue_do_not_go_to_an_agent_that_it_did_not_start"]
+fn child_listens_until_its_input_ends() {
+    let at = std::env::var_os(LISTEN_AT).expect("this is a child half; a test of this module starts it");
+    let _listener =
+        crate::afunix::Listener::bind(std::path::Path::new(&at), crate::socket_loc::Integrity::Medium).unwrap();
+    // Its own line: the harness has written the test's name without an end.
+    println!("\n{LISTENS}");
+    std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).unwrap();
+}
+
+/// What a later rescue has to tell replaces what an earlier one had, also when it is nothing: that rescue waited for
+/// an agent that another login started.
+#[test]
+fn the_notices_of_a_later_rescue_replace_those_of_an_earlier_one() {
+    use crate::logon::Survival::{EndsWithConnection, MayEndWithConnection};
+    let (_empty, nowhere) = no_agent_location("told-later");
+    let (_served, at, listener) = location_with_listener("told-later-r");
+    let agent = agent_that_is_silent(listener, at.path());
+    let connected = |started| Rescued::Connected {
+        socket: crate::afunix::connect(at.path()).unwrap(),
+        modes: None,
+        started,
+    };
+    let mut rescue = Answers(
+        [
+            connected(started_here(EndsWithConnection)),
+            connected(started_here(MayEndWithConnection)),
+            connected(None),
+            Rescued::Plain,
+        ]
+        .into(),
+    );
+    let mut told = Vec::new();
+
+    let relayed = super::try_relay_with(
+        &folder_of(Ok(nowhere)),
+        &Login {
+            exec: None,
+            elevation: None,
+        },
+        &mut Vec::new(),
+        None,
+        std::io::empty(),
+        &mut rescue,
+        &mut |_conn, _modes, _login, notices| {
+            told.push(notices.to_vec());
+            Ok(hung_up())
+        },
+    )
+    .unwrap();
+    agent.finish();
+
+    assert_eq!(relayed, None, "the last rescue gave up: the shim fails open");
+    let line = |line: &str| vec![line.to_owned()];
+    assert_eq!(
+        told,
+        [
+            line(crate::offer::text::SESSION_ENDS_WITH_CONNECTION_LINE),
+            line(crate::offer::text::SESSION_MAY_END_WITH_CONNECTION_LINE),
+            vec![]
+        ]
+    );
 }
 
 // A command with a terminal -----
@@ -994,7 +1199,7 @@ fn a_command_with_a_console_relays_as_a_pty_session_with_the_command() {
         None,
         std::io::empty(),
         &mut Never,
-        &mut |_conn, _modes, login| {
+        &mut |_conn, _modes, login, _notices| {
             asked.push(login.exec.as_ref().map(|exec| exec.command.clone()));
             Ok(Interactive::Pumped(Pumped {
                 outcome: Ok(Outcome::Exited(3)),
@@ -1027,7 +1232,7 @@ fn a_command_without_a_terminal_does_not_take_the_console_relay() {
         None,
         std::io::empty(),
         &mut Never,
-        &mut |_conn, _modes, _login| panic!("a command without a terminal used the console relay"),
+        &mut |_conn, _modes, _login, _notices| panic!("a command without a terminal used the console relay"),
     )
     .unwrap();
 
@@ -1051,7 +1256,7 @@ fn a_command_asks_the_agent_for_the_policy_of_its_login() {
             None,
             std::io::empty(),
             &mut Never,
-            &mut |_conn, _modes, _login| panic!("a command without a terminal used the console relay"),
+            &mut |_conn, _modes, _login, _notices| panic!("a command without a terminal used the console relay"),
         )
         .unwrap();
         assert_eq!(relayed, Some(0), "{elevation:?}");
@@ -1078,7 +1283,7 @@ fn a_login_with_a_console_reaches_the_console_relay_with_its_policy() {
                 None,
                 std::io::empty(),
                 &mut Never,
-                &mut |_conn, _modes, login| {
+                &mut |_conn, _modes, login, _notices| {
                     asked.push(login.elevation);
                     Ok(Interactive::Pumped(Pumped {
                         outcome: Ok(Outcome::Exited(3)),
@@ -1112,7 +1317,7 @@ fn an_unanswered_terminal_command_is_not_sent_again() {
         None,
         std::io::empty(),
         &mut Never,
-        &mut |_conn, _modes, _login| {
+        &mut |_conn, _modes, _login, _notices| {
             attempts += 1;
             assert!(attempts <= 1, "the command was sent again");
             Ok(hung_up())
@@ -1276,7 +1481,7 @@ fn a_command_the_agent_hands_back_falls_open_after_the_cause_with_its_stdin_unre
         None,
         stdin,
         &mut Never,
-        &mut |_conn, _modes, _login| panic!("a command without a terminal used the console relay"),
+        &mut |_conn, _modes, _login, _notices| panic!("a command without a terminal used the console relay"),
     )
     .unwrap();
 
@@ -1311,7 +1516,7 @@ fn a_session_with_a_terminal_the_agent_hands_back_falls_open_after_the_cause_wit
             None,
             std::io::empty(),
             &mut Never,
-            &mut |_conn, _modes, _login| {
+            &mut |_conn, _modes, _login, _notices| {
                 attempts += 1;
                 Ok(Interactive::Pumped(Pumped {
                     outcome: Ok(Outcome::HandedBack("the token cannot be made".into())),
@@ -1349,7 +1554,7 @@ fn a_close_without_a_byte_is_not_a_hand_back() {
         None,
         std::io::empty(),
         &mut Never,
-        &mut |_conn, _modes, _login| panic!("a command without a terminal used the console relay"),
+        &mut |_conn, _modes, _login, _notices| panic!("a command without a terminal used the console relay"),
     )
     .unwrap();
     agent.finish();
@@ -1400,7 +1605,7 @@ fn a_command_whose_agent_closes_after_serving_without_an_exit_status_exits_255_a
         None,
         std::io::empty(),
         &mut Never,
-        &mut |_conn, _modes, _login| panic!("a command without a terminal used the console relay"),
+        &mut |_conn, _modes, _login, _notices| panic!("a command without a terminal used the console relay"),
     )
     .unwrap();
     assert_eq!(agent.finish(), 1);
@@ -1444,7 +1649,7 @@ fn a_command_whose_connection_breaks_after_serving_exits_254_and_says_so() {
         None,
         stdin,
         &mut Never,
-        &mut |_conn, _modes, _login| panic!("a command without a terminal used the console relay"),
+        &mut |_conn, _modes, _login, _notices| panic!("a command without a terminal used the console relay"),
     )
     .unwrap();
     assert_eq!(agent.finish(), 1);
@@ -1488,7 +1693,7 @@ fn a_session_with_a_terminal_whose_connection_ends_after_the_answer_says_why_aft
                 None,
                 std::io::empty(),
                 &mut Never,
-                &mut |_conn, _modes, _login| {
+                &mut |_conn, _modes, _login, _notices| {
                     attempts += 1;
                     Ok(Interactive::Pumped(Pumped {
                         outcome: outcome(),
@@ -1554,7 +1759,7 @@ fn a_session_whose_input_failed_says_so_and_not_that_the_agent_did() {
             None,
             std::io::empty(),
             &mut Never,
-            &mut |_conn, _modes, _login| {
+            &mut |_conn, _modes, _login, _notices| {
                 Ok(Interactive::InputFailed(
                     Pumped {
                         outcome: outcome(),
@@ -1953,7 +2158,7 @@ fn the_shims_own_wake_record_is_of_a_kind_the_relay_never_forwards() {
 
 // The root process of a console keeps running through Ctrl+C -----------------------------
 
-/// A shell started under the shim, or under the `console-fallback` verb in a pseudoconsole, shares the
+/// A shell started under the shim, or under the `session-shell` verb in a pseudoconsole, shares the
 /// console with the process that started it, and a Ctrl+C is raised in every process on the console. The
 /// shell answers it itself (cmd.exe clears its line, a running program ends); the process that started the
 /// shell must stay, or the session ends with it.
@@ -1980,40 +2185,6 @@ fn a_spawn_that_fails_does_not_put_the_command_line_in_its_error() {
         .unwrap_err();
     assert!(matches!(error, crate::shell::StartError::Program(_)), "{error:?}");
     assert!(!error.to_string().contains("the-command-text-of-the-user"), "{error}");
-}
-
-/// A writer that fails, as a console whose pseudoconsole is gone would.
-struct Broken;
-
-impl std::io::Write for Broken {
-    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-        Err(std::io::Error::other("the pipe is being closed"))
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// The notice is the verb's one message to the user; if it cannot be written, the user is told
-/// that on the console, and the shell still starts.
-#[test]
-fn a_notice_is_written_with_a_carriage_return_and_a_failure_to_write_it_is_said() {
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    super::show_notice(&mut out, &mut err, "the notice");
-    assert_eq!(out, b"the notice\r\n");
-    assert!(err.is_empty());
-
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    super::show_notice(&mut out, &mut err, "");
-    assert!(out.is_empty() && err.is_empty(), "an empty notice prints nothing");
-
-    let mut err = Vec::new();
-    super::show_notice(&mut Broken, &mut err, "the notice");
-    let said = String::from_utf8(err).unwrap();
-    assert!(
-        said.starts_with("ssh-broker: could not show the notice") && said.contains("the pipe is being closed"),
-        "{said:?}"
-    );
 }
 
 // A folder that is refused -----

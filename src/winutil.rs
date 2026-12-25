@@ -10,6 +10,8 @@
 
 mod file_id;
 pub use file_id::FileId;
+mod interactive;
+pub use interactive::{InteractiveLogon, SessionToken, Unelevated};
 mod unelevated;
 pub use unelevated::UnelevatedToken;
 
@@ -17,7 +19,7 @@ use crate::shell::StartError;
 use anyhow::Context;
 use std::ffi::OsString;
 use std::mem::offset_of;
-use windows::Win32::Foundation::{CloseHandle, ERROR_BAD_LENGTH, ERROR_INSUFFICIENT_BUFFER, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_BAD_LENGTH, ERROR_INSUFFICIENT_BUFFER, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Security::{
     GetTokenInformation, PSID, SID, SID_AND_ATTRIBUTES, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TokenGroups,
 };
@@ -27,9 +29,9 @@ use windows::Win32::System::Diagnostics::Debug::{
 };
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateProcessW,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, UpdateProcThreadAttribute,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, INFINITE,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, PROCESS_CREATION_FLAGS,
+    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -46,6 +48,16 @@ impl OwnedHandle {
     /// The raw handle as `isize`, for passing to a relay thread (HANDLE is not `Send`).
     pub fn raw(&self) -> isize {
         self.0.0 as isize
+    }
+}
+
+/// The handle as a `File`, which owns it from then on.
+impl From<OwnedHandle> for std::fs::File {
+    fn from(handle: OwnedHandle) -> std::fs::File {
+        use std::os::windows::io::{FromRawHandle, RawHandle};
+        let handle = std::mem::ManuallyDrop::new(handle);
+        // SAFETY: an open handle whose one owner gives it up here.
+        unsafe { std::fs::File::from_raw_handle(handle.0.0 as RawHandle) }
     }
 }
 
@@ -396,7 +408,8 @@ impl From<windows::core::Error> for StartError {
 /// An anonymous pipe that hands bytes to a child through a handle it inherits (see [`crate::handoff`]).
 ///
 /// Only the read end is inheritable, and a child gets it only by naming it in a
-/// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`. The write end stays with the agent.
+/// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, or as a standard handle of a process the Secondary Logon service starts. The
+/// write end stays here.
 pub struct Handoff {
     read: OwnedHandle,
     write: std::fs::File,
@@ -434,6 +447,43 @@ impl Handoff {
         drop(read);
         write.write_all(bytes)
     }
+}
+
+/// `NUL` for writing, inheritable: a child's standard output or error that goes nowhere.
+pub fn inheritable_nul() -> std::io::Result<OwnedHandle> {
+    use std::os::windows::io::IntoRawHandle;
+    let nul = std::fs::OpenOptions::new().write(true).open("NUL")?;
+    let nul = OwnedHandle(HANDLE(nul.into_raw_handle()));
+    // SAFETY: an open handle.
+    unsafe { crate::pipes::set_inheritable(nul.0) }?;
+    Ok(nul)
+}
+
+/// Clear the "ignore Ctrl+C" setting that a secondary-logon call (the prompt path's for the agent, the agent's for a
+/// session host) sets on its child; every shell and command in every session would inherit it.
+pub(crate) fn reset_inherited_start_state() -> windows::core::Result<()> {
+    use windows::Win32::System::Console::SetConsoleCtrlHandler;
+    // SAFETY: no pointers; this process's own setting.
+    unsafe { SetConsoleCtrlHandler(None, false) }
+}
+
+/// Block until `process` has ended and return its exit code.
+pub(crate) fn wait_for_exit(process: &OwnedHandle) -> windows::core::Result<u32> {
+    let mut code = 0u32;
+    // SAFETY: an open process handle and a valid out-pointer.
+    unsafe {
+        if WaitForSingleObject(process.0, INFINITE) != WAIT_OBJECT_0 {
+            return Err(windows::core::Error::from_thread());
+        }
+        GetExitCodeProcess(process.0, &mut code)?;
+    }
+    Ok(code)
+}
+
+/// `text` in UTF-16 with a terminating NUL.
+pub(crate) fn wide(text: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    text.encode_wide().chain(std::iter::once(0)).collect()
 }
 
 /// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (processthreadsapi.h) — restrict the child's inherited handles

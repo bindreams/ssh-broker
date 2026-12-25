@@ -6,12 +6,15 @@
 //! handles are never leaked into the child — even under concurrent EXEC spawns, where a
 //! global inheritable-flag approach would race.
 
+use crate::session_host;
+use crate::session_host::start::HostProcess;
 use crate::shell::StartError;
-use crate::winutil::{ChildConsole, OwnedHandle, UnelevatedToken, spawn_suspended};
+use crate::winutil::{
+    ChildConsole, OwnedHandle, SessionToken, UnelevatedToken, contain_and_resume, spawn_suspended, wait_for_exit,
+};
 use std::path::Path;
 use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
 use windows::Win32::System::Pipes::CreatePipe;
-use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
 
 /// A child process with redirected stdin/stdout/stderr (the EXEC path).
 pub struct ExecChild {
@@ -24,6 +27,9 @@ pub struct ExecChild {
     stdin_write: Option<OwnedHandle>,
     stdout_read: OwnedHandle,
     stderr_read: OwnedHandle,
+    /// The session host that created the command, if one did: held until this drops, after the last of the output was
+    /// read.
+    pub(crate) host: Option<HostProcess>,
 }
 
 /// Create an anonymous pipe (read, write) as owned handles.
@@ -35,52 +41,67 @@ unsafe fn create_pipe() -> windows::core::Result<(OwnedHandle, OwnedHandle)> {
 }
 
 /// Mark a handle inheritable.
-unsafe fn set_inheritable(h: HANDLE) -> windows::core::Result<()> {
+pub(crate) unsafe fn set_inheritable(h: HANDLE) -> windows::core::Result<()> {
     unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
 }
 
+/// Create the program of `line` suspended with `ends` (its standard input, output and error, which must be
+/// inheritable), and return its process and primary thread; the rest is as for [`ExecChild::spawn`]. The caller
+/// closes `ends` after it, or the program's output never ends.
+pub(crate) fn create_suspended(
+    line: &str,
+    ends: &[OwnedHandle; 3],
+    cwd: Option<&Path>,
+    as_user: Option<&UnelevatedToken>,
+    extra_env: &[(&str, &str)],
+) -> Result<(OwnedHandle, OwnedHandle), StartError> {
+    // Inherit EXACTLY these three handles, so the listening socket and other connections'
+    // handles never reach the command.
+    let handles: [HANDLE; 3] = [ends[0].0, ends[1].0, ends[2].0];
+    // The command has a console of its own with no window (see `agent::console`), which also keeps a
+    // Ctrl+C it raises for its console (`GenerateConsoleCtrlEvent`, group 0) from reaching the agent
+    // or other sessions' commands.
+    // SAFETY: the handles are open for the call, and the caller made them inheritable.
+    unsafe { spawn_suspended(line, cwd, ChildConsole::NoWindow, handles, &handles, as_user, extra_env) }
+}
+
 impl ExecChild {
-    /// Spawn `command` with redirected std streams, optionally in `cwd`, with the agent's token or the token
-    /// `as_user` when it is given, and `extra_env` put over the environment it inherits (see
-    /// [`spawn_suspended`]). `CreateProcessW` cannot run leading whitespace, which [`crate::shim::spawn_line`]
-    /// trims.
+    /// Spawn `command` with redirected std streams, optionally in `cwd`, with the token `on` says and `extra_env` put
+    /// over the environment it inherits (see [`spawn_suspended`]). `CreateProcessW` cannot run leading whitespace,
+    /// which [`crate::shim::spawn_line`] trims.
     pub fn spawn(
         command: &str,
         cwd: Option<&Path>,
-        as_user: Option<&UnelevatedToken>,
+        on: SessionToken<'_>,
         extra_env: &[(&str, &str)],
     ) -> Result<ExecChild, StartError> {
         unsafe {
             let (stdin_read, stdin_write) = create_pipe()?;
             let (stdout_read, stdout_write) = create_pipe()?;
             let (stderr_read, stderr_write) = create_pipe()?;
-            // Only the child-side ends are inheritable; the parent-side ends stay private.
-            set_inheritable(stdin_read.0)?;
-            set_inheritable(stdout_write.0)?;
-            set_inheritable(stderr_write.0)?;
-
-            // Inherit EXACTLY these three handles, so the listening socket and other connections'
-            // handles never reach the command.
-            let handles: [HANDLE; 3] = [stdin_read.0, stdout_write.0, stderr_write.0];
-            // The command has a console of its own with no window (see `agent::console`), which also keeps a
-            // Ctrl+C it raises for its console (`GenerateConsoleCtrlEvent`, group 0) from reaching the agent
-            // or other sessions' commands.
-            let (process, thread) = spawn_suspended(
-                crate::shim::spawn_line(command),
-                cwd,
-                ChildConsole::NoWindow,
-                handles,
-                &handles,
-                as_user,
-                extra_env,
-            )?;
-            // The parent keeps stdin_write/stdout_read/stderr_read; close the child-side ends
-            // so the parent's reads see EOF when the child exits.
-            drop(stdin_read);
-            drop(stdout_write);
-            drop(stderr_write);
-
-            let job = crate::winutil::contain_and_resume(process.0, thread.0, "command")?;
+            let line = crate::shim::spawn_line(command);
+            let ends = [stdin_read, stdout_write, stderr_write];
+            // Only the child-side ends are inheritable; the parent-side ends stay private. Both ways close them:
+            // the parent's reads see EOF when the child exits.
+            let start = |ends: [OwnedHandle; 3], as_user| -> Result<_, StartError> {
+                for end in &ends {
+                    set_inheritable(end.0)?;
+                }
+                let (process, thread) = create_suspended(line, &ends, cwd, as_user, extra_env)?;
+                let job = contain_and_resume(process.0, thread.0, "command")?;
+                Ok((process, thread, job, None))
+            };
+            let (process, thread, job, host) = match on {
+                SessionToken::Own => start(ends, None)?,
+                SessionToken::Cut(token) => start(ends, Some(token))?,
+                SessionToken::Interactive(logon) => {
+                    let hosted = session_host::start::command(logon, line, ends, cwd, extra_env)?;
+                    let job = hosted.contain_and_resume("command")?;
+                    // Nothing more to ask: the host ends.
+                    drop(hosted.requests);
+                    (hosted.process, hosted.thread, job, Some(hosted.host))
+                }
+            };
 
             Ok(ExecChild {
                 process,
@@ -89,8 +110,15 @@ impl ExecChild {
                 stdin_write: Some(stdin_write),
                 stdout_read,
                 stderr_read,
+                host,
             })
         }
+    }
+
+    /// End the session host and return its exit code; `None` for a command without one. Call it once the output was read
+    /// to its end. Any code but 0 is that of a host that failed after it had created the command.
+    pub fn end_host(&mut self) -> Option<windows::core::Result<u32>> {
+        self.host.take().map(HostProcess::end)
     }
 
     /// Raw stdout-read handle (`isize`) for the relay's reader thread.
@@ -117,12 +145,7 @@ impl ExecChild {
 
     /// Block until the child exits and return its exit code (bit-preserving `u32`→`i32`).
     pub fn wait(&self) -> windows::core::Result<i32> {
-        unsafe {
-            WaitForSingleObject(self.process.0, INFINITE);
-            let mut code = 0u32;
-            GetExitCodeProcess(self.process.0, &mut code)?;
-            Ok(code as i32)
-        }
+        wait_for_exit(&self.process).map(|code| code as i32)
     }
 }
 

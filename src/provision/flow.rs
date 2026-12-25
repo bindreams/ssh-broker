@@ -146,8 +146,8 @@ pub struct SessionTask {
 /// restarts itself when its process fails) while another is being stopped. They stay disabled for
 /// the caller to copy the exe; [`repair_sessions`] enables them again, and a run that is killed
 /// before that leaves them for the next `install` to repair. The agents are looked for again after
-/// each round until none is left: a condition re-checked, not an attempt count; a process that
-/// outlives the bound fails the stop through `wait`, naming its pid.
+/// each round until none is left ([`end_until_none`]); a process that outlives the bound fails the stop
+/// through `wait`, naming its pid.
 ///
 /// Only a background agent is ended here. A shim is left alone and, if it holds the exe, the copy
 /// reports it as it does today; a desktop agent that is not an instance of the logon task keeps its
@@ -156,9 +156,9 @@ pub fn stop_sessions<P>(
     tasks: impl FnOnce() -> anyhow::Result<Vec<SessionTask>>,
     mut disable: impl FnMut(&str) -> anyhow::Result<()>,
     mut stop_task: impl FnMut(&str) -> anyhow::Result<()>,
-    mut agents: impl FnMut() -> anyhow::Result<Vec<P>>,
-    mut end: impl FnMut(&P) -> anyhow::Result<()>,
-    mut wait: impl FnMut(Vec<P>) -> anyhow::Result<()>,
+    agents: impl FnMut() -> anyhow::Result<Vec<P>>,
+    end: impl FnMut(&P) -> anyhow::Result<()>,
+    wait: impl FnMut(Vec<P>) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let tasks = tasks()?;
     for task in &tasks {
@@ -167,13 +167,22 @@ pub fn stop_sessions<P>(
     for task in &tasks {
         stop_task(&task.name)?;
     }
+    end_until_none(agents, end, wait)
+}
+
+/// End what `find` finds and `wait` for it, until it finds nothing: a condition re-checked, not an attempt count.
+pub fn end_until_none<P>(
+    mut find: impl FnMut() -> anyhow::Result<Vec<P>>,
+    mut end: impl FnMut(&P) -> anyhow::Result<()>,
+    mut wait: impl FnMut(Vec<P>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     loop {
-        let found = agents()?;
+        let found = find()?;
         if found.is_empty() {
             return Ok(());
         }
-        for agent in &found {
-            end(agent)?;
+        for process in &found {
+            end(process)?;
         }
         wait(found)?;
     }

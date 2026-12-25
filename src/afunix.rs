@@ -321,6 +321,33 @@ pub(crate) fn connect(path: &Path) -> anyhow::Result<Socket> {
     Ok(sock)
 }
 
+/// The process at the other end of a connected `sock`: for a client, the one that listens.
+#[cfg(windows)]
+pub(crate) fn peer_pid(sock: &Socket) -> std::io::Result<u32> {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{SIO_AF_UNIX_GETPEERPID, SOCKET, SOCKET_ERROR, WSAIoctl};
+    let mut pid = 0u32;
+    let mut returned = 0u32;
+    // SAFETY: the open socket of `sock`, an out-buffer of the size given with it, and a valid out-pointer.
+    let result = unsafe {
+        WSAIoctl(
+            SOCKET(sock.as_raw_socket() as usize),
+            SIO_AF_UNIX_GETPEERPID,
+            None,
+            0,
+            Some((&raw mut pid).cast()),
+            size_of::<u32>() as u32,
+            &mut returned,
+            None,
+            None,
+        )
+    };
+    if result == SOCKET_ERROR {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(pid)
+}
+
 /// Clear the `HANDLE_FLAG_INHERIT` bit on a socket so it is never duplicated into a
 /// spawned child — otherwise a child (the brokered shell) would inherit the listening
 /// socket or another session's connection, defeating the ACL boundary.

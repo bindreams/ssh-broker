@@ -2,7 +2,7 @@
 //! system directory.
 
 use std::ffi::OsString;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 use ::windows::Win32::Storage::FileSystem::SearchPathW;
@@ -12,6 +12,7 @@ use ::windows::core::PCWSTR;
 use super::{Host, join_windows};
 use crate::provision::layout::Layout;
 use crate::provision::procwait::file_id;
+use crate::winutil::wide;
 
 /// The machine this process runs on.
 pub struct WindowsHost;
@@ -104,10 +105,6 @@ pub(super) fn find_in(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
         }
     }
     None
-}
-
-fn wide(text: &std::ffi::OsStr) -> Vec<u16> {
-    text.encode_wide().chain(std::iter::once(0)).collect()
 }
 
 /// `C:\Windows\System32`, from the system and not from the `SystemRoot` variable: the

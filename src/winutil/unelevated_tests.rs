@@ -5,10 +5,8 @@
 use super::*;
 use crate::account::{Elevation, INTEGRITY_LOW, INTEGRITY_MEDIUM, elevation, elevation_of, integrity_of};
 use crate::acl::{Sid, WellKnown};
-use crate::protocol::ElevationPolicy;
-use crate::socket_loc::StepDown;
 use crate::test_support::{acl_entries, drain, own_token_copy, text_of};
-use crate::winutil::{ChildConsole, own_token, spawn_suspended, token_information};
+use crate::winutil::{ChildConsole, SessionToken, own_token, spawn_suspended, token_information};
 use windows::Win32::Security::{ACL, TOKEN_DEFAULT_DACL, TOKEN_QUERY, TokenDefaultDacl};
 use windows::Win32::System::Threading::{OpenProcessToken, TerminateProcess};
 
@@ -130,44 +128,14 @@ fn the_default_dacl_of_the_token_gives_the_user_system_and_the_logon_session_the
     assert_eq!(aces, expected);
 }
 
-/// The production maker of the step-down follows the table of [`crate::account::step_down`] for this process's
-/// own level: a token for the three policies that start unelevated, exactly when this process is at High; for
-/// `always`, the process's own token at High and a refusal below it.
-#[test]
-fn the_production_step_down_follows_the_table_at_this_process_s_level() {
-    let at_high = crate::account::integrity().unwrap() == crate::socket_loc::Integrity::High;
-    for policy in [
-        ElevationPolicy::Never,
-        ElevationPolicy::Prompt,
-        ElevationPolicy::AutoApprove,
-    ] {
-        let given = UnelevatedToken::for_policy(Some(policy)).unwrap();
-        assert!(
-            matches!((at_high, &given), (true, StepDown::Token(_)) | (false, StepDown::Own)),
-            "{policy:?}"
-        );
-    }
-    // A login that set nothing is stepped down the same way when the token can be made, as it can here.
-    let nothing = UnelevatedToken::for_policy(None).unwrap();
-    assert!(
-        matches!((at_high, &nothing), (true, StepDown::Token(_)) | (false, StepDown::Own)),
-        "nothing"
-    );
-    let always = UnelevatedToken::for_policy(Some(ElevationPolicy::Always)).unwrap();
-    assert!(
-        matches!((at_high, &always), (true, StepDown::Own) | (false, StepDown::Refused)),
-        "always"
-    );
-}
-
 /// The session starts take the token: a command on pipes and one in a pseudoconsole run to the end with it, and
 /// their exit codes come back. (Whether the elevated process's child survives the start is
 /// `tests/unelevated_token_windows.rs`.)
 #[test]
 fn a_command_on_pipes_and_one_in_a_pseudoconsole_run_with_the_token() {
     let token = UnelevatedToken::of_this_process().expect("make the token");
-    let on_pipes =
-        crate::pipes::ExecChild::spawn("cmd.exe /c exit 5", None, Some(&token), &[]).expect("start on pipes");
+    let on_pipes = crate::pipes::ExecChild::spawn("cmd.exe /c exit 5", None, SessionToken::Cut(&token), &[])
+        .expect("start on pipes");
     let (out, err) = (drain(on_pipes.stdout_read_raw()), drain(on_pipes.stderr_read_raw()));
     let code = on_pipes.wait();
     // Join before any assert: the readers use handles `on_pipes` closes.
@@ -178,8 +146,15 @@ fn a_command_on_pipes_and_one_in_a_pseudoconsole_run_with_the_token() {
         "on pipes, the child said:
 {said}"
     );
-    let mut in_pty = crate::conpty::PtySession::spawn("cmd.exe /c exit 6", 80, 24, None, None, Some(&token), &[])
-        .expect("start in a pseudoconsole");
+    let mut in_pty = crate::conpty::PtySession::spawn(
+        crate::conpty::Program::Line("cmd.exe /c exit 6"),
+        80,
+        24,
+        None,
+        SessionToken::Cut(&token),
+        &[],
+    )
+    .expect("start in a pseudoconsole");
     let output = drain(in_pty.out_read_raw());
     let code = in_pty.wait();
     in_pty.close_pty(); // the output pipe ends once the pseudoconsole is closed

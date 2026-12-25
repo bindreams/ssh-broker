@@ -74,6 +74,7 @@ fn background(expect_user: Option<&str>) -> Route {
     Route::Agent(AgentArgs {
         background: Some(BackgroundArgs {
             expect_user: expect_user.map(str::to_string),
+            unelevated_logon: false,
         }),
     })
 }
@@ -85,6 +86,25 @@ fn agent_background_flags_parse() {
         route_line("ssh-broker.exe agent --background --expect-user S-1-5-21-1-2-3-1001"),
         background(Some("S-1-5-21-1-2-3-1001"))
     );
+}
+
+#[test]
+fn the_unelevated_logon_flag_takes_no_value_and_goes_with_the_expected_user_in_any_order() {
+    let expected = |user: Option<&str>| {
+        Route::Agent(AgentArgs {
+            background: Some(BackgroundArgs {
+                expect_user: user.map(str::to_string),
+                unelevated_logon: true,
+            }),
+        })
+    };
+    for (line, user) in [
+        ("agent --background --unelevated-logon", None),
+        ("agent --background --expect-user S-1 --unelevated-logon", Some("S-1")),
+        ("agent --background --unelevated-logon --expect-user S-1", Some("S-1")),
+    ] {
+        assert_eq!(route_line(&format!("ssh-broker.exe {line}")), expected(user), "{line}");
+    }
 }
 
 #[test]
@@ -106,6 +126,9 @@ fn agent_unknown_flag_is_not_the_shim() {
         "ssh-broker.exe agent --background --expect-user",
         "ssh-broker.exe agent --background --expect-user a --expect-user b",
         "ssh-broker.exe agent --background --background",
+        "ssh-broker.exe agent --unelevated-logon",
+        "ssh-broker.exe agent --background --unelevated-logon --unelevated-logon",
+        "ssh-broker.exe agent --background --unelevated-logon 5",
         "ssh-broker.exe agent --background stray",
     ] {
         assert_eq!(route_line(line), Route::Usage(Verb::Agent), "{line}");
@@ -373,50 +396,65 @@ fn doctor_probe_takes_the_directory_to_make_a_junction_in_or_to_follow() {
     }
 }
 
-/// The hidden verb of a terminal session's fallback shell takes the value of the pipe handle it
+/// The hidden verb that runs a terminal session takes the value of the pipe handle it
 /// inherited, and `--login` before it for a session without a command; any other shape is a usage
 /// error, never the shim.
 #[test]
-fn console_fallback_takes_the_value_of_its_handle() {
+fn session_shell_takes_the_value_of_its_handle() {
+    use crate::handle_value::HandleValue;
     let args = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
     assert_eq!(
-        route(&args(&["console-fallback", "1234"]), "ignored"),
-        Route::ConsoleFallback {
-            handle: 1234,
+        route(&args(&["session-shell", "1234"]), "ignored"),
+        Route::SessionShell {
+            handle: HandleValue::try_from(1234).unwrap(),
             login: false
         }
     );
     assert_eq!(
-        route(&args(&["console-fallback", "--login", "88"]), "ignored"),
-        Route::ConsoleFallback {
-            handle: 88,
+        route(&args(&["session-shell", "--login", "88"]), "ignored"),
+        Route::SessionShell {
+            handle: HandleValue::try_from(88).unwrap(),
             login: true
         }
     );
     for args in [
-        vec!["console-fallback"],
-        vec!["console-fallback", "a notice", "cmd.exe"],
-        vec!["console-fallback", "C:/a b/file"],
-        vec!["console-fallback", "-1"],
-        // A NULL handle is never valid; a sign is not part of a handle's value; a value that does not
-        // fit is not one.
-        vec!["console-fallback", "0"],
-        vec!["console-fallback", "00"],
-        vec!["console-fallback", "+5"],
-        vec!["console-fallback", "-0"],
-        vec!["console-fallback", "18446744073709551616"],
-        vec!["console-fallback", "99999999999999999999999999"],
-        vec!["console-fallback", "--login", "0"],
-        vec!["console-fallback", "--login", "+5"],
-        vec!["console-fallback", ""],
-        vec!["console-fallback", " 5"],
-        vec!["console-fallback", "--login"],
-        vec!["console-fallback", "--login", "x"],
-        vec!["console-fallback", "12", "--login"],
+        vec!["session-shell"],
+        vec!["session-shell", "a notice", "cmd.exe"],
+        vec!["session-shell", "C:/a b/file"],
+        vec!["session-shell", "-1"],
+        // What no handle has, and a sign, which is not part of a value.
+        vec!["session-shell", "0"],
+        vec!["session-shell", "00"],
+        vec!["session-shell", "+5"],
+        vec!["session-shell", "-0"],
+        vec!["session-shell", "18446744073709551616"],
+        // The pseudo-handles are negative: they name whatever process asks.
+        vec!["session-shell", "18446744073709551615"],
+        vec!["session-shell", "4294967295"],
+        vec!["session-shell", "2147483648"],
+        vec!["session-shell", "99999999999999999999999999"],
+        vec!["session-shell", "--login", "0"],
+        vec!["session-shell", "--login", "+5"],
+        vec!["session-shell", ""],
+        vec!["session-shell", " 5"],
+        vec!["session-shell", "--login"],
+        vec!["session-shell", "--login", "x"],
+        vec!["session-shell", "12", "--login"],
     ] {
         let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
-        assert_eq!(route(&args, "ignored"), Route::Usage(Verb::ConsoleFallback), "{args:?}");
+        assert_eq!(route(&args, "ignored"), Route::Usage(Verb::SessionShell), "{args:?}");
     }
+}
+
+/// The hidden verb of the agent's session hosts, which gets everything on its standard input: an argument is a
+/// usage error, never the shim.
+#[test]
+fn session_host_takes_no_arguments() {
+    assert_eq!(route_line("ssh-broker.exe session-host"), Route::SessionHost);
+    assert_eq!(
+        route_line("ssh-broker.exe session-host 4"),
+        Route::Usage(Verb::SessionHost)
+    );
 }
 
 /// `ssh host agent` arrives as `-c agent`, so argv[1] is `-c` and no verb can collide with a
@@ -428,7 +466,8 @@ fn a_command_named_like_a_verb_is_still_shim_exec() {
         "install",
         "doctor",
         "doctor-probe",
-        "console-fallback",
+        "session-shell",
+        "session-host",
         "logout",
         "elevate",
         "auto-login",

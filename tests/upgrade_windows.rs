@@ -13,11 +13,15 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use ssh_broker::autologin::{self, PasswordSource, WindowsEnv};
+use ssh_broker::cmdline::split_args;
+use ssh_broker::provision::procwait::{self, Process};
 use ssh_broker::provision::session_task::{task_name, task_problem};
 use ssh_broker::provision::{self, taskscheduler};
+use ssh_broker::route::SESSION_HOST_VERB;
 use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{
-    CREATE_PROCESS_LOGON_FLAGS, GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
+    CREATE_PROCESS_LOGON_FLAGS, GetExitCodeProcess, GetProcessId, LOGON_WITH_PROFILE, TerminateProcess,
+    WaitForSingleObject,
 };
 
 #[path = "common/account.rs"]
@@ -42,6 +46,8 @@ mod password;
 mod process_list;
 #[path = "common/psreadline.rs"]
 mod psreadline;
+#[path = "common/pty_client.rs"]
+mod pty_client;
 #[path = "common/session_end.rs"]
 mod session_end;
 #[path = "common/sshd_rig.rs"]
@@ -52,6 +58,7 @@ mod stand_in;
 use account_fixture::{Account, ServiceLogon};
 use agent_conn::{BackgroundAgent, local_account};
 use install::{Install, OPENSSH_KEY, reg};
+use pty_client::PtyRun;
 use sshd_rig::{ConsoleClient, assert_stars, password_line};
 use stand_in::Kit;
 
@@ -181,7 +188,7 @@ impl Scene {
         bounded_wait::wait_for_exit(
             self.session.process.0,
             // SAFETY: a valid process handle.
-            unsafe { windows::Win32::System::Threading::GetProcessId(self.session.process.0) },
+            unsafe { GetProcessId(self.session.process.0) },
             "the prompt-path background agent after install",
             bounded_wait::CHILD_EXIT_BOUND,
             &[],
@@ -324,6 +331,63 @@ fn install_upgrade_that_succeeds_ends_a_background_session_and_restarts_auto_log
     assert!(
         !tasks.is_empty() && tasks.iter().all(|task| task.enabled),
         "an auto-login task is not enabled after install: {tasks:?}"
+    );
+}
+
+/// Elevated (CI only). An administrator's unelevated session has a host, which runs the installed exe too and ends only
+/// after its agent has. With such a session open, `install` replaces the exe, and the host is gone by then.
+#[test]
+fn install_upgrade_with_an_administrators_session_open_succeeds_after_its_host_is_gone() {
+    let _machine = machine::exclusive();
+    account_fixture::assert_elevated();
+    let scene = scene();
+    let account = Account::create("up4", true);
+    account.make_administrator();
+    // The shim is a copy; the agent it starts runs the installed exe.
+    let kit = Kit::broker_with_helper("up4");
+    let location = account.try_socket_location();
+    let mut run = PtyRun::start(&kit, &account, &kit.exe, LOGON_WITH_PROFILE, &[])
+        .with_context(move || location.as_ref().map(stand_in::read_logs).unwrap_or_default());
+    run.read_until("Enter your Windows password to start one.");
+    run.type_line(&account.password);
+    run.type_line("whoami");
+    run.read_until(&format!("\\{}", account.name));
+    let command_line = |pid| {
+        let process = Process::open(pid)
+            .unwrap()
+            .expect("a process of the open session has exited");
+        procwait::command_line_of(&process).unwrap()
+    };
+    // Only the host: a session on the fallback token runs under `session-shell`, with no host to wait for.
+    let hosts: Vec<_> = run
+        .descendants()
+        .into_iter()
+        .filter(|member| member.exe.eq_ignore_ascii_case("ssh-broker.exe"))
+        .filter(|member| {
+            split_args(&command_line(member.pid))
+                .get(1)
+                .is_some_and(|verb| verb == SESSION_HOST_VERB)
+        })
+        .collect();
+    assert_eq!(hosts.len(), 1, "the open session has one host:\n{}", run.text());
+
+    let output = run_install(scene.broker);
+    let left: Vec<u32> = hosts
+        .iter()
+        .filter(|host| !process_list::has_exited(host.handle()))
+        .map(|host| host.pid)
+        .collect();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "the upgrade failed:\n{text}");
+    assert_eq!(left, [0; 0], "these outlived the upgrade:\n{text}");
+    assert_eq!(
+        std::fs::read(&scene.installed).unwrap(),
+        std::fs::read(scene.broker).unwrap(),
+        "the installed exe is not the build that ran install"
     );
 }
 

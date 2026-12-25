@@ -41,11 +41,13 @@ pub mod console_prompt;
 pub mod elevate;
 #[cfg(windows)]
 pub mod filelog;
+pub mod handle_value;
 pub mod handoff;
 #[cfg(windows)]
 pub mod hangup;
 #[cfg(windows)]
 pub mod logon;
+pub mod logon_handover;
 #[cfg(windows)]
 pub mod logout;
 pub mod offer;
@@ -59,6 +61,7 @@ pub mod relay;
 pub mod request;
 pub mod route;
 pub mod secret;
+pub mod session_host;
 pub mod shell;
 pub mod shim;
 #[cfg(windows)]

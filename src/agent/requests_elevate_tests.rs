@@ -6,7 +6,7 @@ use super::*;
 use crate::afunix::{self, ConnRx, ConnTx};
 use crate::agent::Hooks;
 use crate::agent::link::Carrier;
-use crate::conpty::PtySession;
+use crate::conpty::{Program, PtySession};
 use crate::offer::text;
 use crate::pipes::ExecChild;
 use crate::protocol::{
@@ -15,6 +15,7 @@ use crate::protocol::{
 };
 use crate::relay::{Outcome, TestSink, pump_decode};
 use crate::socket_loc::StepDown;
+use crate::winutil::SessionToken;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,26 +49,29 @@ fn session_of(env: &[(&str, &str)]) -> Option<String> {
 
 fn recording_hooks() -> Hooks {
     Hooks {
-        make_unelevated: |_| Ok(StepDown::Own),
+        make_unelevated: |_, _| Ok(StepDown::Own),
         start_exec: |line, cwd, token, env| {
             STARTED.lock().unwrap().push(Start {
                 terminal: false,
                 line: line.to_owned(),
-                token: token.is_some(),
+                token: !matches!(token, SessionToken::Own),
                 session: session_of(env),
                 cwd: cwd.map(std::path::Path::to_path_buf),
             });
             ExecChild::spawn(line, cwd, token, env)
         },
-        start_pty: |line, cols, rows, cwd, read, token, env| {
+        start_pty: |program, cols, rows, cwd, token, env| {
+            let Program::Line(line) = program else {
+                panic!("an elevated command is given no handle")
+            };
             STARTED.lock().unwrap().push(Start {
                 terminal: true,
                 line: line.to_owned(),
-                token: token.is_some(),
+                token: !matches!(token, SessionToken::Own),
                 session: session_of(env),
                 cwd: cwd.map(std::path::Path::to_path_buf),
             });
-            PtySession::spawn(line, cols, rows, cwd, read, token, env)
+            PtySession::spawn(program, cols, rows, cwd, token, env)
         },
         ..Hooks::production()
     }

@@ -1,12 +1,14 @@
 //! argv dispatch.
 //!
 //! The **shim** (the SSH `DefaultShell`) is the default action; `agent`/`install`/
-//! `doctor` are explicit verbs (and `install-sshd`, `doctor-probe` and `console-fallback` hidden ones).
+//! `doctor` are explicit verbs (and `install-sshd`, `doctor-probe`, `session-host` and `session-shell` hidden
+//! ones: the last two run a session's program for the agent).
 //! `DefaultShell` is a bare path and cannot carry a subcommand argument, which is exactly why the shim is the
 //! default: a known verb in first position selects a subcommand, anything else (bare, or sshd's `-c "cmd"`) is
 //! the shim.
 
 use crate::cmdline::{self, RawExec};
+use crate::handle_value::HandleValue;
 use crate::provision::sshd_task::step_file::Generation;
 
 /// The hidden verb of the task `install` hands the sshd step to. The route, the task's `<Arguments>`
@@ -14,6 +16,17 @@ use crate::provision::sshd_task::step_file::Generation;
 /// (`provision::sshd_task::step_file`) all read this one name. The step's process is told by the step file's
 /// record, not by this name.
 pub const INSTALL_SSHD_VERB: &str = "install-sshd";
+
+/// The hidden verb of a session host, which the agent names in the command line it starts one with
+/// (see `session_host`).
+pub const SESSION_HOST_VERB: &str = "session-host";
+
+/// The hidden verb that runs a terminal session with something to say first, which the agent names in the command line
+/// it starts one with (see `handoff`).
+pub const SESSION_SHELL_VERB: &str = "session-shell";
+
+/// The flag of [`BackgroundArgs::unelevated_logon`], which the shim passes and the route reads.
+pub const UNELEVATED_LOGON_FLAG: &str = "--unelevated-logon";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Route {
@@ -45,14 +58,17 @@ pub enum Route {
     },
     /// Hidden: the parity-probe child the agent spawns in session 1 (used by `doctor`).
     DoctorProbe(ProbeLink),
-    /// Hidden: the fallback shell of a terminal session through the agent. `handle` is the value of
-    /// an inherited pipe that holds a notice and a line (see `handoff`); the verb prints the notice
-    /// on its console, starts the line on that console and exits with the code of the line. `login`:
-    /// the session has no command (see `agent::launch::Spawn`).
-    ConsoleFallback {
-        handle: usize,
+    /// Hidden: the program of a terminal session through the agent that has something to say first. `handle` is the
+    /// value of an inherited pipe that holds the notices and the session's command (see `handoff`); the verb prints
+    /// the notices on its console, runs the session there and exits with its code. `login`: the session has no
+    /// command, for a verb that cannot read the pipe.
+    SessionShell {
+        handle: HandleValue,
         login: bool,
     },
+    /// Hidden: the agent's helper on the interactive logon, which creates a session's program there (see
+    /// `session_host`). What it is asked comes on its standard input.
+    SessionHost,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +76,8 @@ pub enum Verb {
     Agent,
     Logout,
     Elevate,
-    ConsoleFallback,
+    SessionShell,
+    SessionHost,
     DoctorProbe,
     InstallSshd,
 }
@@ -91,6 +108,8 @@ pub struct AgentArgs {
 pub struct BackgroundArgs {
     /// SID text the agent's own token must have.
     pub expect_user: Option<String>,
+    /// The token of an interactive logon comes on the agent's standard input (see `logon_handover`).
+    pub unelevated_logon: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,10 +149,12 @@ pub fn route(args: &[String], command_line: &str) -> Route {
         },
         Some("doctor") => Route::Doctor,
         Some("doctor-probe") => probe_link(&args[1..]).map_or(Route::Usage(Verb::DoctorProbe), Route::DoctorProbe),
-        Some("console-fallback") => console_fallback_args(&args[1..])
-            .map_or(Route::Usage(Verb::ConsoleFallback), |(handle, login)| {
-                Route::ConsoleFallback { handle, login }
+        Some(SESSION_SHELL_VERB) => session_shell_args(&args[1..])
+            .map_or(Route::Usage(Verb::SessionShell), |(handle, login)| {
+                Route::SessionShell { handle, login }
             }),
+        Some(SESSION_HOST_VERB) if args.len() == 1 => Route::SessionHost,
+        Some(SESSION_HOST_VERB) => Route::Usage(Verb::SessionHost),
         Some("-c") => {
             // `-c` was given, so this is an exec request even when the command is empty.
             let exec = match cmdline::dash_c_tail(command_line) {
@@ -163,21 +184,18 @@ fn probe_link(rest: &[String]) -> Option<ProbeLink> {
 }
 
 /// `[--login] <handle>`: the value of the inherited pipe handle, and whether the session is a login.
-fn console_fallback_args(rest: &[String]) -> Option<(usize, bool)> {
+fn session_shell_args(rest: &[String]) -> Option<(HandleValue, bool)> {
     let (login, handle) = match rest {
         [handle] => (false, handle),
         [flag, handle] if flag == "--login" => (true, handle),
         _ => return None,
     };
-    // Digits only (`parse` also takes a leading `+`), and not zero: a NULL handle is never valid.
+    // Digits only: `parse` also takes a leading `+`.
     if !handle.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    handle
-        .parse()
-        .ok()
-        .filter(|&handle| handle != 0)
-        .map(|handle| (handle, login))
+    let handle = HandleValue::try_from(handle.parse::<u32>().ok()?).ok()?;
+    Some((handle, login))
 }
 
 /// What follows `elevate`: `--terminal` counts only as the first argument, and a command must follow it. argv
@@ -201,7 +219,7 @@ fn elevate_args(rest: &[String], command_line: &str) -> Route {
     }
 }
 
-/// `[]` or `--background [--expect-user <sid>]`, the flag at most once. A
+/// `[]` or `--background [--expect-user <sid>] [--unelevated-logon]`, each flag at most once and in any order. A
 /// flag is accepted only after `--background`.
 fn agent_args(rest: &[String]) -> Option<AgentArgs> {
     let Some((first, flags)) = rest.split_first() else {
@@ -213,12 +231,15 @@ fn agent_args(rest: &[String]) -> Option<AgentArgs> {
     let mut background = BackgroundArgs::default();
     let mut flags = flags.iter();
     while let Some(flag) = flags.next() {
-        let slot = match flag.as_str() {
-            "--expect-user" => &mut background.expect_user,
+        let repeated = match flag.as_str() {
+            "--expect-user" => {
+                let value = flags.next().filter(|value| !value.starts_with("--"))?;
+                background.expect_user.replace(value.clone()).is_some()
+            }
+            UNELEVATED_LOGON_FLAG => std::mem::replace(&mut background.unelevated_logon, true),
             _ => return None,
         };
-        let value = flags.next().filter(|value| !value.starts_with("--"))?;
-        if slot.replace(value.clone()).is_some() {
+        if repeated {
             return None;
         }
     }

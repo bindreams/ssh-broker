@@ -55,7 +55,7 @@ use sshd_rig::{
     Login, Outcome, PROMPT, SHELL_PROMPT, SshSession, no_shell_to_carry, run_client, screen_text, set_stock_shell,
 };
 use stand_in::Kit;
-use whoami_groups::{TokenShown, token_shown};
+use whoami_groups::{TokenShown, logons_shown, token_shown};
 
 /// Elevated (CI only). M8: the shim as sshd's `DefaultShell`, for an account with no session. Beyond the login: the
 /// relayed shell can make a named mutex and PSReadLine does not crash in it; a second connection while the first is
@@ -242,9 +242,14 @@ fn run_command_through_sshd(
     (outcome, shown)
 }
 
-/// `ssh -T host -- remote` asking `asking`, run to its end: the token `remote` (a `whoami /groups`) was started
-/// with, by `server`.
+/// `ssh -T host -- remote` asking `asking`, run to its end, which must be a success: the token `remote` (a
+/// `whoami /groups`) was started with, by `server`.
 fn token_of_command(kit: &Kit, login: &Login<'_>, asking: Option<&str>, remote: &str, server: Server) -> TokenShown {
+    token_shown(&output_of_command(kit, login, asking, remote, server))
+}
+
+/// What `remote` showed, for [`token_of_command`].
+fn output_of_command(kit: &Kit, login: &Login<'_>, asking: Option<&str>, remote: &str, server: Server) -> String {
     let (outcome, shown) = run_command_through_sshd(kit, login, asking, remote, server);
     assert!(
         outcome.code == Some(0),
@@ -253,7 +258,7 @@ fn token_of_command(kit: &Kit, login: &Login<'_>, asking: Option<&str>, remote: 
         outcome.stderr,
         (login.diagnostics())()
     );
-    token_shown(&shown)
+    shown
 }
 
 /// Fail unless a command of a login that sets no variable, run by `server`, can look up the system drive.
@@ -279,6 +284,17 @@ fn token_of_command_with_terminal(
     remote: &str,
     server: Server,
 ) -> TokenShown {
+    token_shown(&output_of_command_with_terminal(kit, login, asking, remote, server))
+}
+
+/// What the terminal showed, for [`token_of_command_with_terminal`].
+fn output_of_command_with_terminal(
+    kit: &Kit,
+    login: &Login<'_>,
+    asking: Option<&str>,
+    remote: &str,
+    server: Server,
+) -> String {
     let mut ssh = login.command_with(asking);
     ssh.arg("-tt").arg("--").arg(remote);
     let before = ran_by_shim(login.account);
@@ -297,7 +313,7 @@ fn token_of_command_with_terminal(
     );
     let said = ran_by_shim(login.account) > before;
     assert_served_by(server, remote, said, &outcome, login);
-    token_shown(&shown)
+    shown
 }
 
 /// What a PowerShell session of the agent says of its own token, typed as a line: `wg-label=<label>
@@ -323,6 +339,18 @@ fn token_of_shell(session: &mut SshSession) -> TokenShown {
             _ => "absent",
         },
     }
+}
+
+/// The kinds of logon of the token of a PowerShell session, asked as [`token_of_shell`] asks: of the groups, the SIDs
+/// that name one.
+fn logons_of_shell(session: &mut SshSession) -> Vec<&'static str> {
+    session.type_line(
+        r#"$l = (whoami /groups | Select-String -AllMatches 'S-1-5-[234](?![-\d])').Matches.Value -join ' '; Write-Output ('wg' + '-logons=' + $l + ' wg' + '-logons-end')"#,
+    );
+    session.read_until("wg-logons-end");
+    let text = session.text();
+    let at = text.rfind("wg-logons=").expect("the logons were printed");
+    logons_shown(&text[at..])
 }
 
 /// `ssh -T host -- remote` asking `asking` where the login is refused before anything runs: exit 255 and nothing
@@ -423,18 +451,26 @@ fn an_administrators_session_through_real_sshd_is_unelevated_unless_the_login_as
         unelevated,
         "the login's own shell is not unelevated"
     );
-    for asking in [None, Some("never"), Some("prompt"), Some("auto-approve")] {
+    for asking in [Some("never"), Some("prompt"), Some("auto-approve")] {
         assert_eq!(
             token_of_command(&kit, &login, asking, "whoami /groups", Server::Agent),
             unelevated,
             "asking {asking:?}"
         );
     }
-    assert_eq!(
-        token_of_command_with_terminal(&kit, &login, None, "whoami /groups", Server::Agent),
-        unelevated,
-        "no variable, with a terminal"
-    );
+    for (what, shown) in [
+        (
+            "a command",
+            output_of_command(&kit, &login, None, "whoami /groups", Server::Agent),
+        ),
+        (
+            "a terminal",
+            output_of_command_with_terminal(&kit, &login, None, "whoami /groups", Server::Agent),
+        ),
+    ] {
+        assert_eq!(token_shown(&shown), unelevated, "no variable, {what}");
+        assert_eq!(logons_shown(&shown), ["interactive"], "{what}:\n{shown}");
+    }
     assert_finds_the_system_drive(&kit, &login, Server::Agent);
     assert_eq!(
         token_of_command(&kit, &login, Some("always"), "whoami /groups", Server::Agent),
@@ -460,15 +496,17 @@ fn an_administrators_session_through_real_sshd_is_unelevated_unless_the_login_as
     }
     assert_the_old_word_is_an_ordinary_command(&kit, &login);
 
-    // A terminal session whose configured shell cannot start gets the `console-fallback` verb's shell, which is
+    // A terminal session whose configured shell cannot start gets the `session-shell` verb's shell, which is
     // started with the same token.
     let broken = kit.path("not-a-program.exe");
     std::fs::write(&broken, "this is not a program").unwrap();
     account.write_user_config(&format!("shell: '{}'\n", broken.display()));
+    let shown = output_of_command_with_terminal(&kit, &login, None, "whoami /groups", Server::Agent);
+    assert_eq!(token_shown(&shown), unelevated, "through the session-shell verb");
     assert_eq!(
-        token_of_command_with_terminal(&kit, &login, None, "whoami /groups", Server::Agent),
-        unelevated,
-        "through the console-fallback verb"
+        logons_shown(&shown),
+        ["interactive"],
+        "through the session-shell verb:\n{shown}"
     );
     assert_eq!(
         token_of_command_with_terminal(&kit, &login, Some("always"), "whoami /groups", Server::Agent),
@@ -477,6 +515,34 @@ fn an_administrators_session_through_real_sshd_is_unelevated_unless_the_login_as
     );
 
     first.leave();
+}
+
+/// Elevated (CI only). PowerShell's line editor works in an unelevated session opened while an elevated one of the
+/// same account is open, as at the desktop: the two share a named mutex, which here the elevated one made. Through
+/// sshd, because it shows in session 0 only: in a desktop's session the folder of named objects decides who may open
+/// them, not the token that made them.
+#[test]
+fn powershell_works_in_an_unelevated_session_opened_beside_an_elevated_one() {
+    let _machine = machine::exclusive();
+    account_fixture::assert_elevated();
+    let kit = Kit::broker_with_helper("sshp");
+    let account = Account::create("sshp", true);
+    account.make_administrator();
+    // The session started at the password prompt is ended with `logout` before the account goes.
+    let _end = session_end::LogOutOnDrop::new(&kit.exe, &account, ServiceLogon::Sshd);
+    let login = Login::new(&kit, &account);
+    set_default_shell_under(OPENSSH_KEY, &kit.exe.to_string_lossy(), &no_shell_to_carry())
+        .expect("set the shim as DefaultShell");
+
+    let mut elevated = SshSession::start(login.command_asking("always"), login.diagnostics());
+    elevated.log_in(&account);
+    assert_eq!(token_of_shell(&mut elevated), TokenShown::new("High", "enabled"));
+    let mut beside = login.start_into_running_session();
+    assert_eq!(token_of_shell(&mut beside), TokenShown::new("Medium", "deny-only"));
+    assert_eq!(logons_of_shell(&mut beside), ["interactive"]);
+    // Each fails on an error PSReadLine printed.
+    beside.leave();
+    elevated.leave();
 }
 
 /// Elevated (CI only). With no agent running, the fail-open shell of a login that sets no variable is the

@@ -276,6 +276,16 @@ impl Drop for NamedCopy {
     }
 }
 
+/// A session host that is only a process in its job: `line`'s.
+pub fn stand_in_host(line: &str) -> crate::session_host::start::HostProcess {
+    let nowhere = || crate::winutil::inheritable_nul().unwrap();
+    let ends = [nowhere(), nowhere(), nowhere()];
+    let (process, thread) = crate::pipes::create_suspended(line, &ends, None, None, &[]).unwrap();
+    // SAFETY: the live handles of the process just created suspended.
+    let job = unsafe { crate::winutil::contain_and_resume(process.0, thread.0, "stand-in host") }.unwrap();
+    crate::session_host::start::HostProcess { job, process }
+}
+
 // A connected AF_UNIX pair -----
 
 /// A connected AF_UNIX pair in a temp dir (no ACLs: these tests exercise the reply, not the security

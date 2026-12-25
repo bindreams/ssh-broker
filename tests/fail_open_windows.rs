@@ -17,6 +17,7 @@
 use std::path::PathBuf;
 
 use ssh_broker::cmdline::{join_args, split_args};
+use ssh_broker::handoff::SessionRequest;
 use ssh_broker::route::{Route, route};
 
 #[path = "common/command_line_probe.rs"]
@@ -389,86 +390,163 @@ fn run_session_without_command(home: &Home) {
         .expect("run the shim");
 }
 
-// The fallback shell of a terminal session through the agent =====
+// The verb that runs a terminal session through the agent =====
 
-/// Run `console-fallback` the way the agent does: with the read end of a pipe inherited and its value as
-/// the argument, then `send` the hand-off. The verb's stdin is empty.
-fn run_verb(login: bool, send: impl FnOnce(ssh_broker::winutil::Handoff)) -> std::process::Output {
-    use std::process::Stdio;
+/// What a run of `session-shell` left: its exit code, and its stdout and stderr in the order they were written.
+struct VerbRun {
+    code: Option<i32>,
+    shown: String,
+}
+
+/// Run `session-shell` the way the agent does: with the read end of a pipe inherited and its value as
+/// the argument, then `send` the hand-off. The verb's stdin is empty, and `home` configures the shell.
+fn run_verb(home: &Home, login: bool, send: impl FnOnce(ssh_broker::winutil::Handoff)) -> VerbRun {
+    use std::io::Read as _;
     let pipe = ssh_broker::winutil::Handoff::new(0).expect("make the hand-off pipe");
+    let (mut output, both) = std::io::pipe().expect("make the output pipe");
     let mut verb = std::process::Command::new(env!("CARGO_BIN_EXE_ssh-broker"));
-    verb.arg("console-fallback");
+    verb.arg("session-shell");
     if login {
         verb.arg("--login");
     }
     verb.arg((pipe.read().0.0 as usize).to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let child = verb.spawn().expect("start console-fallback");
+        .env("XDG_CONFIG_HOME", home.xdg())
+        .stdin(std::process::Stdio::null())
+        .stdout(both.try_clone().expect("copy the output pipe"))
+        .stderr(both);
+    let mut child = verb.spawn().expect("start session-shell");
+    drop(verb); // its ends of the output pipe
     send(pipe);
-    child.wait_with_output().expect("wait for console-fallback")
-}
-
-fn handed(notice: &str, line: &str) -> impl FnOnce(ssh_broker::winutil::Handoff) {
-    let bytes = ssh_broker::handoff::encode(notice, line).expect("encode the hand-off");
-    move |pipe| pipe.send(&bytes).expect("send the hand-off")
-}
-
-/// `console-fallback` reads its hand-off, writes the notice, runs the line on the same standard handles and
-/// exits with the line's code.
-#[test]
-fn console_fallback_prints_the_notice_then_runs_the_line_and_exits_with_its_code() {
-    for login in [false, true] {
-        let out = run_verb(
-            login,
-            handed("the notice", r#"cmd.exe /c "echo from-shell& exit /b 7""#),
-        );
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.starts_with("the notice\r\n"), "{stdout:?}");
-        assert!(stdout.contains("from-shell"), "{stdout:?}");
-        assert_eq!(out.status.code(), Some(7), "{stdout:?}");
+    let mut shown = Vec::new();
+    output.read_to_end(&mut shown).expect("read the verb's output");
+    VerbRun {
+        code: child.wait().expect("wait for session-shell").code(),
+        shown: String::from_utf8_lossy(&shown).into_owned(),
     }
 }
 
-/// A line that cannot start is the broker's failure (255), told on stderr, and not the notice's.
-#[test]
-fn console_fallback_with_a_line_that_cannot_start_exits_255() {
-    let out = run_verb(false, handed("the notice", r"C:\no\such\shell.exe"));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(255), "{stderr:?}");
-    assert!(stderr.contains("could not start the shell"), "{stderr:?}");
+/// The hand-off of a session that runs `command` (`None`: a login) and is told `notices` first.
+fn hand_off(notices: &[&str], command: Option<&str>) -> Vec<u8> {
+    let request = SessionRequest {
+        notices: notices.iter().map(|notice| (*notice).to_owned()).collect(),
+        command: command.map(str::to_owned),
+    };
+    request.encode().expect("encode the hand-off")
 }
 
-/// A hand-off that is cut short is never read as a shorter line. A command runs nothing and exits 255.
-#[test]
-fn console_fallback_with_a_hand_off_cut_short_runs_nothing_for_a_command() {
-    let bytes = ssh_broker::handoff::encode("the notice", r#"cmd.exe /c "echo must-not-run""#).unwrap();
-    let out = run_verb(false, |pipe| pipe.send(&bytes[..bytes.len() / 2]).unwrap());
-    let (stdout, stderr) = (
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
-    assert_eq!(out.status.code(), Some(255), "{stderr:?}");
-    assert!(stderr.contains("could not read the fallback shell"), "{stderr:?}");
-    assert!(!stdout.contains("must-not-run"), "{stdout:?}");
+fn handed(notices: &[&str], command: Option<&str>) -> impl FnOnce(ssh_broker::winutil::Handoff) {
+    let bytes = hand_off(notices, command);
+    move |pipe| pipe.send(&bytes).expect("send the hand-off")
 }
 
-/// ...and a login still gets a shell, the built-in cmd.exe, so a broken hand-off is no lockout. cmd.exe
-/// reads the verb's empty stdin and ends.
+/// Fail unless `shown` holds each of `texts` once, in this order.
+fn assert_in_order(shown: &str, texts: &[&str]) {
+    let mut from = 0;
+    for text in texts {
+        assert_eq!(shown.matches(text).count(), 1, "{text:?}:\n{shown}");
+        let at = shown.find(text).unwrap();
+        assert!(at >= from, "{text:?} is out of order:\n{shown}");
+        from = at;
+    }
+}
+
+/// The verb finds the shell itself, by the configuration in its own environment, and packs the command as the client
+/// sent it.
 #[test]
-fn console_fallback_with_an_unreadable_hand_off_starts_the_built_in_shell_for_a_login() {
-    let out = run_verb(true, |pipe| pipe.send(b"").unwrap());
-    let (stdout, stderr) = (
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
+fn session_shell_runs_the_session_through_the_configured_shell() {
+    for (command, arguments) in [(Some("echo \"a  b\" c"), " -c echo \"a  b\" c"), (None, "")] {
+        let home = Home::probe_shell("sb-verb-probe");
+        let run = run_verb(&home, command.is_none(), handed(&["the notice"], command));
+        assert_eq!((run.code, run.shown.trim_end()), (Some(0), "the notice"));
+        assert_eq!(
+            home.recorded_line(),
+            format!("{}{arguments}", join_args(&[home.probe().to_str().unwrap()]))
+        );
+    }
+}
+
+#[test]
+fn session_shell_says_the_notices_a_line_each_then_runs_the_command_and_exits_with_its_code() {
+    let home = Home::with_config("sb-verb-code", "shell: cmd.exe\n");
+    let run = run_verb(
+        &home,
+        false,
+        handed(&["first notice", "second notice"], Some("echo from-shell& exit /b 7")),
     );
-    assert!(stderr.contains("could not read the fallback shell"), "{stderr:?}");
-    assert!(
-        stdout.contains("Microsoft Windows"),
-        "cmd.exe did not start: {stdout:?} {stderr:?}"
+    assert_in_order(&run.shown, &["first notice", "second notice", "from-shell"]);
+    assert_eq!(
+        run.shown.lines().map(str::trim_end).collect::<Vec<_>>(),
+        ["first notice", "second notice", "from-shell"]
     );
-    assert_eq!(out.status.code(), Some(0), "{stderr:?}");
+    assert_eq!(run.code, Some(7), "{}", run.shown);
+}
+
+/// A configured shell that is there and cannot start is no lockout: the warning follows the notice, and the built-in
+/// `cmd.exe` runs the session.
+#[test]
+fn session_shell_replaces_a_configured_shell_that_cannot_start_after_the_notice_and_a_warning() {
+    let home = Home::probe_shell("sb-verb-stub");
+    std::fs::write(home.probe(), b"MZ").unwrap(); // no program any more
+    let run = run_verb(
+        &home,
+        false,
+        handed(&["the notice"], Some("echo from-shell& exit /b 7")),
+    );
+    assert_in_order(&run.shown, &["the notice", "cannot use the shell from", "from-shell"]);
+    assert_eq!(run.code, Some(7), "{}", run.shown);
+
+    let run = run_verb(&home, true, handed(&["the notice"], None));
+    assert_in_order(
+        &run.shown,
+        &["the notice", "cannot use the shell from", "Microsoft Windows"],
+    );
+}
+
+/// A shell whose DLL is missing starts, says nothing and ends with the loader's status. The verb says so, once.
+#[test]
+fn session_shell_reports_a_shell_that_ends_with_dll_not_found_once() {
+    use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetErrorMode};
+    // SAFETY: no pointers. This process's own mode, which the children inherit, so that the loader ends the program
+    // instead of raising a box.
+    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS) };
+    let shell = command_line_probe::example("missing_dll");
+    let home = Home::with_config("sb-verb-dll", &format!("shell: '{}'\n", shell.display()));
+    for command in [Some("echo hi"), None] {
+        let run = run_verb(&home, command.is_none(), handed(&["the notice"], command));
+        assert_in_order(&run.shown, &["the notice", "STATUS_DLL_NOT_FOUND"]);
+        assert_eq!(run.code, Some(0xC000_0135_u32 as i32), "{}", run.shown);
+    }
+}
+
+/// A session that cannot be run is the broker's failure (255), and says why.
+#[test]
+fn session_shell_with_a_command_too_long_for_a_line_exits_255() {
+    let home = Home::probe_shell("sb-verb-long");
+    let run = run_verb(&home, false, handed(&[], Some(&"x".repeat(40_000))));
+    assert_eq!(run.code, Some(255), "{}", run.shown);
+    assert_in_order(&run.shown, &["could not start the shell", "32,767"]);
+    assert!(!home.ran());
+}
+
+/// A hand-off that is cut short is never read as a shorter command. A command runs nothing and exits 255.
+#[test]
+fn session_shell_with_a_hand_off_cut_short_runs_nothing_for_a_command() {
+    let home = Home::probe_shell("sb-verb-cut");
+    let bytes = hand_off(&["the notice"], Some("echo must-not-run"));
+    let run = run_verb(&home, false, |pipe| pipe.send(&bytes[..bytes.len() / 2]).unwrap());
+    assert_eq!(run.code, Some(255), "{}", run.shown);
+    assert_in_order(&run.shown, &["could not read the session"]);
+    assert!(!home.ran(), "{}", run.shown);
+}
+
+/// ...and a login still gets its shell, so a broken hand-off is no lockout.
+#[test]
+fn session_shell_with_an_unreadable_hand_off_starts_the_configured_shell_for_a_login() {
+    let home = Home::probe_shell("sb-verb-unread");
+    let run = run_verb(&home, true, |pipe| pipe.send(b"").unwrap());
+    assert_eq!(run.code, Some(0), "{}", run.shown);
+    assert_in_order(&run.shown, &["could not read the session"]);
+    assert_eq!(home.recorded_line(), join_args(&[home.probe().to_str().unwrap()]));
 }
 
 /// Read the pseudoconsole's output into `seen` until it holds `needle`. A session that ends first is a failure.
@@ -484,7 +562,7 @@ fn read_console_until(output: isize, seen: &mut String, needle: &str) {
     }
 }
 
-/// The fallback shell of a terminal session runs under the verb, which is the console's root process, so a
+/// The shell of a terminal session with something to say runs under the verb, which is the console's root process, so a
 /// Ctrl+C raised on the console reaches the verb as well as the shell. The shell answers it (here a probe that
 /// reports the event it gets), and the verb must stay: with the default handler it would end on the Ctrl+C, and
 /// take the shell and the session with it.
@@ -492,24 +570,34 @@ fn read_console_until(output: isize, seen: &mut String, needle: &str) {
 /// The test clears the "ignore Ctrl+C" setting it may have inherited from whatever ran it, so the verb and
 /// probe start as from a clean process.
 #[test]
-fn console_fallback_stays_through_a_ctrl_c_that_the_shell_answers() {
-    use ssh_broker::conpty::{PtySession, write_all_handle};
+fn session_shell_stays_through_a_ctrl_c_that_the_shell_answers() {
+    use ssh_broker::conpty::{Program, PtySession, write_all_handle};
     use ssh_broker::vtinput::{KeyEvent, encode_key_event};
+    use ssh_broker::winutil::SessionToken;
     use windows::Win32::System::Console::SetConsoleCtrlHandler;
 
     // SAFETY: no pointers. This process's own setting, which nextest gives to this test alone.
     unsafe { SetConsoleCtrlHandler(None, false) }.expect("clear the inherited ignore of Ctrl+C");
     let probe = command_line_probe::example("ctrl_probe");
+    let home = Home::with_config("sb-verb-ctrl", &format!("shell: '{}'\n", probe.display()));
+    let xdg = home.xdg().to_string_lossy().into_owned();
+    let env = [("XDG_CONFIG_HOME", xdg.as_str())];
     let pipe = ssh_broker::winutil::Handoff::new(0).expect("make the hand-off pipe");
-    let verb_line = join_args(&[
-        env!("CARGO_BIN_EXE_ssh-broker"),
-        "console-fallback",
-        &(pipe.read().0.0 as usize).to_string(),
-    ]);
-    let mut console =
-        PtySession::spawn(&verb_line, 120, 30, None, Some(pipe.read()), None, &[]).expect("start the verb");
-    pipe.send(&ssh_broker::handoff::encode("the notice", &join_args(&[&probe.to_string_lossy()])).unwrap())
-        .expect("hand the verb its line");
+    let verb_line = |handle: ssh_broker::handle_value::HandleValue| {
+        join_args(&[
+            env!("CARGO_BIN_EXE_ssh-broker"),
+            "session-shell",
+            "--login",
+            &handle.to_string(),
+        ])
+    };
+    let verb = Program::WithHandle {
+        handle: pipe.read(),
+        line: &verb_line,
+    };
+    let mut console = PtySession::spawn(verb, 120, 30, None, SessionToken::Own, &env).expect("start the verb");
+    pipe.send(&hand_off(&["the notice"], None))
+        .expect("hand the verb its session");
     let output = console.out_read_raw();
     let mut seen = String::new();
     read_console_until(output, &mut seen, "ready");

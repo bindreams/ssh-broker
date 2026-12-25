@@ -11,9 +11,9 @@
 use std::path::{Path, PathBuf};
 
 use ssh_broker::account::{Elevation, INTEGRITY_MEDIUM, elevation, elevation_of, integrity_of};
-use ssh_broker::conpty::PtySession;
+use ssh_broker::conpty::{Program, PtySession};
 use ssh_broker::pipes::ExecChild;
-use ssh_broker::winutil::{UnelevatedToken, own_token};
+use ssh_broker::winutil::{SessionToken, UnelevatedToken, own_token};
 use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows::core::w;
 
@@ -88,7 +88,8 @@ fn a_child_on_pipes_with_the_unelevated_token_is_filtered_and_medium() {
     let _before = DeviceName::new(&name_of(&dir.0, "before")).expect("make a device name");
     let token = unelevated_token();
     let _after = DeviceName::new(&name_of(&dir.0, "after")).expect("make a device name");
-    let child = ExecChild::spawn(&child_line(&dir), None, Some(&token), &[]).expect("start the child on pipes");
+    let child =
+        ExecChild::spawn(&child_line(&dir), None, SessionToken::Cut(&token), &[]).expect("start the child on pipes");
     // Both pipes are read from the start, so a child that fails noisily ends and says why.
     let (out, err) = (
         drain::drain(child.stdout_read_raw()),
@@ -114,8 +115,15 @@ fn a_child_in_a_pseudoconsole_with_the_unelevated_token_is_filtered_and_medium()
     let _before = DeviceName::new(&name_of(&dir.0, "before")).expect("make a device name");
     let token = unelevated_token();
     let _after = DeviceName::new(&name_of(&dir.0, "after")).expect("make a device name");
-    let mut session =
-        PtySession::spawn(&child_line(&dir), 120, 30, None, None, Some(&token), &[]).expect("start the child in a pty");
+    let mut session = PtySession::spawn(
+        Program::Line(&child_line(&dir)),
+        120,
+        30,
+        None,
+        SessionToken::Cut(&token),
+        &[],
+    )
+    .expect("start the child in a pty");
     let output = drain::drain(session.out_read_raw());
     let waited = session.wait();
     session.close_pty(); // the output pipe ends once the pseudoconsole is closed

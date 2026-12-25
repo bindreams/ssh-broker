@@ -45,3 +45,18 @@ pub fn token_shown(text: &str) -> TokenShown {
     };
     TokenShown { label, administrators }
 }
+
+/// The kinds of logon the token that `whoami /groups` printed in `text` is of: `["interactive"]` for one of a terminal
+/// at the desktop. Read without lines, as [`token_shown`] is.
+pub fn logons_shown(text: &str) -> Vec<&'static str> {
+    let is_shown = |sid: &str| {
+        text.match_indices(sid).any(|(at, _)| {
+            let longer = |next: char| next == '-' || next.is_ascii_digit();
+            !text[at + sid.len()..].starts_with(longer)
+        })
+    };
+    [("network", "S-1-5-2"), ("batch", "S-1-5-3"), ("interactive", "S-1-5-4")]
+        .into_iter()
+        .filter_map(|(logon, sid)| is_shown(sid).then_some(logon))
+        .collect()
+}

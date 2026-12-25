@@ -357,7 +357,7 @@ fn a_login_that_arrives_while_the_agent_drains_gets_the_refusal_at_once() {
     let control = Arc::new(super::Control::new(true, Arc::clone(&connections)));
     let serving = thread::spawn({
         let (connections, control, wake) = (Arc::clone(&connections), Arc::clone(&control), wake_through(&sock));
-        move || super::serve_until_drained(listener, wake, &connections, &control)
+        move || super::serve_until_drained(listener, wake, &connections, &control, super::SessionsLogon::Unpromised)
     });
     // What the `logout` handler does.
     control.end_all();
@@ -1419,7 +1419,7 @@ fn a_shell_launch_runs_the_command_through_the_configured_shell() {
 
 /// A command without a terminal whose shell cannot be used falls to the real `cmd.exe`, after one
 /// warning and before any output of the command. A terminal session's warning is printed inside
-/// its pseudoconsole by `console-fallback`, which these tests cannot run (the test binary is not
+/// its pseudoconsole by `session-shell`, which these tests cannot run (the test binary is not
 /// the broker); `tests/shell_sshd_windows.rs` covers it.
 #[test]
 fn a_broken_config_sends_one_warning_then_runs_cmd_exe() {

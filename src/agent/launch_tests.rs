@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use super::{Launched, Spawn, launch_line, notice_frame, start};
+use crate::handoff::SessionRequest;
 use crate::protocol::{Handshake, Launch, Mode, Stream};
 use crate::shell::StartError;
 use crate::shell::test_host::{SYSTEM_CMD, TestHost, USER_CONFIG};
@@ -159,6 +160,7 @@ fn a_shell_that_cannot_start_is_replaced_by_cmd_exe_and_the_warning_names_the_er
         let (started, configured) = start(
             &host,
             &first,
+            &[],
             None,
             |spawn| {
                 let Spawn::Line(line) = spawn else { panic!("{spawn:?}") };
@@ -192,6 +194,7 @@ fn a_direct_launch_is_never_replaced() {
     let error = start(
         &pwsh_host(),
         &first,
+        &[],
         verb(),
         |_| -> Result<(), StartError> {
             tried += 1;
@@ -210,6 +213,7 @@ fn a_shell_that_starts_has_no_extra_warning() {
     start(
         &pwsh_host(),
         &first,
+        &[],
         None,
         |_| Ok(()),
         |_| panic!("nothing to warn about"),
@@ -217,67 +221,66 @@ fn a_shell_that_starts_has_no_extra_warning() {
     .unwrap();
 }
 
-// The warning of a terminal session ==========================================================
+// The warnings of a session =====
 
 /// What `start` asked to spawn, in the owned form a test compares.
 #[derive(Debug, PartialEq, Eq)]
 enum Try {
     Line(String),
-    Verb {
-        exe: PathBuf,
-        notice: String,
-        line: String,
-        login: bool,
-    },
+    Verb(PathBuf, SessionRequest),
 }
 
-impl Try {
-    fn of(spawn: &Spawn<'_>) -> Try {
-        match spawn {
-            Spawn::Line(line) => Try::Line((*line).to_owned()),
-            Spawn::Verb {
-                exe,
-                notice,
-                line,
-                login,
-            } => Try::Verb {
-                exe: exe.to_path_buf(),
-                notice: (*notice).to_owned(),
-                line: (*line).to_owned(),
-                login: *login,
-            },
-        }
-    }
-
-    fn line(&self) -> &str {
-        match self {
-            Try::Line(line) | Try::Verb { line, .. } => line,
-        }
-    }
+/// The verb asked to say `notices` and to run `command`.
+fn verb_for(notices: &[&str], command: Option<&str>) -> Try {
+    Try::Verb(
+        BROKER.into(),
+        SessionRequest {
+            notices: owned(notices),
+            command: command.map(str::to_owned),
+        },
+    )
 }
 
-/// The spawns `start` made, the warnings it asked the caller to show and the error it ended with, for
-/// `launched`. `fails` says which spawns fail, and how.
+fn owned(texts: &[&str]) -> Vec<String> {
+    texts.iter().map(|text| (*text).to_owned()).collect()
+}
+
+/// What `start` came to.
+struct Seen {
+    tried: Vec<Try>,
+    /// The texts it asked the caller to show ahead of the program.
+    ahead: Vec<String>,
+    /// Whether a configured shell was reported as what started, or the error.
+    ended: Result<bool, StartError>,
+}
+
+/// `start` for `launched` and a login's `notices`. `fails` says which spawns fail, and how.
 fn started(
     host: &TestHost,
     launched: &Launched<'_>,
+    notices: &[&str],
     verb: Option<&Path>,
     fails: impl Fn(&Try) -> Option<StartError>,
-) -> (Vec<Try>, Vec<String>, Option<String>) {
-    let (mut tried, mut warned) = (Vec::new(), Vec::new());
-    let result = start(
+) -> Seen {
+    let (mut tried, mut ahead) = (Vec::new(), Vec::new());
+    let ended = start(
         host,
         launched,
+        &owned(notices),
         verb,
         |spawn| {
-            let attempt = Try::of(&spawn);
+            let attempt = match spawn {
+                Spawn::Line(line) => Try::Line(line.to_owned()),
+                Spawn::Verb { exe, request } => Try::Verb(exe.to_owned(), request.clone()),
+            };
             let failure = fails(&attempt);
             tried.push(attempt);
             failure.map_or(Ok(()), Err)
         },
-        |text| warned.push(text.to_owned()),
-    );
-    (tried, warned, result.err().map(|e| format!("{e:#}")))
+        |text| ahead.push(text.to_owned()),
+    )
+    .map(|((), configured)| configured.is_some());
+    Seen { tried, ahead, ended }
 }
 
 const BROKER: &str = r"C:\Program Files\ssh-broker\ssh-broker.exe";
@@ -288,38 +291,45 @@ fn verb() -> Option<&'static Path> {
 
 const NOT_VALID: &str = "%1 is not a valid Win32 application. (os error 193)";
 
-fn program_fault(attempt: &Try) -> Option<StartError> {
-    attempt
-        .line()
-        .contains("pwsh.exe")
+/// The configured shell cannot be started.
+fn no_pwsh(attempt: &Try) -> Option<StartError> {
+    matches!(attempt, Try::Line(line) if line.contains("pwsh.exe"))
         .then(|| StartError::Program(anyhow::anyhow!(NOT_VALID)))
+}
+
+/// The verb cannot be started, and nor can the configured shell.
+fn no_verb_and_no_pwsh(attempt: &Try) -> Option<StartError> {
+    match attempt {
+        Try::Verb(..) => Some(StartError::Other(anyhow::anyhow!("the verb is blocked"))),
+        Try::Line(_) => no_pwsh(attempt),
+    }
 }
 
 fn never(_: &Try) -> Option<StartError> {
     None
 }
 
-/// A pseudoconsole clears the screen after anything written to it ahead of the shell, so the
-/// warning of a terminal session is printed from inside it: the spawn is the hidden verb, handed
-/// the notice and the fallback shell's line.
+fn broken_config() -> TestHost {
+    TestHost::new().with_user_config("shell: {strt: pwsh.exe}\n")
+}
+
+/// The verb finds a shell that cannot be used itself and says so, so that warning is not handed to it: it would show
+/// twice. No configured shell is reported, because the verb reports a missing DLL itself.
 #[test]
-fn a_terminal_session_with_a_broken_config_starts_the_verb_that_prints_the_warning() {
-    let host = TestHost::new().with_user_config("shell: {strt: pwsh.exe}\n");
-    for command in [Some("echo hi"), None] {
-        let hs = handshake(Mode::Pty, command, Launch::Shell);
-        let first = launched(&hs, &host);
-        let (tried, warned, error) = started(&host, &first, verb(), never);
-        assert_eq!((warned, error), (Vec::new(), None), "{command:?}");
-        assert_eq!(
-            tried,
-            [Try::Verb {
-                exe: BROKER.into(),
-                notice: first.notice.clone().unwrap(),
-                line: first.line.clone(),
-                login: command.is_none(),
-            }],
-            "{command:?}"
-        );
+fn a_terminal_session_with_something_to_say_starts_the_verb_with_the_notices_and_the_command_as_sent() {
+    let as_sent = "  echo \"a  b\" \\\"\t\r\n✓"; // spaces-ok: the command is handed over byte for byte
+    for command in [Some(as_sent), None] {
+        for (host, notices) in [
+            (broken_config(), &[][..]),
+            (broken_config(), &["one", "two"]),
+            (pwsh_host(), &["one", "two"]),
+        ] {
+            let hs = handshake(Mode::Pty, command, Launch::Shell);
+            let seen = started(&host, &launched(&hs, &host), notices, verb(), never);
+            assert_eq!(seen.tried, [verb_for(notices, command)]);
+            assert!(seen.ahead.is_empty(), "{:?}", seen.ahead);
+            assert!(!seen.ended.unwrap(), "{command:?} {notices:?}");
+        }
     }
 }
 
@@ -328,95 +338,86 @@ fn a_shell_that_cannot_start_in_a_terminal_session_is_replaced_by_the_verb() {
     let host = pwsh_host();
     let hs = handshake(Mode::Pty, Some("echo hi"), Launch::Shell);
     let first = launched(&hs, &host);
-    let (tried, warned, error) = started(&host, &first, verb(), program_fault);
-    assert_eq!((warned, error), (Vec::new(), None));
-    assert_eq!(tried.len(), 2, "{tried:?}");
-    assert_eq!(
-        tried[0],
-        Try::Line(first.line.clone()),
-        "the configured shell is tried as it is"
-    );
-    let Try::Verb {
-        notice, line, login, ..
-    } = &tried[1]
-    else {
-        panic!("{tried:?}")
-    };
-    assert!(
-        notice.contains("pwsh.exe") && notice.contains(USER_CONFIG) && notice.contains("os error 193"),
-        "{notice}"
-    );
-    assert_eq!(
-        (line.as_str(), *login),
-        (format!("{SYSTEM_CMD} /c echo hi").as_str(), false)
-    );
+    let seen = started(&host, &first, &[], verb(), no_pwsh);
+    assert_eq!(seen.tried, [Try::Line(first.line), verb_for(&[], Some("echo hi"))]);
+    assert!(seen.ahead.is_empty() && !seen.ended.unwrap(), "{:?}", seen.ahead);
 }
 
-/// The verb is an enhancement, never a way to lose the session: when it cannot be started, the
-/// shell is started as it was before the verb, with the warning shown ahead of it.
+/// The verb is never a way to lose the session: when it cannot be started it is not tried again, everything it would
+/// have said goes ahead, in order, and the agent starts the shell, or its replacement, itself.
 #[test]
-fn a_verb_that_cannot_start_leaves_the_shell_to_start_with_the_warning_ahead() {
-    let host = TestHost::new().with_user_config("shell: {strt: pwsh.exe}\n");
+fn a_verb_that_cannot_start_leaves_the_shell_to_the_agent_with_every_text_ahead() {
     for command in [Some("echo hi"), None] {
         let hs = handshake(Mode::Pty, command, Launch::Shell);
+
+        let host = broken_config();
         let first = launched(&hs, &host);
-        let (tried, warned, error) = started(&host, &first, verb(), |attempt| {
-            matches!(attempt, Try::Verb { .. }).then(|| StartError::Other(anyhow::anyhow!("the verb is blocked")))
-        });
-        assert_eq!(error, None, "{command:?}");
-        assert_eq!(tried.len(), 2, "{command:?}: {tried:?}");
-        assert_eq!(tried[1], Try::Line(first.line.clone()), "{command:?}");
-        assert_eq!(warned, [first.notice.clone().unwrap()], "{command:?}");
+        let seen = started(&host, &first, &["one", "two"], verb(), no_verb_and_no_pwsh);
+        assert_eq!(
+            seen.tried,
+            [verb_for(&["one", "two"], command), Try::Line(first.line.clone())]
+        );
+        assert_eq!(seen.ahead, ["one", "two", first.notice.as_deref().unwrap()]);
+        assert!(!seen.ended.unwrap(), "the built-in is no configured shell");
+
+        let host = pwsh_host();
+        let first = launched(&hs, &host);
+        let seen = started(&host, &first, &["one"], verb(), no_verb_and_no_pwsh);
+        assert_eq!(
+            seen.tried[..2],
+            [verb_for(&["one"], command), Try::Line(first.line.clone())]
+        );
+        assert!(
+            matches!(&seen.tried[2..], [Try::Line(line)] if line.starts_with(SYSTEM_CMD)),
+            "{:?}",
+            seen.tried
+        );
+        assert_eq!(seen.ahead.len(), 2, "{:?}", seen.ahead);
+        assert_eq!(seen.ahead[0], "one");
+        assert!(seen.ahead[1].contains("os error 193"), "{:?}", seen.ahead);
+        assert!(seen.ended.is_ok());
     }
 }
 
-/// A failure that is not the program's (here the pseudoconsole) is the error of the session: the
-/// shell is not blamed and cmd.exe is not tried.
+/// A session host that failed is the caller's to answer, with another token: nothing else is tried on this one, and
+/// nothing is shown ahead that the next start would show again.
+#[test]
+fn a_host_that_fails_ends_the_start_as_a_host_failure() {
+    let host_gone = |_: &Try| Some(StartError::Host(anyhow::anyhow!("the host is gone")));
+    let host = pwsh_host();
+    for (mode, verb, notices) in [
+        (Mode::Pty, verb(), &["one"][..]),
+        (Mode::Pty, verb(), &[]),
+        (Mode::Exec, None, &[]),
+    ] {
+        let hs = handshake(mode, Some("echo hi"), Launch::Shell);
+        let seen = started(&host, &launched(&hs, &host), notices, verb, host_gone);
+        assert_eq!(seen.tried.len(), 1, "{:?}", seen.tried);
+        assert!(seen.ahead.is_empty(), "{:?}", seen.ahead);
+        assert!(matches!(seen.ended, Err(StartError::Host(_))), "{:?}", seen.ended);
+    }
+}
+
+/// A failure that is not the program's (here the pseudoconsole) is the error of the session: the shell is not blamed
+/// and cmd.exe is not tried.
 #[test]
 fn a_failure_the_shell_did_not_cause_is_reported_as_itself() {
     let host = pwsh_host();
     let hs = handshake(Mode::Pty, None, Launch::Shell);
     let first = launched(&hs, &host);
-    let (tried, warned, error) = started(&host, &first, verb(), |_| {
+    let seen = started(&host, &first, &[], verb(), |_| {
         Some(StartError::Other(anyhow::anyhow!("no pseudoconsole")))
     });
-    assert_eq!(tried, [Try::Line(first.line.clone())]);
-    assert_eq!(warned, Vec::<String>::new());
-    assert_eq!(error.as_deref(), Some("no pseudoconsole"));
+    assert_eq!(seen.tried, [Try::Line(first.line)]);
+    assert!(seen.ahead.is_empty(), "{:?}", seen.ahead);
+    assert_eq!(seen.ended.unwrap_err().to_string(), "no pseudoconsole");
 }
 
-/// Whatever the notice and the line hold, the verb is given exactly them.
+/// The verb takes the command in a pipe, so a line at the command-line limit is no different.
 #[test]
-fn the_verb_is_given_the_notice_and_the_line_exactly() {
-    for text in [
-        r#"echo "a  b" \"#,
-        "echo a\r\nb",
-        r#"echo \\"x\\" ""#,
-        "echo héllo ✓",
-        "echo \ttab",
-    ] {
-        let host = TestHost::new().with_user_config("shell: {strt: pwsh.exe}\n");
-        let hs = handshake(Mode::Pty, Some(text), Launch::Shell);
-        let first = launched(&hs, &host);
-        let (tried, _, _) = started(&host, &first, verb(), never);
-        assert_eq!(
-            tried,
-            [Try::Verb {
-                exe: BROKER.into(),
-                notice: first.notice.clone().unwrap(),
-                line: first.line.clone(),
-                login: false
-            }],
-            "{text:?}"
-        );
-    }
-}
-
-/// The verb takes the line in a pipe, so a fallback line at the command-line limit is no different.
-#[test]
-fn a_fallback_line_at_the_command_line_limit_still_gets_the_verb() {
+fn a_command_at_the_command_line_limit_still_gets_the_verb() {
     use crate::shell::pack::MAX_LINE_UNITS;
-    let host = TestHost::new().with_user_config("shell: {strt: pwsh.exe}\n");
+    let host = broken_config();
     // The longest command whose own line still fits: the line is the shell's name, `/c` and the command.
     let base = {
         let probe = handshake(Mode::Pty, Some(""), Launch::Shell);
@@ -426,49 +427,47 @@ fn a_fallback_line_at_the_command_line_limit_still_gets_the_verb() {
     let hs = handshake(Mode::Pty, Some(&command), Launch::Shell);
     let first = launched(&hs, &host);
     assert_eq!(first.line.encode_utf16().count(), MAX_LINE_UNITS - 1);
-    let (tried, warned, error) = started(&host, &first, verb(), never);
-    assert_eq!((warned, error), (Vec::new(), None));
-    assert!(
-        matches!(tried.as_slice(), [Try::Verb { line, .. }] if *line == first.line),
-        "{tried:?}"
-    );
+    let seen = started(&host, &first, &[], verb(), never);
+    assert_eq!(seen.tried, [verb_for(&[], Some(&command))]);
 }
 
-/// Without a pseudoconsole to print on, the caller shows the warning before the shell starts.
+/// Without a pseudoconsole to print on, the caller shows everything before the shell starts.
 #[test]
-fn a_session_without_a_pseudoconsole_has_its_warning_shown_before_the_shell() {
-    let host = TestHost::new().with_user_config("shell: {strt: pwsh.exe}\n");
+fn a_session_without_a_pseudoconsole_has_its_texts_shown_before_the_shell() {
+    let host = broken_config();
     let hs = handshake(Mode::Exec, Some("echo hi"), Launch::Shell);
     let first = launched(&hs, &host);
-    let (tried, warned, _) = started(&host, &first, None, never);
-    assert_eq!(tried, [Try::Line(first.line.clone())]);
-    assert_eq!(warned, [first.notice.clone().unwrap()]);
+    let seen = started(&host, &first, &["one"], None, never);
+    assert_eq!(seen.tried, [Try::Line(first.line.clone())]);
+    assert_eq!(seen.ahead, ["one", first.notice.as_deref().unwrap()]);
 }
 
 #[test]
 fn a_shell_that_cannot_start_in_a_session_without_a_pseudoconsole_is_warned_about_once() {
     let host = pwsh_host();
     let hs = handshake(Mode::Exec, Some("echo hi"), Launch::Shell);
-    let first = launched(&hs, &host);
-    let (tried, warned, _) = started(&host, &first, None, program_fault);
-    assert_eq!(tried.len(), 2, "{tried:?}");
-    assert_eq!(warned.len(), 1, "{warned:?}");
-    assert!(warned[0].contains("os error 193"), "{warned:?}");
+    let seen = started(&host, &launched(&hs, &host), &[], None, no_pwsh);
+    assert_eq!(seen.tried.len(), 2, "{:?}", seen.tried);
+    assert_eq!(seen.ahead.len(), 1, "{:?}", seen.ahead);
+    assert!(seen.ahead[0].contains("os error 193"), "{:?}", seen.ahead);
 }
 
+/// With nothing to say the agent starts the configured shell itself, and reports it for the missing-DLL warning.
 #[test]
-fn a_terminal_session_with_a_working_shell_starts_it_as_it_is() {
+fn a_terminal_session_with_a_working_shell_and_nothing_to_say_starts_it_as_it_is() {
     let host = pwsh_host();
     let hs = handshake(Mode::Pty, Some("echo hi"), Launch::Shell);
     let first = launched(&hs, &host);
-    let (tried, warned, _) = started(&host, &first, verb(), never);
-    assert_eq!((tried, warned), (vec![Try::Line(first.line.clone())], Vec::new()));
+    let seen = started(&host, &first, &[], verb(), never);
+    assert_eq!(seen.tried, [Try::Line(first.line)]);
+    assert!(seen.ahead.is_empty() && seen.ended.unwrap(), "{:?}", seen.ahead);
 }
 
 #[test]
 fn a_direct_launch_is_not_wrapped() {
     let hs = handshake(Mode::Pty, Some(r"C:\ssh-broker.exe doctor-probe"), Launch::Direct);
     let first = launched(&hs, &pwsh_host());
-    let (tried, warned, _) = started(&pwsh_host(), &first, verb(), never);
-    assert_eq!((tried, warned), (vec![Try::Line(first.line.clone())], Vec::new()));
+    let seen = started(&pwsh_host(), &first, &["one"], verb(), never);
+    assert_eq!(seen.tried, [Try::Line(first.line)]);
+    assert_eq!(seen.ahead, ["one"]);
 }

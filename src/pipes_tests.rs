@@ -4,7 +4,13 @@ use crate::test_support::drain;
 
 #[test]
 fn exec_separates_stdout_stderr_and_returns_code() {
-    let child = ExecChild::spawn("cmd.exe /c echo OUT& echo ERR 1>&2& exit /b 5", None, None, &[]).unwrap();
+    let child = ExecChild::spawn(
+        "cmd.exe /c echo OUT& echo ERR 1>&2& exit /b 5",
+        None,
+        SessionToken::Own,
+        &[],
+    )
+    .unwrap();
     let out_t = drain(child.stdout_read_raw());
     let err_t = drain(child.stderr_read_raw());
 
@@ -35,7 +41,8 @@ fn exec_runs_a_command_with_whitespace_at_its_edges() {
         "\tcmd.exe /c exit /b 3\r\n",
         "\r\ncmd.exe /c exit /b 3",
     ] {
-        let child = ExecChild::spawn(command, None, None, &[]).unwrap_or_else(|e| panic!("{command:?}: {e}"));
+        let child =
+            ExecChild::spawn(command, None, SessionToken::Own, &[]).unwrap_or_else(|e| panic!("{command:?}: {e}"));
         assert_eq!(child.wait().unwrap(), 3, "{command:?}");
     }
 }
@@ -44,7 +51,7 @@ fn exec_runs_a_command_with_whitespace_at_its_edges() {
 /// spaces after the arguments are printed.
 #[test]
 fn exec_keeps_the_trailing_spaces_of_a_command() {
-    let child = ExecChild::spawn("  cmd.exe /c echo a   ", None, None, &[]).unwrap();
+    let child = ExecChild::spawn("  cmd.exe /c echo a   ", None, SessionToken::Own, &[]).unwrap();
     let out_t = drain(child.stdout_read_raw());
     let err_t = drain(child.stderr_read_raw());
     assert_eq!(child.wait().unwrap(), 0);
@@ -56,7 +63,7 @@ fn exec_keeps_the_trailing_spaces_of_a_command() {
 
 /// What `cmd /c set` prints in a child started with `extra_env`: its environment, by upper-cased name.
 fn environment_of_a_child(extra_env: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
-    let child = ExecChild::spawn("cmd.exe /c set", None, None, extra_env).unwrap();
+    let child = ExecChild::spawn("cmd.exe /c set", None, SessionToken::Own, extra_env).unwrap();
     let out_t = drain(child.stdout_read_raw());
     let err_t = drain(child.stderr_read_raw());
     assert_eq!(child.wait().unwrap(), 0);
@@ -114,7 +121,7 @@ fn a_file_that_cannot_start_is_an_error_and_not_a_message_box() {
     std::fs::create_dir_all(&dir).unwrap();
     let stub = dir.join("stub.exe");
     std::fs::write(&stub, b"MZ").unwrap();
-    let result = ExecChild::spawn(&format!("\"{}\" -c x", stub.display()), None, None, &[]);
+    let result = ExecChild::spawn(&format!("\"{}\" -c x", stub.display()), None, SessionToken::Own, &[]);
     let _ = std::fs::remove_dir_all(&dir);
     assert!(result.is_err(), "a file that is not a program started");
 }
@@ -137,7 +144,8 @@ fn a_program_with_a_missing_dll_starts_and_ends_with_the_loader_status_and_no_ou
     const STATUS_DLL_NOT_FOUND: u32 = 0xC000_0135;
     loader_failures_end_the_program();
     let exe = crate::command_line_probe::example("missing_dll");
-    let child = ExecChild::spawn(&format!("\"{}\"", exe.display()), None, None, &[]).expect("the program starts");
+    let child =
+        ExecChild::spawn(&format!("\"{}\"", exe.display()), None, SessionToken::Own, &[]).expect("the program starts");
     let out_t = drain(child.stdout_read_raw());
     let err_t = drain(child.stderr_read_raw());
     // UNBOUNDED on purpose: the loader ends the process, or nextest's bound names this test.
@@ -151,7 +159,7 @@ fn a_program_with_a_missing_dll_starts_and_ends_with_the_loader_status_and_no_ou
 #[test]
 fn a_missing_working_directory_is_not_the_programs_fault() {
     let missing = std::env::temp_dir().join(format!("sb-pipes-no-such-dir-{}", std::process::id()));
-    let error = ExecChild::spawn("cmd.exe /c exit", Some(&missing), None, &[])
+    let error = ExecChild::spawn("cmd.exe /c exit", Some(&missing), SessionToken::Own, &[])
         .err()
         .expect("a missing working directory started a program");
     assert!(matches!(error, StartError::Other(_)), "{error:?}");
@@ -164,7 +172,7 @@ fn a_file_that_cannot_start_is_the_programs_fault() {
     std::fs::create_dir_all(&dir).unwrap();
     let stub = dir.join("stub.exe");
     std::fs::write(&stub, b"MZ").unwrap();
-    let error = ExecChild::spawn(&format!("\"{}\"", stub.display()), Some(&dir), None, &[])
+    let error = ExecChild::spawn(&format!("\"{}\"", stub.display()), Some(&dir), SessionToken::Own, &[])
         .err()
         .expect("a file that is not a program started");
     let _ = std::fs::remove_dir_all(&dir);

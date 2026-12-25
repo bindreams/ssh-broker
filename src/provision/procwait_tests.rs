@@ -353,6 +353,32 @@ fn a_wait_that_fails_leaves_the_process_a_survivor_with_the_error_and_the_rest_a
     fails.wait().unwrap();
 }
 
+/// `install` starts no agent in the session of a [`StillRunning`] survivor.
+#[test]
+fn an_orphan_that_outlives_the_bound_holds_its_session_only_if_it_may_be_an_agent() {
+    for (role, holds) in [(None, true), (Some(Role::SessionProcess), false)] {
+        let mut stays = child_until_stdin_closes();
+        let orphan = || {
+            let process = open_if_image(stays.id(), &cmd_exe()).unwrap().unwrap();
+            vec![(process, role)]
+        };
+
+        let err = wait_orphans_exited(orphan(), Duration::from_millis(50)).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains(&stays.id().to_string()), "names the process: {text}");
+        let held: Vec<u32> = err
+            .downcast_ref::<StillRunning>()
+            .map(|still| still.survivors.iter().map(|s| s.pid).collect())
+            .unwrap_or_default();
+        assert_eq!(held, if holds { vec![stays.id()] } else { Vec::new() }, "{role:?}");
+
+        let gone = orphan();
+        drop(stays.stdin.take());
+        wait_orphans_exited(gone, Duration::from_secs(60)).unwrap();
+        stays.wait().unwrap();
+    }
+}
+
 #[test]
 fn processes_that_outlive_the_bound_are_all_named_with_their_sessions() {
     let mut exits = child_until_stdin_closes();
@@ -491,6 +517,33 @@ fn an_agent_that_has_ended_is_not_found_while_a_handle_keeps_it_listed() {
     agent.wait().unwrap();
 }
 
+/// Over real processes: the stop of `install` ends what it finds with [`Process::terminate`].
+#[test]
+fn a_session_process_is_found_once_no_agent_runs_its_exe_and_can_be_ended() {
+    let copy = NamedCopy::new("orphan");
+    let mut agent = copy.spawn(&["agent"]);
+    let mut host = copy.spawn(&["session-host"]);
+    let orphans = || -> Vec<Process> {
+        let found = orphaned_session_processes(&copy.exe()).unwrap();
+        found.into_iter().map(|(process, _)| process).collect()
+    };
+    let beside_an_agent = orphans();
+    drop(agent.stdin.take());
+    agent.wait().unwrap();
+    // An ending process of the same name that another test made may be found as well.
+    let left = orphans();
+    let found = left.iter().find(|process| process.pid == host.id());
+    if let Some(process) = found {
+        process.terminate().unwrap();
+    } else {
+        drop(host.stdin.take());
+    }
+    let code = host.wait().unwrap().code();
+    assert_eq!(pids(&beside_an_agent), [0; 0], "the agent's session was still open");
+    assert!(found.is_some(), "the host was not found: {:?}", pids(&left));
+    assert_eq!(code, Some(1), "the host was not ended by the call");
+}
+
 #[test]
 fn a_process_that_has_ended_but_is_still_held_is_nothing_to_wait_for_not_an_error() {
     // The snapshot can name a process that ends before it is opened: its image can no longer be
@@ -583,15 +636,12 @@ fn other_verbs_are_not_agents() {
 }
 
 #[test]
-fn only_a_background_agent_is_selected_to_end() {
-    let lines = [
-        (1u32, r"C:\x\ssh-broker.exe"),
-        (2, r"C:\x\ssh-broker.exe agent"),
-        (3, r"C:\x\ssh-broker.exe agent --background --expect-user S-1"),
-        (4, r#"C:\x\ssh-broker.exe -c "agent --background""#),
-    ];
-    let selected: Vec<u32> = select_background_agents(lines.iter().map(|(pid, line)| (*pid, role_of(line)))).collect();
-    assert_eq!(selected, [3]);
+fn what_an_agent_starts_for_a_session_is_a_session_process() {
+    for line in ["session-host", "session-shell 88", "session-shell --login 88"] {
+        let line = format!(r"C:\x\ssh-broker.exe {line}");
+        assert_eq!(role_of(&line), Role::SessionProcess, "{line}");
+    }
+    assert_eq!(role_of(r#"C:\x\ssh-broker.exe -c session-host"#), Role::Shim);
 }
 
 #[test]
@@ -1086,25 +1136,76 @@ type Scanned = (Vec<u32>, Vec<(u32, bool)>);
 /// The pids the scan for background agents returns, and what it was told to do with an ending process
 /// when it opened each one. `ending` holds the pids whose image is unreadable because they are ending.
 fn background_scanned(names: &[(u32, &str)], processes: &[Made], ending: &[u32]) -> anyhow::Result<Scanned> {
+    let (found, asked) = everything_scanned(names, processes, ending)?;
+    Ok((made_pids(background_agents_among(found)), asked))
+}
+
+fn made_pids(processes: Vec<Made>) -> Vec<u32> {
+    processes.iter().map(|p| p.pid).collect()
+}
+
+/// [`background_scanned`] before the choice: every process found, with its role.
+#[expect(clippy::type_complexity)]
+fn everything_scanned(
+    names: &[(u32, &str)],
+    processes: &[Made],
+    ending: &[u32],
+) -> anyhow::Result<(Vec<(Made, Option<Role>)>, Vec<(u32, bool)>)> {
     let names: Vec<(u32, String)> = names.iter().map(|(pid, name)| (*pid, (*name).to_owned())).collect();
     let asked = std::cell::RefCell::new(Vec::new());
-    let found = scan_background_agents(&names, 1, OURS, &|pid, if_ending| {
+    let found = scan_processes(&names, 1, OURS, &|pid, if_ending| {
         asked.borrow_mut().push((pid, if_ending == IfEnding::TakeForRunning));
         if ending.contains(&pid) && if_ending == IfEnding::Skip {
             return Ok(None);
         }
         Ok(processes.iter().find(|p| p.pid == pid).cloned())
     })?;
-    Ok((found.iter().map(|p| p.pid).collect(), asked.into_inner()))
+    Ok((found, asked.into_inner()))
+}
+
+/// The agents of an `install`'s stop are gone, and what they started for their sessions is still ending. An SSH
+/// session's shim is not theirs.
+#[test]
+fn session_processes_with_no_agent_left_are_orphans() {
+    let runs = |pid, line| Made {
+        command_line: Ok(line),
+        ..made(pid)
+    };
+    let left = [
+        runs(10, r"C:\x\ssh-broker.exe session-host"),
+        runs(20, r"C:\x\ssh-broker.exe session-shell --login 88"),
+        runs(30, r"C:\x\ssh-broker.exe -c whoami"),
+        ending_image(40),
+    ];
+    let names = [(10, OURS), (20, OURS), (30, OURS), (40, OURS), (50, OURS)];
+    let orphans = |processes: &[Made]| -> Vec<(u32, Option<Role>)> {
+        let found = orphans_among(everything_scanned(&names, processes, &[]).unwrap().0);
+        found.into_iter().map(|(process, role)| (process.pid, role)).collect()
+    };
+    let of_a_session = Some(Role::SessionProcess);
+    assert_eq!(orphans(&left), [(10, of_a_session), (20, of_a_session), (40, None)]);
+
+    // An agent that `install` leaves alone keeps its sessions.
+    for agent in [r"C:\x\ssh-broker.exe agent", r"C:\x\ssh-broker.exe agent --background"] {
+        let with_an_agent = [&left[..], &[runs(50, agent)]].concat();
+        assert_eq!(orphans(&with_an_agent), [], "{agent}");
+    }
 }
 
 #[test]
 fn the_scan_for_background_agents_finds_background_agents_and_not_other_roles() {
-    let desktop = Made {
-        command_line: Ok(r"C:\x\ssh-broker.exe agent"),
-        ..made(20)
-    };
-    let (found, _) = background_scanned(&[(10, OURS), (20, OURS)], &[made(10), desktop], &[]).unwrap();
+    let others = [
+        (20, r"C:\x\ssh-broker.exe agent"),
+        (30, r"C:\x\ssh-broker.exe"),
+        (40, r#"C:\x\ssh-broker.exe -c "agent --background""#),
+        (50, r"C:\x\ssh-broker.exe session-host"),
+    ];
+    let others = others.map(|(pid, line)| Made {
+        command_line: Ok(line),
+        ..made(pid)
+    });
+    let names = [10, 20, 30, 40, 50].map(|pid| (pid, OURS));
+    let (found, _) = background_scanned(&names, &[&[made(10)], &others[..]].concat(), &[]).unwrap();
     assert_eq!(found, [10]);
 }
 

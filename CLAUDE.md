@@ -5,13 +5,13 @@ invariants: [CONTRIBUTING.md](CONTRIBUTING.md). This file is the short orientati
 
 ## What it is
 
-One binary with a handful of entry points plus the hidden `doctor-probe` and `console-fallback` children, dispatched by argv. The **shim** is sshd's `DefaultShell`
+One binary with a handful of entry points plus the hidden `doctor-probe`, `session-host` and `session-shell` children, dispatched by argv. The **shim** is sshd's `DefaultShell`
 and is the default action; the **agent** runs in a user's interactive session (one per logged-on
 user) and hosts the shell in a pseudoconsole (PTY) or on redirected pipes (`ssh host cmd`); the two
 speak framed messages over an ACL-gated AF_UNIX socket in that user's profile. `install` and
 `doctor` install and check that arrangement.
 
-The point is lineage: a shell that is a child of the agent rather than of `sshd` inherits
+The point is lineage: a shell that the agent starts, rather than `sshd`, inherits
 neither the session-0 network logon nor the RedirectionGuard mitigation. `doctor` establishes
 the session id and DPAPI through an agent-spawned probe, and whether a junction that a token below
 High made is followed (RedirectionGuard refuses only those, so an agent at High is probed twice: a probe
@@ -36,19 +36,23 @@ Levels and `ssh-broker elevate` are described in README.md#elevated-sessions; `a
 | `agent` | the interactive-session side: accept, handshake, relay threads, teardown |
 | `conpty` | pseudoconsole host for the PTY path |
 | `pipes` | redirected-pipe child for the EXEC path |
+| `session_host` | the hidden `session-host` verb, which creates an administrator's unelevated session's program on the interactive logon and hands it to the agent, and the agent's side of that exchange; what fails in the host after its answer is in `session-host.log`, in the plain folder |
+| `handle_value` | the value of a handle that two processes tell each other, in a message or on a command line: checked, with the way from a handle and back |
 | `protocol` | frame codec, handshake, `FrameReader` |
 | `relay` | transport-agnostic pumping; `PumpError` names which side failed |
-| `winutil` | Windows RAII (`OwnedHandle`, `AttrList`), job containment, cosca→Win32 errors, the process token and its checked information (`own_token`, `token_information`) |
+| `winutil` | Windows RAII (`OwnedHandle`, `AttrList`), job containment, cosca→Win32 errors, the process token and its checked information (`own_token`, `token_information`); the unelevated token cut from this process's (`winutil/unelevated`) and the interactive logon (`winutil/interactive`), either of which is an `Unelevated` |
 | `afunix`, `acl` | the socket, and the file and folder ACLs that are the security boundary; the private folder reached by handle, never through a link (`acl/private_dir`) |
 | `socket_loc`, `userdir` | where a user's socket lives (from the token's profile, length-checked), and creating its private folder |
 | `agent_lock` | one agent per session, one serving agent per user |
 | `filelog` | the daily log in the user's own folder, written under the folder's handle |
-| `handoff` | the notice and the line the agent writes into the inherited pipe it hands the hidden `console-fallback` verb |
+| `handoff` | what the agent writes into the inherited pipe it hands the hidden `session-shell` verb: the notices to print, and the command of the session that verb then runs |
 | `vtinput` | Win32 `INPUT_RECORD` → VT sequences, and what a key means to a line being typed (`KeyEvent::line_key`, which both console prompts read through; pure, host-testable) |
 | `provision`, `provision/{probe,probe_run,session_rows}` | `install`/`doctor`: DefaultShell, logon task, per-user socket rows, parity probes (the PROBE line, the junction they follow, the two probes of an agent at High: `prompt`, the default level, then `always`) and the rows they give (`Probes::session` gives the session id, DPAPI, byte and `session` rows; `Probes::elevated` the `elevated session on request` row) |
 | `provision/sshd_config` (+`configure`, `restart`, `machine`) | making sshd accept `SSH_BROKER_ELEVATION`: the drop-in and the `Include` (or the `AcceptEnv` line) as a text edit checked by `sshd -t`, the restart of the service through the service manager, and `doctor`'s `sshd accepts` row |
-| `provision/sshd_task`, `provision/procwait` | `install`'s sshd step run by the transient SYSTEM task `ssh-broker-install-sshd` (hidden verb `install-sshd <generation>`), so that it finishes if `install` is ended; the step file `install-sshd.step` (the step's lock, ticket and process record) and the waits over it (`sshd_task/{step_file,step_wait}`); and the processes `install` waits for, found by exe and told by `Role` (shim, desktop agent, background agent), or by that record (`procwait::wait_until_gone`) |
+| `provision/sshd_task`, `provision/procwait` | `install`'s sshd step run by the transient SYSTEM task `ssh-broker-install-sshd` (hidden verb `install-sshd <generation>`), so that it finishes if `install` is ended; the step file `install-sshd.step` (the step's lock, ticket and process record) and the waits over it (`sshd_task/{step_file,step_wait}`); and the processes `install` waits for, found by exe and told by `Role` (shim, desktop agent, background agent, session process), or by that record (`procwait::wait_until_gone`) |
 | `provision/path_env` | the install directory on the system `PATH`, and its `doctor` row |
+| `logon/interactive`, `logon_handover`, `agent/interactive` | the interactive logon the password prompt makes for an administrator's unelevated sessions: the shim's side (which starts the agent itself on that logon where Windows does not split it), the message with the token's handle, the agent's side |
+| `agent/token` | the token of a login's program, and the one place that falls back to the cut token when a session host fails |
 | `offer`, `offer/text` | the session offer as a pure state machine over injected I/O, and every line it shows |
 | `secret`, `password_entry` | wiped password buffers, and the key-event state machine that fills one |
 | `consent_entry` | the key-event state machine of the consent question: `y` or `yes` and Enter allow, anything else refuses |

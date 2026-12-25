@@ -26,6 +26,7 @@ use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::CREATE_PROCESS_LOGON_FLAGS;
 
 use crate::account_fixture::{Account, Spawned};
+use crate::process_list;
 use crate::stand_in::Kit;
 
 const LEFT_CTRL: u32 = 0x0008;
@@ -144,6 +145,13 @@ impl PtyRun {
             read_before_input: None,
             context: None,
         }
+    }
+
+    /// The processes under the console that run now: the shim, and the agent and what it runs if this shim started it.
+    pub fn descendants(&self) -> Vec<process_list::Member> {
+        let found = process_list::descendants(self.helper.process.0, self.helper.pid);
+        assert!(found.unopened.is_empty(), "{:?}", found.unopened);
+        found.members
     }
 
     /// Print `context()` with the report of a wait that fails.

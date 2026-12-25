@@ -5,11 +5,10 @@ const SID: &str = "S-1-5-21-1-2-3-1001";
 
 #[test]
 fn command_line_quotes_a_spaced_exe_path() {
-    let line = command_line(Path::new(r"C:\Program Files\ssh-broker\ssh-broker.exe"), SID);
-    assert_eq!(
-        line,
-        format!(r#""C:\Program Files\ssh-broker\ssh-broker.exe" agent --background --expect-user {SID}"#)
-    );
+    let exe = Path::new(r"C:\Program Files\ssh-broker\ssh-broker.exe");
+    let plain = format!(r#""C:\Program Files\ssh-broker\ssh-broker.exe" agent --background --expect-user {SID}"#);
+    assert_eq!(command_line(exe, SID, false), plain);
+    assert_eq!(command_line(exe, SID, true), format!("{plain} --unelevated-logon"));
 }
 
 #[test]
@@ -313,4 +312,32 @@ fn the_membership_of_this_process_agrees_with_its_job_reading() {
         CallerJob::Limits(_) => assert_eq!(own, ChildJob::InJob),
         CallerJob::Unreadable => {}
     }
+}
+
+// The logons of an administrator's agent -----
+
+/// Two copies of this process's token stand in for the two logons; the handle says which one was chosen.
+#[test]
+fn the_agent_runs_on_a_whole_interactive_logon_and_otherwise_on_the_batch_one() {
+    use crate::test_support::own_token_copy;
+    let choose = |interactive: fn(OwnedHandle) -> anyhow::Result<InteractiveToken>| {
+        let (batch, other) = (own_token_copy(), own_token_copy());
+        let values = (batch.0, other.0);
+        (SignedOn::choose(batch, interactive(other)), values)
+    };
+
+    let (whole, (_, interactive)) = choose(|token| Ok(InteractiveToken::Whole(token)));
+    assert_eq!(whole.agent.0, interactive);
+    assert!(matches!(whole.sessions, SessionLogon::Agent));
+
+    let (half, (batch, _)) = choose(|token| Ok(InteractiveToken::Half(token)));
+    assert_eq!(half.agent.0, batch);
+    assert!(matches!(half.sessions, SessionLogon::HandOver(_)));
+
+    let (refused, (batch, _)) = choose(|_| Err(anyhow::anyhow!("no such right.")));
+    assert_eq!(refused.agent.0, batch);
+    let SessionLogon::Refused(cause) = refused.sessions else {
+        panic!("a refused interactive logon was taken for one")
+    };
+    assert_eq!(cause.to_string(), "no such right.");
 }

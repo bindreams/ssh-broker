@@ -13,7 +13,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use anyhow::Context;
 use socket2::Socket;
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
-use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForMultipleObjects};
+use windows::Win32::System::Threading::{GetExitCodeProcess, GetProcessId, INFINITE, WaitForMultipleObjects};
 
 use crate::account::{self, Elevation, LocalAccount};
 use crate::acl::Sid;
@@ -493,10 +493,12 @@ pub(crate) struct Absent<'a> {
 /// How the shim goes on.
 pub(crate) enum Rescued {
     /// A session now serves: relay into it. `modes` is the raw console the prompt used, to be
-    /// reused by the interactive relay.
+    /// reused by the interactive relay. `started` is the agent this login started, if it started one: another may
+    /// be the one that serves (see [`notices_of`]).
     Connected {
         socket: Socket,
         modes: Option<ConsoleModes>,
+        started: Option<StartedAgent>,
     },
     /// Carry on with today's fail-open.
     Plain,
@@ -561,7 +563,13 @@ impl Rescue for Prompting {
                     listening(absent.folder.connect().map_err(folder_failure), location)
                 })
             }) {
-                Ok(Starting::Served(socket)) => return Rescued::Connected { socket, modes: None },
+                Ok(Starting::Served(socket)) => {
+                    return Rescued::Connected {
+                        socket,
+                        modes: None,
+                        started: None,
+                    };
+                }
                 Ok(Starting::No | Starting::Gone) => {}
                 Err(e) => return starting_failed(&e, stderr),
             }
@@ -610,12 +618,39 @@ struct Started {
     agent: StartedAgent,
 }
 
-/// The line for the user when the session just started ends, or may end, with this connection, or `None`.
-fn survival_notice(survival: Survival) -> Option<&'static str> {
-    match survival {
+/// What the user is told about the session just started, a line each, without line ends: that it ends, or may end, with
+/// this connection, and that Windows refused its interactive logon and why.
+fn limit_notices(survival: Survival, no_interactive_logon: Option<&str>) -> Vec<String> {
+    let survival = match survival {
         Survival::OutlivesConnection => None,
         Survival::EndsWithConnection => Some(text::SESSION_ENDS_WITH_CONNECTION_LINE),
         Survival::MayEndWithConnection => Some(text::SESSION_MAY_END_WITH_CONNECTION_LINE),
+    };
+    let logon = no_interactive_logon.map(text::no_interactive_logon);
+    survival.map(str::to_owned).into_iter().chain(logon).collect()
+}
+
+/// The [`limit_notices`] of a login that started `agent` and is connected by `socket`, for its handshake (see
+/// [`crate::protocol::Handshake::notices`]): none when another agent answers there (one that another login started),
+/// whose limits are not `agent`'s.
+pub(crate) fn notices_of(agent: &StartedAgent, socket: &Socket) -> Vec<String> {
+    // SAFETY: the open handle of a process, whose id is not given to another while the handle is open.
+    let own = unsafe { GetProcessId(agent.process.0) };
+    if own == 0 {
+        let e = std::io::Error::last_os_error();
+        tracing::warn!("cannot tell which process was started here, so nothing is said of its limits: {e}");
+        return Vec::new();
+    }
+    match crate::afunix::peer_pid(socket) {
+        Ok(peer) if peer == own => limit_notices(agent.survival, agent.no_interactive_logon.as_deref()),
+        Ok(peer) => {
+            tracing::info!("the agent that serves is process {peer}, not the one started here ({own})");
+            Vec::new()
+        }
+        Err(e) => {
+            tracing::warn!("cannot tell which agent serves, so nothing is said of its limits: {e}");
+            Vec::new()
+        }
     }
 }
 
@@ -717,17 +752,14 @@ fn run_offer(account: LocalAccount, kind_of_absence: Absence, logon: LogonKind) 
                 debug_assert!(false, "a started offer holds its agent");
                 return Rescued::Plain;
             };
-            let survival = started.agent.survival;
             match settle(started) {
-                Ok(socket) => {
-                    if let Some(line) = survival_notice(survival) {
-                        prompt.write_text(line);
-                    }
-                    Rescued::Connected {
-                        socket,
-                        modes: Some(prompt.into_modes()),
-                    }
-                }
+                // What it has to tell travels in the handshake: written to this console, the session's pseudoconsole
+                // would clear it.
+                Ok((socket, agent)) => Rescued::Connected {
+                    socket,
+                    modes: Some(prompt.into_modes()),
+                    started: Some(agent),
+                },
                 Err(line) => {
                     prompt.write_text(&line);
                     prompt.write_text(text::COST_LINE);
@@ -738,9 +770,10 @@ fn run_offer(account: LocalAccount, kind_of_absence: Absence, logon: LogonKind) 
     }
 }
 
-/// Wait until the agent just started serves and return the connection, or the line that says why
-/// it will not. Every wait here is on the agent itself: its process, and the files it writes.
-fn settle(started: Started) -> Result<Socket, String> {
+/// Wait until the agent just started, or one that another login started, serves and return the connection with the agent
+/// just started, or the line that says why none will. Every wait here is on the agent itself: its process, and the files
+/// it writes.
+fn settle(started: Started) -> Result<(Socket, StartedAgent), String> {
     let Started { agent } = started;
     let logs = || logs_dir(crate::userdir::current_socket_location());
     let failed = |e: anyhow::Error| text::start_failed(&format!("{e:#}"));
@@ -759,7 +792,7 @@ fn settle(started: Started) -> Result<Socket, String> {
     })
     .map_err(failed)?;
     match served {
-        Served::Connected(socket) => Ok(socket),
+        Served::Connected(socket) => Ok((socket, agent)),
         Served::Ended { code } => Err(text::agent_ended(code, logs().as_deref())),
         // `Woke::Gone` is never returned by the wait above, which watches the agent's own process.
         Served::Gone => Err(text::start_failed("the agent ended before it served")),

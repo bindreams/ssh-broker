@@ -1255,34 +1255,72 @@ fn a_failing_look_for_another_agent_is_an_error() {
     assert!(result.is_err());
 }
 
-// the line about a session that ends with the connection -----
+// what the user is told about the session just started -----
+
+const ENDS: &str =
+    "ssh-broker: this connection cannot let the Windows session outlive it, so the session ends when you disconnect.";
+const MAY_END: &str = "ssh-broker: this connection may not let the Windows session outlive it; if so, the session ends when you disconnect.";
+const NO_LOGON: &str = "ssh-broker: sessions that are not elevated can do less than a terminal opened at the desktop (Get-Service, for one, is refused), because the interactive logon for them failed: no such right.";
 
 #[test]
-fn a_session_that_ends_with_its_connection_says_so_in_one_line() {
-    use crate::logon::Survival;
-    let line = survival_notice(Survival::EndsWithConnection).expect("the user is told");
-    assert_eq!(
-        line,
-        "ssh-broker: this connection cannot let the Windows session outlive it, so the session ends when you disconnect.\r\n"
-    );
-    assert_eq!(line.matches('\n').count(), 1, "one line");
+fn each_limit_of_the_session_just_started_is_one_line_without_its_end() {
+    use crate::logon::Survival::{EndsWithConnection, MayEndWithConnection, OutlivesConnection};
+    let refused = Some("no such right.");
+    for (survival, refusal, lines) in [
+        (OutlivesConnection, None, vec![]),
+        (EndsWithConnection, None, vec![ENDS]),
+        (MayEndWithConnection, None, vec![MAY_END]),
+        (OutlivesConnection, refused, vec![NO_LOGON]),
+        (EndsWithConnection, refused, vec![ENDS, NO_LOGON]),
+    ] {
+        assert_eq!(limit_notices(survival, refusal), lines, "{survival:?} {refusal:?}");
+    }
 }
 
+/// Two logins that start an agent at the same time are served by one of the two. The one whose agent lost would tell
+/// the user that the session ends with this connection, which the winner's does not.
 #[test]
-fn a_session_that_may_end_with_its_connection_says_so_in_one_line() {
-    use crate::logon::Survival;
-    let line = survival_notice(Survival::MayEndWithConnection).expect("the user is told");
-    assert_eq!(
-        line,
-        "ssh-broker: this connection may not let the Windows session outlive it; if so, the session ends when you disconnect.\r\n"
-    );
-    assert_eq!(line.matches('\n').count(), 1, "one line");
+fn the_limits_of_an_agent_that_lost_to_another_are_not_told() {
+    use std::os::windows::io::IntoRawHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let copy = crate::test_support::NamedCopy::new("lost-agent");
+    let loser = std::os::windows::io::OwnedHandle::from(copy.spawn(&[]));
+    // SAFETY: a plain open by id; the handle is closed by `OwnedHandle`.
+    let winner = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, std::process::id()) }.unwrap();
+    // This process listens, as the agent that serves.
+    let (server, client, dir) = crate::test_support::raw_socket_pair("lost-agent");
+    let told = [HANDLE(loser.into_raw_handle()), winner].map(|process| {
+        let agent = StartedAgent {
+            process: crate::winutil::OwnedHandle(process),
+            survival: Survival::EndsWithConnection,
+            no_interactive_logon: Some("no such right.".to_owned()),
+        };
+        notices_of(&agent, &client)
+    });
+    drop((server, client));
+    let _ = std::fs::remove_dir_all(&dir);
+    let [of_the_loser, of_the_winner] = told;
+    assert!(of_the_loser.is_empty(), "{of_the_loser:?}");
+    assert_eq!(of_the_winner, [ENDS, NO_LOGON]);
 }
 
+/// An agent whose process cannot be named has no limits to tell, and the log says why.
 #[test]
-fn a_session_that_outlives_its_connection_says_nothing() {
-    use crate::logon::Survival;
-    assert_eq!(survival_notice(Survival::OutlivesConnection), None);
+fn an_agent_whose_process_id_cannot_be_read_is_told_of_in_the_log_only() {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+    // SAFETY: a plain open by id, without the right to query; the handle is closed by `OwnedHandle`.
+    let unreadable = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, std::process::id()) }.unwrap();
+    let agent = StartedAgent {
+        process: crate::winutil::OwnedHandle(unreadable),
+        survival: Survival::EndsWithConnection,
+        no_interactive_logon: None,
+    };
+    let (server, client, dir) = crate::test_support::raw_socket_pair("unread-agent");
+    let (log, told) = crate::test_support::logged(|| notices_of(&agent, &client));
+    drop((server, client));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(told.is_empty(), "{told:?}");
+    assert!(log.contains("os error 5"), "the cause is not named: {log}");
 }
 
 // the agents a shim waits for -----

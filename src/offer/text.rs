@@ -7,11 +7,23 @@ use crate::text_escape::escape_text;
 pub const COST_LINE: &str =
     "ssh-broker: starting a plain shell, without DPAPI, a loaded profile or symlink traversal.\r\n";
 
-/// Shown when the session just started lives in a job that closes with the connection.
-pub const SESSION_ENDS_WITH_CONNECTION_LINE: &str = "ssh-broker: this connection cannot let the Windows session outlive it, so the session ends when you disconnect.\r\n";
+/// Shown when the session just started lives in a job that closes with the connection. No line
+/// terminator.
+pub const SESSION_ENDS_WITH_CONNECTION_LINE: &str =
+    "ssh-broker: this connection cannot let the Windows session outlive it, so the session ends when you disconnect.";
 
-/// Shown when the session just started lives in a job that may close with the connection.
-pub const SESSION_MAY_END_WITH_CONNECTION_LINE: &str = "ssh-broker: this connection may not let the Windows session outlive it; if so, the session ends when you disconnect.\r\n";
+/// Shown when the session just started lives in a job that may close with the connection. No line
+/// terminator.
+pub const SESSION_MAY_END_WITH_CONNECTION_LINE: &str = "ssh-broker: this connection may not let the Windows session outlive it; if so, the session ends when you disconnect.";
+
+/// Shown when the session just started has no interactive logon for its sessions that are not elevated; `reason` is
+/// Windows' own text. No line terminator.
+pub fn no_interactive_logon(reason: &str) -> String {
+    format!(
+        "ssh-broker: sessions that are not elevated can do less than a terminal opened at the desktop (Get-Service, \
+         for one, is refused), because the interactive logon for them failed: {reason}"
+    )
+}
 
 /// What a login that is asked for the password reads first: why, the ways out, and the command after which the
 /// session starts with the PC. [`password_line`] follows it.
@@ -158,6 +170,15 @@ pub fn unelevated_fallback(cause: &str) -> String {
         "ssh-broker: could not prepare an unelevated session ({cause}), so this session has the token sshd gave this \
          login, which for an administrator is elevated. A login that sets SSH_BROKER_ELEVATION to never, prompt or \
          auto-approve is refused instead."
+    )
+}
+
+/// The warning of a session whose program could not be started on the interactive logon; `cause` is why. The session
+/// runs all the same. No line terminator.
+pub fn session_host_failed(cause: &str) -> String {
+    format!(
+        "ssh-broker: this session could not run on the interactive logon ({cause}), so it runs on the background \
+         session's own and can do less than a terminal opened at the desktop: Get-Service, for one, is refused."
     )
 }
 

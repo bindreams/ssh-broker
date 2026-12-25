@@ -19,19 +19,24 @@
 use crate::cmdline::{Encoding, Login, RawExec, resolve_exec};
 use crate::console_modes::ConsoleModes;
 use crate::console_prompt::{ConsoleInput, InputQueue, ask_consent, write_console};
+use crate::handle_value::HandleValue;
+use crate::handoff::SessionRequest;
+use crate::logon::StartedAgent;
 use crate::offer::text;
 use crate::protocol::{
     ConsentAnswer, ConsentReply, ConsentRequest, ConsentWithdrawal, ElevationPolicy, FrameKind, FrameReader, Handshake,
     Launch, Stream, write_frame,
 };
 use crate::relay::{FrameSink, write_data};
-use crate::shell::{self, Session, StartError};
+use crate::shell::{Session, StartError, WindowsHost};
 use crate::shim::{
     Fallback, MouseModeSniffer, PROTOCOL_VIOLATION_CODE, Pumped, Started, XtwinopsFilter, closed_twice_message,
-    decide_fallback, fail_open, is_blank_command, make_handshake, peer_gone, pump_exec, pump_heard, size_to_resize,
-    start_exec_input,
+    decide_fallback, fail_open, is_blank_command, make_handshake, peer_gone, pump_exec, pump_heard, run_shell,
+    size_to_resize, start_exec_input,
 };
-use crate::shim_offer::{Absent, Folder, Prompting, Rescue, Rescued, Stance, blank_command_ends_run, stance};
+use crate::shim_offer::{
+    Absent, Folder, Prompting, Rescue, Rescued, Stance, blank_command_ends_run, notices_of, stance,
+};
 use crate::socket_loc::SocketLocation;
 use crate::winutil::{ChildConsole, UnelevatedToken, contain_and_resume, spawn_suspended};
 use crate::{afunix, conpty, vtinput};
@@ -146,7 +151,7 @@ pub fn run_on(exec: Option<RawExec>, detect: impl FnOnce() -> Encoding) -> anyho
     // (`start_local`).
     ignore_ctrl_c();
     let code = fail_open(
-        &crate::shell::WindowsHost,
+        &WindowsHost,
         &login,
         &mut std::io::stderr(),
         |asked| crate::account::step_down(asked, || level, UnelevatedToken::of_this_process),
@@ -224,9 +229,10 @@ enum Interactive {
     NoConsole,
 }
 
-/// The interactive relay ([`relay_interactive`]): the connection, a console a rescue left raw, and the login,
-/// whose command, if any, is that of a session that has a terminal.
-type InteractiveRelay<'a> = dyn FnMut(Socket, Option<ConsoleModes>, &Login) -> anyhow::Result<Interactive> + 'a;
+/// The interactive relay ([`relay_interactive`]): the connection, a console a rescue left raw, the login,
+/// whose command, if any, is that of a session that has a terminal, and the handshake's notices.
+type InteractiveRelay<'a> =
+    dyn FnMut(Socket, Option<ConsoleModes>, &Login, &[String]) -> anyhow::Result<Interactive> + 'a;
 
 /// [`try_relay_at`] with the interactive relay as a parameter, so that a test can stand in for the
 /// console. `interactive` gets the login, whose command is that of a session that has a terminal
@@ -242,7 +248,9 @@ fn try_relay_with(
 ) -> anyhow::Result<Option<i32>> {
     if let Some(exec) = login.exec.as_ref().filter(|exec| !exec.terminal) {
         return match connect_or_rescue(folder, true, stderr, log_failure, rescue)? {
-            Connected::Agent { socket, .. } => relay_exec(socket, &exec.command, login.elevation, stdin, stderr),
+            Connected::Found(socket) | Connected::Rescued { socket, .. } => {
+                relay_exec(socket, &exec.command, login.elevation, stdin, stderr)
+            }
             Connected::Done(code) => Ok(code),
         };
     }
@@ -256,15 +264,29 @@ fn try_relay_with(
     // breaks the protocol, and the session ends there. A connect that fails in between (and the rescue
     // that follows it) starts the count again: that agent is gone.
     let mut closed_before = false;
+    // The agent the last rescue started. Its handle stays open, so that its process id stays its own. A login that is not
+    // relayed in the end does not show what there is to tell of it: that describes the agent's sessions, and the
+    // shim's log has it.
+    let mut started = None;
     loop {
         let (conn, rescued_modes) = match connect_or_rescue(folder, command.is_some(), stderr, log_failure, rescue)? {
-            Connected::Agent { socket, modes, rescued } => {
-                closed_before &= !rescued;
+            Connected::Found(socket) => (socket, None),
+            Connected::Rescued {
+                socket,
+                modes,
+                started: by_rescue,
+            } => {
+                closed_before = false;
+                started = by_rescue;
                 (socket, modes)
             }
             Connected::Done(code) => return Ok(code),
         };
-        match interactive(conn, rescued_modes, login)? {
+        let notices = started
+            .as_ref()
+            .map(|agent| notices_of(agent, &conn))
+            .unwrap_or_default();
+        match interactive(conn, rescued_modes, login, &notices)? {
             Interactive::Pumped(pumped) if pumped.no_answer() && command.is_none() => {
                 if closed_before {
                     let path = folder.location().as_ref().ok().map(|location| location.path());
@@ -295,12 +317,13 @@ fn try_relay_with(
 
 /// What [`connect_or_rescue`] came to.
 enum Connected {
-    /// A connection to the agent, with the console a rescue left raw. `rescued`: the connect found no
-    /// agent and the rescue made this connection.
-    Agent {
+    /// A connection to the agent that was there.
+    Found(Socket),
+    /// The connect found no agent and the rescue made this connection: [`Rescued::Connected`].
+    Rescued {
         socket: Socket,
         modes: Option<ConsoleModes>,
-        rescued: bool,
+        started: Option<StartedAgent>,
     },
     /// There is none: what [`try_relay_with`] returns instead.
     Done(Option<i32>),
@@ -319,13 +342,7 @@ fn connect_or_rescue(
 ) -> anyhow::Result<Connected> {
     let location = folder.location();
     let connection: anyhow::Result<Socket> = match folder.connect() {
-        Ok(socket) => {
-            return Ok(Connected::Agent {
-                socket,
-                modes: None,
-                rescued: false,
-            });
-        }
+        Ok(socket) => return Ok(Connected::Found(socket)),
         Err(e) => Err(e),
     };
     let absent = Absent {
@@ -334,11 +351,7 @@ fn connect_or_rescue(
         connect: &connection,
     };
     Ok(match rescue.rescue(&absent, stderr) {
-        Rescued::Connected { socket, modes } => Connected::Agent {
-            socket,
-            modes,
-            rescued: true,
-        },
+        Rescued::Connected { socket, modes, started } => Connected::Rescued { socket, modes, started },
         Rescued::Gone => Connected::Done(Some(255)),
         Rescued::Plain => {
             // The latest refusal, not the log's failure, which predates the connect's look.
@@ -394,7 +407,12 @@ fn hand_back_to_fail_open(cause: &str, stderr: &mut dyn std::io::Write) {
 /// handshake has been sent yet, so a missing console fails open without orphaning an agent shell. A
 /// prompt that signed the user on hands over the raw console it was using. The login's command is that of a
 /// session that has a terminal: the agent runs it in the pseudoconsole, as OpenSSH runs it under a pty.
-fn relay_interactive(conn: Socket, rescued_modes: Option<ConsoleModes>, login: &Login) -> anyhow::Result<Interactive> {
+fn relay_interactive(
+    conn: Socket,
+    rescued_modes: Option<ConsoleModes>,
+    login: &Login,
+    notices: &[String],
+) -> anyhow::Result<Interactive> {
     let (rx, tx) = afunix::split(conn)?;
     let modes = match rescued_modes {
         Some(modes) => modes,
@@ -407,7 +425,10 @@ fn relay_interactive(conn: Socket, rescued_modes: Option<ConsoleModes>, login: &
     }
     let (cols, rows) = console_size(modes.stdout);
     let command = login.exec.as_ref().map(|exec| exec.command.clone());
-    let hs = make_handshake(&command, true, Launch::Shell, term(), cols, rows, login.elevation);
+    let hs = Handshake {
+        notices: notices.to_vec(),
+        ..make_handshake(&command, true, Launch::Shell, term(), cols, rows, login.elevation)
+    };
     run_pty(modes, rx, FrameReader::new(), tx, &hs)
 }
 
@@ -471,8 +492,8 @@ pub struct LocalChild {
 /// job so the child dies with the session. With `as_user` the child has that token, not ours. Callers
 /// [`ignore_ctrl_c`] first: the child shares the console.
 ///
-/// This is the fail-open path for every session. The line is already the shell's: `shim::fail_open`
-/// built it with the same planner the agent uses, so the command reaches the shell packed as it
+/// This is the path of every session the shim runs itself, and of the `session-shell` verb's. The line is already
+/// the shell's: `shim::run_shell` built it with the same planner the agent uses, so the command reaches the shell packed as it
 /// would have been under the agent. The child writes raw to sshd's pipes, exactly as the original
 /// DefaultShell did.
 ///
@@ -605,79 +626,67 @@ extern "system" fn ctrl_handler(event: u32) -> windows::core::BOOL {
     (event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT).into()
 }
 
-/// `console-fallback`: read the notice and the line from the pipe handle `handle` (see
-/// [`crate::handoff`]), print the notice on this console, then start the line on it, in a job like
-/// every local child ([`start_local`]). Returns the exit code of the line, or 255, this crate's code
-/// for a broker-side failure, when the line cannot be started.
+/// `session-shell`: say on this console what the agent handed over through the pipe handle `handle` (see
+/// [`crate::handoff`]), then run the session on it as the shim runs one without an agent ([`run_shell`]), but with
+/// this process's own token, which the agent chose. Returns the session's exit code, or 255, this crate's code for a
+/// broker-side failure, when it cannot be run.
 ///
-/// The agent starts this verb as the fallback shell of a terminal session instead of the shell, so
-/// that the notice is written inside the pseudoconsole, after the clear that opens it. The verb
-/// stays in the agent's job, so the shell is a descendant of the agent that dies with the session.
-/// It is the root process of the console, so it keeps through Ctrl+C for the shell ([`ignore_ctrl_c`]).
+/// The agent starts this verb as the program of a terminal session when it has something to say, so that it is
+/// written inside the pseudoconsole, after the clear that opens it. The verb stays in the agent's job, so the shell
+/// is a descendant of the agent that dies with the session. It is the root process of the console, so it keeps
+/// through Ctrl+C for the shell ([`ignore_ctrl_c`]).
 ///
-/// When the pipe cannot be read, the error is printed on the console. A login (`login`) still gets
-/// a shell, the built-in `cmd.exe`, because a broken hand-off must not become a lockout; a command
-/// exits 255.
-pub fn console_fallback(handle: usize, login: bool) -> i32 {
+/// The shell is found here and not by the agent, which makes two differences. A config file that only the agent's
+/// elevated token can read counts as unreadable: the session gets `cmd.exe`, with the warning. And a fall-back to
+/// `cmd.exe` made here is on the screen and not in `agent.log`.
+///
+/// When the pipe cannot be read, the error is printed on the console. A login (`login`) still gets its shell, because
+/// a broken hand-off must not become a lockout; a command exits 255.
+pub fn session_shell(handle: HandleValue, login: bool) -> i32 {
     // First, so that no Ctrl+C ends this process, and with it the session's job, while the hand-off
     // is read.
     ignore_ctrl_c();
-    let (notice, command_line) = match read_handoff(handle) {
-        Ok(handed) => handed,
+    let mut stderr = std::io::stderr();
+    let request = match read_handoff(handle) {
+        Ok(request) => request,
         Err(error) => {
-            eprintln!("ssh-broker: could not read the fallback shell from the agent: {error:#}");
+            let _ = writeln!(
+                stderr,
+                "ssh-broker: could not read the session from the agent: {error:#}"
+            );
             if !login {
                 return 255;
             }
-            match shell::built_in_plan(&shell::WindowsHost, &Session::Interactive, None) {
-                Ok(plan) => (String::new(), plan.command_line),
-                Err(error) => {
-                    eprintln!("ssh-broker: could not find the built-in shell either: {error:#}");
-                    return 255;
-                }
-            }
+            SessionRequest::default()
         }
     };
-    show_notice(&mut std::io::stdout(), &mut std::io::stderr(), &notice);
-    match start_local(&command_line, None)
-        .map_err(StartError::into_cause)
-        .and_then(LocalChild::finish)
-    {
-        Ok(code) => code,
-        Err(error) => {
-            eprintln!("ssh-broker: could not start the shell: {error:#}");
-            255
-        }
+    for notice in &request.notices {
+        let _ = writeln!(stderr, "{notice}");
     }
+    let session = match &request.command {
+        Some(text) => Session::Command { text, terminal: true },
+        None => Session::Interactive,
+    };
+    let start = |line: &str| start_local(line, None);
+    run_shell(&WindowsHost, &session, &mut stderr, start, LocalChild::finish).unwrap_or_else(|error| {
+        let _ = writeln!(std::io::stderr(), "ssh-broker: could not start the shell: {error:#}");
+        255
+    })
 }
 
-/// Print `notice` on the console the verb shares with the shell, ahead of it. A notice that cannot be
-/// written is said on `err`: it is what the user was meant to see, and the shell starts all the same.
-fn show_notice(out: &mut dyn std::io::Write, err: &mut dyn std::io::Write, notice: &str) {
-    if notice.is_empty() {
-        return;
-    }
-    if let Err(e) = out
-        .write_all(format!("{notice}\r\n").as_bytes())
-        .and_then(|()| out.flush())
-    {
-        let _ = writeln!(err, "ssh-broker: could not show the notice ({e}): {notice}");
-    }
-}
-
-/// The notice and the line the agent wrote into the pipe `handle`, read to its end. The handle is
-/// closed, so the shell started next does not inherit it.
-fn read_handoff(handle: usize) -> anyhow::Result<(String, String)> {
+/// What the agent wrote into the pipe `handle`, read to its end. The handle is closed, so the shell started next does
+/// not inherit it.
+fn read_handoff(handle: HandleValue) -> anyhow::Result<SessionRequest> {
     use anyhow::Context;
     use std::io::Read;
-    use std::os::windows::io::{FromRawHandle, RawHandle};
+    use std::os::windows::io::FromRawHandle;
     // SAFETY: the agent started this process with exactly this handle inherited and named it; nothing
     // else here owns it.
-    let mut pipe = unsafe { std::fs::File::from_raw_handle(handle as RawHandle) };
+    let mut pipe = unsafe { std::fs::File::from_raw_handle(handle.to_handle().0) };
     let mut bytes = Vec::new();
     pipe.read_to_end(&mut bytes).context("read the pipe")?;
     drop(pipe);
-    crate::handoff::decode(&bytes)
+    SessionRequest::decode(&bytes)
 }
 
 // ── PTY relay ──────────────────────────────────────────────────────────────────────

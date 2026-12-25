@@ -39,6 +39,8 @@ mod pty_client;
 mod sshd_rig;
 #[path = "common/stand_in.rs"]
 mod stand_in;
+#[path = "common/whoami_groups.rs"]
+mod whoami_groups;
 
 use ssh_broker::winutil::OwnedHandle;
 use windows::Win32::System::Threading::{
@@ -49,8 +51,9 @@ use windows::Win32::System::Threading::{
 use account_fixture::Account;
 use agent_conn::AgentConn;
 use pty_client::PtyRun;
-use sshd_rig::{assert_stars, password_line};
+use sshd_rig::{assert_stars, password_line, rendered_at};
 use stand_in::{Kit, RealAgent};
+use whoami_groups::{TokenShown, token_shown};
 
 /// The end of the first line the prompt says.
 const PROMPT: &str = "Enter your Windows password to start one.";
@@ -248,6 +251,214 @@ fn an_administrators_prompt_session_is_unelevated_by_default() {
     account.make_administrator();
     let mut run = start_run(&kit, &account);
     log_in(&mut run, &account.password);
+    assert_relayed(&mut run);
+    assert_eq!(whoami_groups(&mut run), "wg-label=Medium wg-admin=False");
+    leave(&mut run);
+}
+
+/// What a program can do that depends on its logon, one `what = result` a line, into the file `$Out`. The groups go
+/// without the logon session's own SID, which no two logons share, and without `LOCAL` (S-1-2-0), which the token of
+/// `LogonUserW` lacks (README, "What an unelevated session is").
+const COMPARED: &str = r#"param([string]$Helper, [string]$Out)
+function Test-Case([string]$What, [scriptblock]$Do) {
+    try { $result = & $Do } catch { $result = 'failed: ' + $_.Exception.Message }
+    "$What = $result"
+}
+$ErrorActionPreference = 'Stop'
+$lines = @(
+    Test-Case 'groups' {
+        $groups = whoami.exe /groups /fo csv /nh | ConvertFrom-Csv -Header Name, Type, Sid, Attributes
+        ($groups | Where-Object { $_.Sid -notlike 'S-1-5-5-*' -and $_.Sid -ne 'S-1-2-0' } | ForEach-Object { $_.Sid + ' (' + $_.Attributes + ')' } | Sort-Object) -join '; '
+    }
+    Test-Case 'most services are listed' {
+        $all = @(Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\*' -ErrorAction SilentlyContinue | Where-Object { $_.Type -band 0x30 })
+        @(Get-Service -ErrorAction SilentlyContinue).Count -gt $all.Count / 2
+    }
+    Test-Case 'a counter is read' { (Get-Counter '\System\Processes').CounterSamples[0].CookedValue -gt 0 }
+    Test-Case 'drives' { [IO.DriveInfo]::GetDrives().Name -join ' ' }
+    Test-Case 'the device of C:' { & $Helper look-up C: }
+    Test-Case 'subst makes a drive' {
+        $free = 90..68 | ForEach-Object { [char]$_ + ':' } | Where-Object { -not (Test-Path "$_\") } | Select-Object -First 1
+        subst.exe $free $env:TEMP
+        Test-Path "$free\"
+        subst.exe $free /d
+    }
+)
+# Not Set-Content: it lists the folders of a path with a short name (RUNNER~1), which the account may not.
+[IO.File]::WriteAllLines($Out, [string[]]$lines)
+"#;
+
+/// Elevated (CI only). An administrator signs in at the password prompt and gets a session that can do what a program
+/// started at the desktop can, and so does a command that comes later, when the password is gone.
+#[test]
+fn an_administrators_prompt_session_can_do_what_a_program_at_the_desktop_can() {
+    let _machine = machine::shared();
+    account_fixture::assert_elevated();
+    let kit = kit("ppdt");
+    let account = Account::create("ppdt", true);
+    account.make_administrator();
+    let script = kit.path("compared.ps1");
+    std::fs::write(&script, COMPARED).unwrap();
+    let powershell = std::path::Path::new(&std::env::var_os("SystemRoot").unwrap())
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let compare_into = |out: &std::path::Path| {
+        format!(
+            "{} -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\" \"{}\" \"{}\"",
+            powershell.display(),
+            script.display(),
+            kit.helper.display(),
+            out.display()
+        )
+    };
+    let (session, command, desktop) = (
+        kit.path("session.txt"),
+        kit.path("command.txt"),
+        kit.path("desktop.txt"),
+    );
+
+    let mut run = start_run(&kit, &account);
+    log_in(&mut run, &account.password);
+    assert_relayed(&mut run);
+    run.type_line(&format!(
+        "{}; Write-Output ('comparison' + '-done')",
+        compare_into(&session)
+    ));
+    run.read_until("comparison-done");
+    let mut later = AgentConn::connect(&account.socket_location(), &account.sid);
+    later.start_exec(&compare_into(&command));
+    later.end_stdin();
+    let done = later.read_to_end();
+    assert_eq!(done.exit, Some(0), "{}{}", done.stdout, done.stderr);
+    drop(later);
+    leave(&mut run);
+
+    // What the stand-in prints, for the report when it fails.
+    let printed = kit.path("desktop.log");
+    let line = format!(
+        "cmd.exe /d /c {} > \"{}\" 2>&1",
+        compare_into(&desktop),
+        printed.display()
+    );
+    let stand_in = account.spawn_as_at_the_desktop(&line, account.profile(), &logs_of(&account));
+    stand_in.resume();
+    let code = stand_in.wait();
+    let read = |path| std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+    let (session, command) = (read(&session), read(&command));
+    assert_eq!(
+        code,
+        0,
+        "the desktop's program: {}\nthe prompt's session:\n{session}",
+        read(&printed)
+    );
+    let desktop = read(&desktop);
+    for can in [
+        "most services are listed = True",
+        "a counter is read = True",
+        "subst makes a drive = True",
+        "S-1-5-4 (",
+        "the device of C: = device=found;",
+    ] {
+        assert!(desktop.contains(can), "control: no {can:?} at the desktop:\n{desktop}");
+    }
+    assert_eq!(session, desktop, "the prompt's session against the desktop");
+    assert_eq!(command, desktop, "a later command against the desktop");
+}
+
+/// Elevated (CI only). From a session on the interactive logon, `elevate` reaches the agent, whose command is
+/// elevated, and `logout` ends the agent and the session host.
+#[test]
+fn an_administrators_prompt_session_can_elevate_and_log_out() {
+    let _machine = machine::shared();
+    account_fixture::assert_elevated();
+    let kit = kit("ppel");
+    let account = Account::create("ppel", true);
+    account.make_administrator();
+    let mut run = start_run_asking(&kit, &account, "auto-approve");
+    log_in(&mut run, &account.password);
+    assert_eq!(whoami_groups(&mut run), "wg-label=Medium wg-admin=False");
+
+    let elevated = kit.path("elevated.csv");
+    run.type_line(&format!(
+        "& '{}' elevate whoami.exe /groups /fo csv > '{}'; Write-Output ('elev' + 'ated-done')",
+        kit.exe.display(),
+        elevated.display()
+    ));
+    run.read_until("elevated-done");
+    let shown = std::fs::read_to_string(&elevated).unwrap();
+    assert_eq!(token_shown(&shown), TokenShown::new("High", "enabled"), "{shown}");
+
+    let host = parent_pid(&mut run);
+    let line = command_line_of(host);
+    assert!(
+        line.contains("session-host"),
+        "the shell's parent is no session host: {line}"
+    );
+    let exe = ssh_broker::provision::canonical_exe();
+    let agents: Vec<u32> = ssh_broker::provision::procwait::user_agents(&exe, &account.sid, account.integrity())
+        .unwrap()
+        .iter()
+        .map(|agent| agent.pid)
+        .collect();
+    assert_eq!(agents.len(), 1, "{agents:?}");
+    let (host, agent) = (AgentProcess::open(host), AgentProcess::open(agents[0]));
+    run.type_line(&format!("& '{}' logout", kit.exe.display()));
+    run.read_until("ending your background session.");
+    run.finish();
+    agent.wait_for_exit(&logs_of(&account));
+    host.wait_for_exit(&logs_of(&account));
+}
+
+/// Elevated (CI only). A session host that is ended takes its terminal with it, which on the screen is a shell that
+/// exited: the agent's log says what it was. The log has it once the shim has ended, which it does on the exit code the
+/// agent sends after it.
+#[test]
+fn a_session_whose_host_is_ended_ends_and_the_agents_log_says_why() {
+    let _machine = machine::shared();
+    account_fixture::assert_elevated();
+    let kit = kit("pphe");
+    let account = Account::create("pphe", true);
+    account.make_administrator();
+    let mut run = start_run(&kit, &account);
+    log_in(&mut run, &account.password);
+    let host = parent_pid(&mut run);
+    let line = command_line_of(host);
+    assert!(
+        line.contains("session-host"),
+        "the shell's parent is no session host: {line}"
+    );
+    run.type_line(&format!("Stop-Process -Force -Id {host}"));
+    run.finish();
+    let logs = stand_in::read_logs(&account.socket_location());
+    assert!(
+        logs.contains("while its terminal was open, which ended the session"),
+        "the agent did not say what became of its host:\n{logs}"
+    );
+}
+
+/// Elevated (CI only). An administrator who may not log on locally gets an unelevated session all the same, and the
+/// reason Windows gives is on the screen once the session's shell runs.
+#[test]
+fn an_administrator_who_may_not_log_on_locally_still_gets_an_unelevated_session() {
+    let _machine = machine::exclusive();
+    account_fixture::assert_elevated();
+    let kit = kit("ppnl");
+    let account = Account::create("ppnl", true);
+    account.make_administrator();
+    let _denied = account.deny_local_logon();
+    let mut run = start_run(&kit, &account);
+    log_in(&mut run, &account.password);
+    // The screen of the client's 80x25 console, not its stream: the session's pseudoconsole clears the screen. Without
+    // whitespace, since the line wraps.
+    let squeezed = |text: &str| text.split_whitespace().collect::<String>();
+    let reason = ssh_broker::logon::LogonFailure::from_win32(1385).reason;
+    let line = ssh_broker::offer::text::no_interactive_logon(&reason);
+    let screen = rendered_at(run.bytes(), 25, 80, 0).visible();
+    assert_eq!(
+        squeezed(&screen).matches(&squeezed(&line)).count(),
+        1,
+        "{line:?} is not on the screen once:\n{screen}\nthe stream:\n{}",
+        run.text()
+    );
     assert_relayed(&mut run);
     assert_eq!(whoami_groups(&mut run), "wg-label=Medium wg-admin=False");
     leave(&mut run);
@@ -786,16 +997,24 @@ application crash events:
     )
 }
 
-/// The pid of the shell's parent, which is the agent that hosts it.
+/// The pid of what started the session: the agent, or the session host of an administrator's unelevated session. It is
+/// the shell's parent, or that one's parent when it is the verb that runs a session with something to say first.
 fn parent_pid(run: &mut PtyRun) -> u32 {
     run.type_line("Write-Output ('parent-' + 'pid=' + (Get-Process -Id $PID).Parent.Id + ';do' + 'ne')");
     run.read_until(";done");
     let text = run.text();
     let after = text.rsplit("parent-pid=").next().unwrap_or_default();
     let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
-    digits
+    let parent = digits
         .parse()
-        .unwrap_or_else(|_| panic!("the shell did not report its parent:\n{text}"))
+        .unwrap_or_else(|_| panic!("the shell did not report its parent:\n{text}"));
+    if command_line_of(parent).contains("session-shell") {
+        let above = process_property(parent, "ParentProcessId");
+        return above
+            .parse()
+            .unwrap_or_else(|_| panic!("the verb (pid {parent}) has no parent: {above:?}"));
+    }
+    parent
 }
 
 /// How many background agents of `account` run.
@@ -808,7 +1027,12 @@ fn agent_count(account: &Account) -> usize {
 
 /// The command line of process `pid`.
 fn command_line_of(pid: u32) -> String {
-    let script = format!("(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine");
+    process_property(pid, "CommandLine")
+}
+
+/// `property` of the `Win32_Process` with the id `pid`.
+fn process_property(pid: u32, property: &str) -> String {
+    let script = format!("(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').{property}");
     let out = desktop::output(std::process::Command::new("powershell").args([
         "-NoProfile",
         "-NonInteractive",

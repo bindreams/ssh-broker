@@ -4,9 +4,14 @@
 //! Secondary Logon service and starts `ssh-broker agent --background` as the user in a new logon
 //! session with a loaded profile, DPAPI and junction traversal. For a shim at High integrity
 //! ([`LogonKind::Batch`]) the logon is `LogonUserW(BATCH)`, which UAC does not split, and the process
-//! starts with that token: the agent runs elevated, with the same profile and DPAPI. The password
-//! is only the call's argument, in a NUL-terminated copy that `Password::with_nul` wipes when the call
-//! returns; it is on no command line, in no environment and in no error text.
+//! starts with that token: the agent runs elevated, with the same profile and DPAPI. A batch logon is not
+//! what a desktop has: Windows lets only an interactive one read most services, for one. So a second logon,
+//! `LogonUserW(INTERACTIVE)`, is made for the agent's unelevated sessions, and the agent gets its token
+//! ([`interactive`]). Without it the agent starts all the same and [`StartedAgent`] says why. Where UAC does not split
+//! that second logon, its token is a full one too, and the agent starts with it instead of the batch logon's.
+//!
+//! The password is only an argument of these calls, in a NUL-terminated copy that `Password::with_nul` wipes
+//! when the call returns; it is on no command line, in no environment and in no error text.
 //!
 //! The service puts the child in the caller's job (CI, M3: the child of a caller in a kill-on-close job
 //! ended with the job, exit code 0). Whether it gets out is found by a probe the shim starts and reads
@@ -20,6 +25,7 @@
 //! [`with_breakaway_fallback`] makes that refusal, and only that, cost the child its survival instead
 //! of the user their login.
 
+mod interactive;
 mod probe;
 
 use std::path::Path;
@@ -30,14 +36,16 @@ use windows::Win32::System::JobObjects::{
 };
 use windows::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CreateProcessWithLogonW, CreateProcessWithTokenW, GetCurrentProcess,
-    LOGON_WITH_PROFILE, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
+    LOGON_WITH_PROFILE, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
 };
 use windows::core::{BOOL, HRESULT, PCWSTR, PWSTR};
 
 use crate::account::LocalAccount;
 use crate::autologin::BatchRight;
 use crate::password_entry::Password;
+use crate::route::UNELEVATED_LOGON_FLAG;
 use crate::winutil::OwnedHandle;
+use interactive::{Handover, InteractiveToken};
 pub use probe::Probe;
 use probe::{probe_for, start_probe};
 
@@ -57,7 +65,8 @@ pub enum LogonKind {
     /// `CreateProcessWithLogonW`: an interactive logon, which UAC splits for an administrator.
     Interactive,
     /// `LogonUserW(BATCH)` and `CreateProcessWithTokenW`: the full token, for a shim at High integrity, whose
-    /// folder only an agent with a full token serves.
+    /// folder only an agent with a full token serves. Where the interactive logon gives a full token as well, the
+    /// agent starts with that one.
     ///
     /// The caller must hold `SeImpersonatePrivilege` ("Impersonate a client after authentication"), which
     /// `CreateProcessWithTokenW` needs: administrators hold it, the other accounts Windows splits do not
@@ -69,6 +78,9 @@ pub enum LogonKind {
 pub struct StartedAgent {
     pub process: OwnedHandle,
     pub survival: Survival,
+    /// Why the agent of a [`LogonKind::Batch`] was started without the promise of an interactive logon for its
+    /// unelevated sessions, for the user. One that was promised a logon and does not get it says so itself.
+    pub no_interactive_logon: Option<String>,
 }
 
 /// Whether the session the logon started outlives the connection that asked for it.
@@ -186,9 +198,15 @@ impl std::fmt::Display for LogonFailure {
 }
 
 /// The command line of the background agent: the exe quoted (it may hold spaces), the verb, and the
-/// flag. The agent exits unless its token's SID equals `expect_user`.
-pub fn command_line(exe: &Path, expect_user: &str) -> String {
-    format!("\"{}\" agent --background --expect-user {expect_user}", exe.display())
+/// flags. The agent exits unless its token's SID equals `expect_user`; with `unelevated_logon` it reads the
+/// token of an interactive logon from its standard input.
+pub fn command_line(exe: &Path, expect_user: &str, unelevated_logon: bool) -> String {
+    let mut line = format!("\"{}\" agent --background --expect-user {expect_user}", exe.display());
+    if unelevated_logon {
+        line.push(' ');
+        line.push_str(UNELEVATED_LOGON_FLAG);
+    }
+    line
 }
 
 /// `JOB_OBJECT_LIMIT_BREAKAWAY_OK`: a process in the job may start a child outside it.
@@ -272,11 +290,26 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// The one `LogonUserW(BATCH)` call: a primary token of `account`, signed on as a batch job with no
-/// network credentials. [`start_background_agent`] starts the administrator's agent with it, and
-/// [`check_batch_logon`] asks only whether it can be made.
-pub fn batch_logon(account: &LocalAccount, password: &Password) -> Result<OwnedHandle, LogonFailure> {
-    use windows::Win32::Security::{LOGON32_LOGON_BATCH, LOGON32_PROVIDER_DEFAULT, LogonUserW};
+/// How [`log_on`] signs an account on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogonType {
+    /// As a batch job: a full token, also for an administrator. An administrator's agent runs on it where UAC splits
+    /// the interactive one.
+    Batch,
+    /// As at the desktop: UAC splits it, and an administrator gets the unelevated half. The unelevated sessions
+    /// of an administrator's agent run on it.
+    Interactive,
+}
+
+/// The one `LogonUserW` call: a primary token of `account`, signed on as `logon_type` says.
+pub fn log_on(account: &LocalAccount, password: &Password, logon_type: LogonType) -> Result<OwnedHandle, LogonFailure> {
+    use windows::Win32::Security::{
+        LOGON32_LOGON_BATCH, LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, LogonUserW,
+    };
+    let logon_type = match logon_type {
+        LogonType::Batch => LOGON32_LOGON_BATCH,
+        LogonType::Interactive => LOGON32_LOGON_INTERACTIVE,
+    };
     let user = wide(&account.name);
     let mut token = HANDLE::default();
     let logged_on = password.with_nul(|password| {
@@ -286,7 +319,7 @@ pub fn batch_logon(account: &LocalAccount, password: &Password) -> Result<OwnedH
                 PCWSTR(user.as_ptr()),
                 PCWSTR(wide(".").as_ptr()),
                 PCWSTR(password.as_ptr()),
-                LOGON32_LOGON_BATCH,
+                logon_type,
                 LOGON32_PROVIDER_DEFAULT,
                 &mut token,
             )
@@ -296,33 +329,91 @@ pub fn batch_logon(account: &LocalAccount, password: &Password) -> Result<OwnedH
     Ok(OwnedHandle(token))
 }
 
+/// The logons of a [`LogonKind::Batch`].
+struct SignedOn {
+    /// What the agent runs on.
+    agent: OwnedHandle,
+    sessions: SessionLogon,
+}
+
+/// The logon of an agent's unelevated sessions.
+enum SessionLogon {
+    /// The agent's.
+    Agent,
+    /// An interactive one, which the agent is to be handed.
+    HandOver(Handover),
+    /// The agent's, because the interactive one failed.
+    Refused(anyhow::Error),
+}
+
+impl SignedOn {
+    /// What the agent and its unelevated sessions run on, given the `batch` logon and what became of the `interactive`
+    /// one.
+    fn choose(batch: OwnedHandle, interactive: anyhow::Result<InteractiveToken>) -> SignedOn {
+        let handover = match interactive {
+            Ok(InteractiveToken::Whole(agent)) => {
+                tracing::info!("Windows does not split this account's logons: the agent runs on the interactive one");
+                return SignedOn {
+                    agent,
+                    sessions: SessionLogon::Agent,
+                };
+            }
+            Ok(InteractiveToken::Half(token)) => Handover::prepare(token),
+            Err(e) => Err(e),
+        };
+        let sessions = handover.map_or_else(
+            |e| {
+                tracing::warn!("no interactive logon for the unelevated sessions: {e:#}");
+                SessionLogon::Refused(e)
+            },
+            SessionLogon::HandOver,
+        );
+        SignedOn { agent: batch, sessions }
+    }
+}
+
+/// Sign `account` on as a batch job and then interactively. The batch logon comes first and is the one that must
+/// succeed, so a wrong password is one failed logon and not two.
+fn sign_on(account: &LocalAccount, password: &Password) -> Result<SignedOn, LogonFailure> {
+    let batch = log_on(account, password, LogonType::Batch)?;
+    Ok(SignedOn::choose(batch, InteractiveToken::log_on(account, password)))
+}
+
 /// Sign `account` on with `password` as `kind` says and start `exe agent --background` as that
 /// account. Returns once the call has. The caller learns that the agent serves from the files it
 /// writes (see `socket_watch`), and that it ended from the process handle in [`StartedAgent`].
 ///
 /// Both kinds go through the same job probe, breakaway fallback and survival claim; only the call that
-/// makes the process differs. A [`LogonKind::Batch`] logon is made once, first: a refused breakaway
-/// repeats the process's creation and not the logon.
+/// makes the process differs. The logons of [`LogonKind::Batch`] are made once, first ([`sign_on`]): a refused
+/// breakaway repeats the process's creation and not the logon.
 pub fn start_background_agent(
     account: &LocalAccount,
     password: &Password,
     exe: &Path,
     kind: LogonKind,
 ) -> Result<StartedAgent, LogonFailure> {
-    let token = match kind {
-        LogonKind::Interactive => None,
-        LogonKind::Batch => Some(batch_logon(account, password)?),
+    let (token, sessions) = match kind {
+        LogonKind::Interactive => (None, SessionLogon::Agent),
+        LogonKind::Batch => {
+            let SignedOn { agent, sessions } = sign_on(account, password)?;
+            (Some(agent), sessions)
+        }
     };
-    let mut command = wide(&command_line(exe, &account.sid));
+    let hands_over = matches!(sessions, SessionLogon::HandOver(_));
+    let mut command = wide(&command_line(exe, &account.sid, hands_over));
     let exe_w = wide(&exe.to_string_lossy());
     // The caller's directory may be one the account cannot enter; the install directory is
     // readable by every user.
     let directory = exe.parent().map(|dir| wide(&dir.to_string_lossy()));
     let directory = directory.as_ref().map_or(PCWSTR::null(), |dir| PCWSTR(dir.as_ptr()));
-    let startup = STARTUPINFOW {
+    let mut startup = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
         ..Default::default()
     };
+    if let SessionLogon::HandOver(handover) = &sessions {
+        startup.dwFlags = STARTF_USESTDHANDLES;
+        [startup.hStdInput, startup.hStdOutput, startup.hStdError] = handover.std_handles();
+    }
     let mut info = PROCESS_INFORMATION::default();
     let user = wide(&account.name);
     let job = CallerJob::of_this_process();
@@ -372,26 +463,42 @@ pub fn start_background_agent(
     match result {
         Ok(((), kept_breakaway)) => {
             drop(OwnedHandle(info.hThread));
+            let process = OwnedHandle(info.hProcess);
+            let no_interactive_logon = match sessions {
+                SessionLogon::Agent => None,
+                SessionLogon::Refused(e) => Some(e),
+                // An agent that was promised a logon and does not get it says so in every session that would have run on
+                // it, this login's too.
+                SessionLogon::HandOver(handover) => {
+                    if let Err(e) = handover.give(&process) {
+                        tracing::warn!(
+                            "the agent did not get the interactive logon for its unelevated sessions: {e:#}"
+                        );
+                    }
+                    None
+                }
+            };
             let survival = survival_of(&job, probe, kept_breakaway);
             // The child's own membership is logged for comparison with the probe's.
-            let child_job = ChildJob::of_process(info.hProcess);
+            let child_job = ChildJob::of_process(process.0);
             tracing::info!(
                 "logon started the agent: breakaway kept by the call: {kept_breakaway}, the agent is {child_job:?}, the probe found {probe:?}, so {survival:?}"
             );
             Ok(StartedAgent {
-                process: OwnedHandle(info.hProcess),
+                process,
                 survival,
+                no_interactive_logon: no_interactive_logon.map(|e| format!("{e:#}")),
             })
         }
         Err(failure) => Err(failure),
     }
 }
 
-/// Whether `account` may log on as a batch job, which a boot task needs. [`batch_logon`] with the
+/// Whether `account` may log on as a batch job, which a boot task needs. [`log_on`] with the
 /// token closed at once: with the password in hand, Windows says `ERROR_LOGON_TYPE_NOT_GRANTED`
 /// (1385) when the right is missing (spike M5(d)).
 pub fn check_batch_logon(account: &LocalAccount, password: &Password) -> BatchRight {
-    match batch_logon(account, password) {
+    match log_on(account, password, LogonType::Batch) {
         Ok(token) => {
             drop(token);
             BatchRight::Granted

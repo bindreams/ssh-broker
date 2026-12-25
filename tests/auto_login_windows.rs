@@ -41,10 +41,13 @@ mod stand_in;
 mod system_task;
 #[path = "common/task_instances.rs"]
 mod task_instances;
+#[path = "common/whoami_groups.rs"]
+mod whoami_groups;
 
 use account_fixture::{Account, ServiceLogon, holders};
 use agent_conn::{AgentConn, local_account};
 use stand_in::Kit;
+use whoami_groups::{TokenShown, logons_shown, token_shown};
 
 /// How long a scheduled start may take before the test calls it failed. The start is an external
 /// event; expiry fails the test and says the task did not start an agent.
@@ -191,6 +194,13 @@ fn stored_task_for_an_administrator_starts_a_session() {
     exec.start_exec("cmd.exe /c echo admin-session-up");
     exec.end_stdin();
     assert!(exec.read_to_end().stdout.contains("admin-session-up"));
+    // A stored task gives the agent no password, so its sessions stay on the batch logon, unelevated.
+    let mut exec = AgentConn::connect(&account.socket_location(), &account.sid);
+    exec.start_exec("whoami.exe /groups /fo csv");
+    exec.end_stdin();
+    let groups = exec.read_to_end().stdout;
+    assert_eq!(token_shown(&groups), TokenShown::new("Medium", "deny-only"), "{groups}");
+    assert_eq!(logons_shown(&groups), ["batch"], "{groups}");
     logout_with(&kit, &account);
     autologin::off(&mut kit.autologin_env(&account.password), &local).unwrap();
 }

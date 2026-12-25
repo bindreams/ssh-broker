@@ -8,7 +8,7 @@
 #![cfg(windows)]
 
 use ssh_broker::account::{self, AccountKind, LocalAccount};
-use ssh_broker::logon::{self, LogonKind};
+use ssh_broker::logon::{self, LogonKind, LogonType};
 use ssh_broker::userdir::{self, NoProfile};
 use ssh_broker::winutil::OwnedHandle;
 use windows::Win32::NetworkManagement::NetManagement::UF_ACCOUNTDISABLE;
@@ -42,12 +42,15 @@ mod process_list;
 mod session_end;
 #[path = "common/stand_in.rs"]
 mod stand_in;
+#[path = "common/whoami_groups.rs"]
+mod whoami_groups;
 
 use account_fixture::Account;
-use agent_conn::{AgentConn, BackgroundAgent};
+use agent_conn::{AgentConn, BackgroundAgent, Finished};
 use job::KillOnCloseJob;
 use stand_in::file_signal::FileWaited;
 use stand_in::{Kit, RealAgent, SeclogonGuard, start_shim, start_shim_as_service, start_shim_typing};
+use whoami_groups::{TokenShown, logons_shown, token_shown};
 
 /// The product's view of a fixture account.
 fn account_of(account: &Account) -> LocalAccount {
@@ -123,6 +126,10 @@ fn an_administrators_shim_sees_the_elevated_agent_it_starts() {
     let password = password::password(&account.password);
     let started = logon::start_background_agent(&account_of(&account), &password, &kit.exe, LogonKind::Batch)
         .unwrap_or_else(|e| panic!("logon failed: {e:?}"));
+    assert_eq!(
+        started.no_interactive_logon, None,
+        "the logon says its hand-over failed"
+    );
     let location = account.socket_location();
     stand_in::wait_for_serving_marker(&location, started.process.0);
     assert_eq!(
@@ -136,6 +143,77 @@ fn an_administrators_shim_sees_the_elevated_agent_it_starts() {
         "agent.error: {}",
         kit.read("agent.error")
     );
+}
+
+/// What `whoami /groups` shows in an unelevated session of `account`'s agent, which must be Medium and no
+/// administrator's.
+fn groups_of_an_unelevated_session(account: &Account) -> Finished {
+    let mut session = AgentConn::connect(&account.socket_location(), &account.sid);
+    session.start_exec("whoami.exe /groups");
+    session.end_stdin();
+    let done = session.read_to_end();
+    let logs = || stand_in::read_logs(&account.socket_location());
+    assert_eq!(done.exit, Some(0), "{}{}\n{}", done.stdout, done.stderr, logs());
+    assert_eq!(
+        token_shown(&done.stdout),
+        TokenShown::new("Medium", "deny-only"),
+        "{}",
+        done.stdout
+    );
+    done
+}
+
+/// Elevated (CI only). The interactive logon arrives: the real agent that an administrator's shim starts runs the
+/// unelevated sessions on it.
+/// Covers `logon::start_background_agent` (`Batch`) and `logon_handover` between a shim's token and the real agent; the
+/// production shim's own flow is covered only by `prompt_path_windows.rs`.
+#[test]
+fn the_agent_an_administrators_shim_starts_runs_unelevated_sessions_on_the_interactive_logon() {
+    let _machine = machine::shared();
+    account_fixture::assert_elevated();
+    let kit = Kit::broker_with_helper("rhand");
+    let account = Account::create("rhand", true);
+    shim_logs_on_as(&kit, &account, LogonKind::Batch);
+    let shim = start_shim(&kit, &account, false, |_| {});
+    let shown = groups_of_an_unelevated_session(&account).stdout;
+    assert_eq!(
+        logons_shown(&shown),
+        ["interactive"],
+        "{shown}\nshim.result: {}\nshim.log:\n{}\nthe agent's log:\n{}",
+        shim.result,
+        kit.read("shim.log"),
+        stand_in::read_logs(&account.socket_location())
+    );
+}
+
+/// Elevated (CI only). An agent that is promised an interactive logon and gets none (the shim ended, or sent less than
+/// a handle, or one that is not open here) serves all the same, its unelevated sessions on its own logon, and each of
+/// them says so.
+/// Covers the real agent's `agent::interactive`.
+#[test]
+fn an_agent_that_does_not_get_its_interactive_logon_serves_without_it() {
+    let _machine = machine::shared();
+    account_fixture::assert_elevated();
+    let kit = Kit::copy_of_broker("rnohand");
+    for (tag, sent) in [
+        ("rnh0", &[][..]),
+        ("rnh2", &[1, 2]),
+        ("rnh4", &0x7FFF_FFF0u32.to_le_bytes()),
+    ] {
+        let account = Account::create(tag, true);
+        account.make_administrator();
+        let agent = RealAgent::start_awaiting_a_logon(&kit, &account, sent);
+        stand_in::wait_for_serving_marker(&account.socket_location(), agent.process.process.0);
+        let sessions = [(); 2].map(|()| groups_of_an_unelevated_session(&account));
+        let logs = stand_in::read_logs(&account.socket_location());
+        // The line without its reason, which is the agent's.
+        let line = ssh_broker::offer::text::no_interactive_logon("");
+        for Finished { stdout, stderr, .. } in &sessions {
+            assert_eq!(logons_shown(stdout), ["network"], "{tag}: {stdout}\n{logs}");
+            assert_eq!(stderr.matches(&line).count(), 1, "{tag}: {stderr}\n{logs}");
+        }
+        assert!(logs.contains("no interactive logon"), "{tag}: {logs}");
+    }
 }
 
 /// Elevated (CI only). The interactive logon of an administrator is split by UAC, so the real agent
@@ -170,7 +248,7 @@ fn an_agent_started_with_an_administrators_filtered_token_exits_68() {
 /// Elevated (CI only). An account that may not log on as a batch job (a deny right here; an
 /// administrator lacks the right only by policy) is told so by the logon: error 1385, which
 /// `LogonFailure::right_not_granted` names, and no agent starts.
-/// Covers `logon::batch_logon` through `logon::start_background_agent`.
+/// Covers `logon::log_on` through `logon::start_background_agent`.
 #[test]
 fn an_account_that_may_not_log_on_as_a_batch_job_gets_error_1385() {
     let _machine = machine::shared();
@@ -190,7 +268,7 @@ fn an_account_that_may_not_log_on_as_a_batch_job_gets_error_1385() {
 /// sentence `CreateProcessWithLogonW`'s refusal gets. Measured on `LogonUserW`: 257 units and up are
 /// answered 206, 256 is read as a wrong password (1326). It names an account that does not exist, so it
 /// changes nothing on the machine and runs anywhere.
-/// Covers `logon::batch_logon` and `LogonFailure::from_win32` (206).
+/// Covers `logon::log_on` and `LogonFailure::from_win32` (206).
 #[test]
 fn an_over_long_password_on_the_batch_logon_is_told_it_is_too_long() {
     let nobody = LocalAccount {
@@ -198,14 +276,14 @@ fn an_over_long_password_on_the_batch_logon_is_told_it_is_too_long() {
         sid: "S-1-5-21-1-2-3-1".into(),
         kind: AccountKind::Local,
     };
-    let at_the_limit = logon::batch_logon(&nobody, &password::password(&"a".repeat(256)))
+    let at_the_limit = logon::log_on(&nobody, &password::password(&"a".repeat(256)), LogonType::Batch)
         .err()
         .expect("an unknown account cannot be logged on");
     assert_eq!(
         at_the_limit.code, 1326,
         "control: 256 units are not too long: {at_the_limit:?}"
     );
-    let failure = logon::batch_logon(&nobody, &password::password(&"a".repeat(257)))
+    let failure = logon::log_on(&nobody, &password::password(&"a".repeat(257)), LogonType::Batch)
         .err()
         .expect("an over-long password cannot be logged on");
     assert_eq!(failure.code, 206, "{failure:?}");
@@ -804,7 +882,7 @@ fn an_exec_command_raising_a_ctrl_event_on_its_console_does_not_end_the_agent() 
 }
 
 /// Ask the agent to end from inside it, over a second connection.
-fn logout_from_inside(kit: &Kit, agent: &BackgroundAgent, account: &Account) -> agent_conn::Finished {
+fn logout_from_inside(kit: &Kit, agent: &BackgroundAgent, account: &Account) -> Finished {
     let mut asker = AgentConn::connect(&agent.location, &account.sid);
     asker.start_exec(&logout_command(kit));
     asker.end_stdin();
