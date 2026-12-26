@@ -155,7 +155,7 @@ jobs:
       # cargo-binstall, which needs `unzip`, and Windows runner images have none. Pinned to a release tag,
       # not `v2`: that tag moves too often to pass renovate's 7-day cooldown.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
 
